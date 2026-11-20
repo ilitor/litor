@@ -11,6 +11,7 @@ namespace litor
 
     inline std::vector<std::string> gguf_split_paths(const std::string &any)
     {
+        static const char tag[] = "-of-";
         const size_t at = any.rfind(tag);
 
         if (at == std::string::npos || at < 6 || any[at - 6] != '-' || any.size() != at + 4 + 5 + 5 ||

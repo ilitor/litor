@@ -23,11 +23,17 @@ namespace litor::platform
     LockResult lock_resident(void *p, uint64_t bytes)
     {
         LockResult r;
+        if (p == nullptr || bytes == 0)
+        {
+            r.note = "nothing to lock";
+            return r;
+        }
         SIZE_T min_ws = 0, max_ws = 0;
         DWORD flags = 0;
 
         const SIZE_T margin = (SIZE_T)512 << 20;
         const SIZE_T new_min = min_ws + (SIZE_T)bytes + margin;
+        const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
         const uint64_t chunk = 1ull << 30;
         uint8_t *base = (uint8_t *)p;
         for (uint64_t off = 0; off < bytes; off += chunk)
@@ -118,6 +124,7 @@ namespace litor::platform
             return r;
         }
         r.ok = true;
+        r.locked_bytes = bytes;
         r.note = "mlock";
         return r;
     }
