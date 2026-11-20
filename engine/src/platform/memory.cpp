@@ -97,6 +97,12 @@ namespace litor::platform
         }
         using CreateFactory = HRESULT(WINAPI *)(REFIID, void **);
         IDXGIFactory1 *factory = nullptr;
+        if (create == nullptr || FAILED(create(__uuidof(IDXGIFactory1), (void **)&factory)) || factory == nullptr)
+        {
+            why = "CreateDXGIFactory1 failed";
+            FreeLibrary(dxgi);
+            return false;
+        }
         bool ok = false;
         why = "no DXGI adapter has the CUDA device's LUID";
         factory->Release();
@@ -121,6 +127,11 @@ namespace litor::platform
         if (p == nullptr || bytes == 0)
         {
             r.note = "nothing to lock";
+            return r;
+        }
+        if (mlock(p, bytes) != 0)
+        {
+            r.note = "mlock failed (raise ulimit -l)";
             return r;
         }
         r.ok = true;
