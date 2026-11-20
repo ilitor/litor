@@ -1,0 +1,17 @@
+/build/
+/data/
+/models/
+/python/
+/dist/
+/.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.obj
+*.pdb
+*.lib
+*.exe
+*.dll
+*.gguf
+*.part
+.pytest_cache/

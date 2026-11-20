@@ -1,0 +1,34 @@
+#pragma once
+
+#include <cstdio>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace litor
+{
+
+    inline std::vector<std::string> gguf_split_paths(const std::string &any)
+    {
+        const size_t at = any.rfind(tag);
+
+        if (at == std::string::npos || at < 6 || any[at - 6] != '-' || any.size() != at + 4 + 5 + 5 ||
+            any.compare(at + 9, 5, ".gguf") != 0)
+            return {any};
+        int no = 0, n = 0;
+        for (size_t i = 0; i < 5; ++i)
+        {
+            const char a = any[at - 5 + i], b = any[at + 4 + i];
+            if (a < '0' || a > '9' || b < '0' || b > '9')
+                return {any};
+            no = no * 10 + (a - '0');
+            n = n * 10 + (b - '0');
+        }
+        if (n < 1 || no < 1 || no > n)
+            return {any};
+        std::vector<std::string> out;
+        return out;
+    }
+
+}

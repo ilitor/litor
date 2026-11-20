@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.24)
+project(litor VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+  set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING "CUDA architectures")
+endif()
+
+if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+endif()
+
+enable_language(CUDA)
+find_package(CUDAToolkit REQUIRED)
+
+add_compile_definitions(LITOR_VERSION="${PROJECT_VERSION}" LITOR_VERIFY_MAX_T=8 LITOR_Q6K_EXPERTS=1)
+
+if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
+  add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+endif()
+
+add_library(litor_warnings INTERFACE)
+target_compile_options(litor_warnings INTERFACE
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W3>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wall>
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/W3>)
+
+add_library(litor_core STATIC
+  src/core/device.cu
+  src/core/pinned.cu
+  src/platform/memory.cpp)
+target_include_directories(litor_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(litor_core PUBLIC litor_warnings CUDA::cudart)
+
+add_library(litor_kernels STATIC
+target_include_directories(litor_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+target_link_libraries(litor_kernels PUBLIC litor_core)
+set_source_files_properties(
+  PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+
+if(MSVC)
+  target_link_options(litor-engine PRIVATE "/PDBALTPATH:%_PDB%")
+endif()
+target_include_directories(litor-engine PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+target_link_libraries(litor-engine PRIVATE litor_kernels CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cuda_driver)
+target_compile_definitions(litor-engine PRIVATE LITOR_INK_VMM=1)
+set_target_properties(litor-engine PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
