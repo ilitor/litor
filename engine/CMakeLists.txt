@@ -42,9 +42,15 @@ target_include_directories(litor_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
 target_link_libraries(litor_core PUBLIC litor_warnings CUDA::cudart)
 
 add_library(litor_kernels STATIC
+  src/kernels/cuda/dense.cu
+  src/kernels/cuda/dequant_bf16.cu
+  src/kernels/cuda/elementwise.cu
+  src/kernels/cuda/sampler.cu
+  src/kernels/cuda/quantize_act.cu
 target_include_directories(litor_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
 target_link_libraries(litor_kernels PUBLIC litor_core)
 set_source_files_properties(
+  src/kernels/cuda/dense.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 
 if(MSVC)

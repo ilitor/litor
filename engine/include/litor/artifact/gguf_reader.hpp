@@ -300,6 +300,8 @@ namespace litor
             validate_split();
         }
 
+        static GgufModel open(const std::string &any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
+
         size_t size() const { return shards_.size(); }
 
     private:
