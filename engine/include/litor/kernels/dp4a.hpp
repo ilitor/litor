@@ -17,7 +17,9 @@ __device__ __forceinline__ int litor_dp4a(const int a, const int b, const int c)
         : "+&r"(r) : "r"(a), "r"(b));
     return r;
 }
+#define LITOR_DP4A(a, b, c) litor_dp4a((a), (b), (c))
 #else
+#define LITOR_DP4A(a, b, c) __dp4a((a), (b), (c))
 #endif
 
 __device__ __forceinline__ void litor_spin_pause()

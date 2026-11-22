@@ -67,6 +67,7 @@ namespace litor::kernels
     void native_q8_0_pack_host(const void *gguf_blocks, void *out, int n_in, int n_out);
     void native_q8_0_packed_register(const void *gguf_weights, const void *packed, int n_in, int n_out);
     void native_q8_0_packed_unregister(const void *gguf_weights);
+    bool native_q8_0_packed_lookup(const void *weights, const int8_t **qs, const void **d, int *n_in, int *n_out);
 
     bool native_q8_0_sm60_pack(const void *weights, int n_in, int n_out, const char *what);
     bool native_q8_0_sm60_pack_quiet(const void *weights, int n_in, int n_out, const char *what);

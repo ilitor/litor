@@ -283,6 +283,7 @@ typedef struct
         struct
         {
             ggml_half d;
+            ggml_half dmin;
         } GGML_COMMON_AGGR_S;
         ggml_half2 dm;
     } GGML_COMMON_AGGR_U;
@@ -305,6 +306,7 @@ typedef struct
         struct
         {
             ggml_half d;
+            ggml_half dmin;
         } GGML_COMMON_AGGR_S;
         ggml_half2 dm;
     } GGML_COMMON_AGGR_U;
@@ -318,6 +320,7 @@ typedef struct
         struct
         {
             ggml_half d;
+            ggml_half dmin;
         } GGML_COMMON_AGGR_S;
         ggml_half2 dm;
     } GGML_COMMON_AGGR_U;

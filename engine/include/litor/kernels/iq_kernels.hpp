@@ -10,6 +10,9 @@ namespace litor::kernels
 
     void iq_mmvq(int ggml_type, const void *w, const void *x_q8_1, float *y, int n_in, int n_out, int ncols, void *stream);
 
+    void iq_dequant_gu_f16(int ggml_type, const void *gate, const void *up, int64_t n_ff, int64_t n_embd, uint16_t *dst,
+                           void *stream, const float *tail = nullptr);
+
     struct NativeExpertLayout
     {
         int gu_type = -1, d_type = -1;
