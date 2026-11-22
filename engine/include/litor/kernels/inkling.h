@@ -240,7 +240,51 @@ namespace litor::kernels
     fn ink_quantize_q8_1(const float *x, void *xq, int n, int rows, void *stream)
         -> void;
 
+    struct ink_expert_layer
+    {
+        int type_gu = 0, type_d = 0;
+        int n_embd = 0, n_ff = 0;
+        const u8 *arena = nullptr;
+        size_t down_at = 0;
+
+        const i64 *slot = nullptr;
+
+        const float *scale_gu = nullptr;
+        const float *scale_d = nullptr;
+    };
+    struct ink_spares_t
+    {
+        i32 count, used;
+
+        u64 arena, arena_bytes;
+        u64 allow[4];
+    };
+
     fn ink_set_route_min(float share, bool renorm = false) -> void;
+
+    il cx int ink_group = 4;
+
+    fn ink_expert_sum(const ink_expert_layer &e, const i32 *ids,
+                      const float *weights, const float *rows, float *out,
+                      int n_tokens, int n_used, void *stream) -> void;
+
+    fn ink_expert_situ(const ink_expert_layer &e, const i32 *ids, const float *gu,
+                       void *act, int n_pairs, float beta, float linear_beta,
+                       void *stream) -> void;
+
+    fn ink_expert_down(const ink_expert_layer &e, const i32 *ids,
+                       const float *weights, const void *act, float *out,
+                       int n_tokens, int n_used, void *stream,
+                       const ink_residual *tail = nullptr) -> void;
+
+    fn ink_expert_union_ok(const ink_expert_layer &e, int n_tokens,
+                           int n_used) noexcept -> bool;
+    fn ink_expert_down_union(const ink_expert_layer &e, const i32 *ids,
+                             const float *weights, const void *act, float *out,
+                             int n_tokens, int n_used, void *stream) -> void;
+
+    fn ink_expert_read(const ink_expert_layer &e, bool down, const i32 *ids,
+                       int n_used, float *sink, void *stream) -> size_t;
 
     fn ink_expert_bytes(int ggml_type, int n_in, int rows, bool gate_up) noexcept
     -> size_t;

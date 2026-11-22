@@ -76,8 +76,25 @@ namespace litor::kernels::cpu
     void s2_expert_vnni_multi(const uint8_t *blob, const ActQ * const * a1, int n_tokens, float *const *out,
                               ExpertScratchMulti &ws);
 
+    void q2_0_gguf_rows_multi(const uint8_t *w, size_t row_bytes, int nblocks, const ActQ * const * a, int nt,
+                              float *const *out, int r0, int r1);
+
+    void q2_0_gguf_rows_multi_avx2(const uint8_t *w, size_t row_bytes, int nblocks, const ActQ * const * a, int nt,
+                                   float *const *out, int r0, int r1);
+
     bool q2_bitplane_enabled();
+
+    void q2_0_gguf_rows_multi_avx2_legacy(const uint8_t *w, size_t row_bytes, int nblocks, const ActQ * const * a, int nt,
+                                          float *const *out, int r0, int r1);
+
+    void q2_0_gguf_rows_multi_avx2_v(bool vnni, const uint8_t *w, size_t row_bytes, int nblocks, const ActQ * const * a,
+                                     int nt, float *const *out, int r0, int r1);
     void act_quant_q8_1_avx2(const float *x, int n, ActQ &a);
+
+    void q2_0_gguf_rows_multi_avx1(const uint8_t *w, size_t row_bytes, int nblocks, const ActQ * const * a, int nt,
+                                   float *const *out, int r0, int r1);
+    void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t *w, size_t row_bytes, int nblocks, const ActQ * const * a, int nt,
+                                          float *const *out, int r0, int r1);
     void act_quant_q8_1_avx1(const float *x, int n, ActQ &a);
 
     void s2_expert_scalar(const uint8_t *blob, const float *x, float *out, bool quant_acts);

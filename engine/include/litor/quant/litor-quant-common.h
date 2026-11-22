@@ -182,7 +182,9 @@ typedef struct
 {
     ggml_half d;
     uint8_t qs[QK2_0 / 4];
-}
+} block_q2_0;
+static_assert(sizeof(block_q2_0) == 18, "block_q2_0: 18 bytes per 64 values");
+
 #define QK4_0 32
 typedef struct
 {
@@ -212,21 +214,27 @@ typedef struct
 {
     uint8_t e;
     uint8_t qs[QK_MXFP4 / 2];
-}
+} block_mxfp4;
+static_assert(sizeof(block_mxfp4) == 17, "block_mxfp4: 17 bytes per 32 values");
+
 #define QK_NVFP4 64
 #define QK_NVFP4_SUB 16
 typedef struct
 {
     uint8_t d[QK_NVFP4 / QK_NVFP4_SUB];
     uint8_t qs[QK_NVFP4 / 2];
-}
+} block_nvfp4;
+static_assert(sizeof(block_nvfp4) == 36, "block_nvfp4: 36 bytes per 64 values");
+
 #define QK5_0 32
 typedef struct
 {
     ggml_half d;
     uint8_t qh[4];
     uint8_t qs[QK5_0 / 2];
-}
+} block_q5_0;
+static_assert(sizeof(block_q5_0) == 22, "block_q5_0: 22 bytes per 32 values");
+
 #define QK5_1 32
 typedef struct
 {
@@ -241,13 +249,19 @@ typedef struct
     } GGML_COMMON_AGGR_U;
     uint8_t qh[4];
     uint8_t qs[QK5_1 / 2];
-}
+} block_q5_1;
+static_assert(sizeof(block_q5_1) == 24, "block_q5_1: 24 bytes per 32 values");
+
 #define QK8_0 32
 typedef struct
 {
     ggml_half d;
     int8_t qs[QK8_0];
-}typedef struct
+} block_q8_0;
+static_assert(sizeof(block_q8_0) == 34, "block_q8_0: 34 bytes per 32 values");
+
+#define QK8_1 32
+typedef struct
 {
     GGML_EXTENSION union
     {
@@ -258,7 +272,10 @@ typedef struct
         } GGML_COMMON_AGGR_S;
         ggml_half2 ds;
     } GGML_COMMON_AGGR_U;
-}
+    int8_t qs[QK8_1];
+} block_q8_1;
+static_assert(sizeof(block_q8_1) == 36, "block_q8_1: 36 bytes per 32 values");
+
 typedef struct
 {
     uint8_t qs[(QK_K - 4 * QK_K / 64) / 5];
@@ -312,7 +329,9 @@ typedef struct
     } GGML_COMMON_AGGR_U;
     uint8_t scales[K_SCALE_SIZE];
     uint8_t qs[QK_K / 2];
-}
+} block_q4_K;
+static_assert(sizeof(block_q4_K) == 144, "block_q4_K: 144 bytes per 256 values");
+
 typedef struct
 {
     GGML_EXTENSION union
@@ -327,7 +346,9 @@ typedef struct
     uint8_t scales[K_SCALE_SIZE];
     uint8_t qh[QK_K / 8];
     uint8_t qs[QK_K / 2];
-}
+} block_q5_K;
+static_assert(sizeof(block_q5_K) == 176, "block_q5_K: 176 bytes per 256 values");
+
 typedef struct
 {
     uint8_t ql[QK_K / 2];
@@ -349,25 +370,33 @@ typedef struct
 {
     ggml_half d;
     uint16_t qs[QK_K / 8];
-}
+} block_iq2_xxs;
+static_assert(sizeof(block_iq2_xxs) == 66, "block_iq2_xxs: 66 bytes per 256 values");
+
 typedef struct
 {
     ggml_half d;
     uint16_t qs[QK_K / 8];
     uint8_t scales[QK_K / 32];
-}
+} block_iq2_xs;
+static_assert(sizeof(block_iq2_xs) == 74, "block_iq2_xs: 74 bytes per 256 values");
+
 typedef struct
 {
     ggml_half d;
     uint8_t qs[QK_K / 4];
     uint8_t qh[QK_K / 32];
     uint8_t scales[QK_K / 32];
-}
+} block_iq2_s;
+static_assert(sizeof(block_iq2_s) == 82, "block_iq2_s: 82 bytes per 256 values");
+
 typedef struct
 {
     ggml_half d;
     uint8_t qs[3 * QK_K / 8];
-}
+} block_iq3_xxs;
+static_assert(sizeof(block_iq3_xxs) == 98, "block_iq3_xxs: 98 bytes per 256 values");
+
 #define IQ3S_N_SCALE QK_K / 64
 typedef struct
 {
@@ -384,7 +413,9 @@ typedef struct
     ggml_half d;
     uint8_t qs[QK_K / 8];
     uint16_t qh[QK_K / 32];
-}
+} block_iq1_s;
+static_assert(sizeof(block_iq1_s) == 50, "block_iq1_s: 50 bytes per 256 values");
+
 typedef struct
 {
     uint8_t qs[QK_K / 8];
@@ -404,7 +435,9 @@ typedef struct
 {
     ggml_half d;
     uint8_t qs[QK4_NL / 2];
-}
+} block_iq4_nl;
+static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl: 18 bytes per 32 values");
+
 typedef struct
 {
     ggml_half d;

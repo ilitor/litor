@@ -66,7 +66,13 @@ namespace litor::kernels::cpu
     inline bool q2_native_kernels(int type) { return type == 42 && (cpu_avx2_ok() || cpu_avx1_ok()); }
 
     std::string cpu_name();
+
+    void q2_rows_any(const uint8_t *w, size_t row_bytes, int nblocks, const ActQ * const * a, int nt, float *const *out,
+                     int r0, int r1);
     void act_quant_any(const float *x, int n, ActQ &a);
+
+    void q2_rows_any_legacy(const uint8_t *w, size_t row_bytes, int nblocks, const ActQ * const * a, int nt, float *const *out,
+                            int r0, int r1);
 
     const ExpertLayout &expert_layout();
 

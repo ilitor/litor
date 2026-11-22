@@ -28,12 +28,25 @@ namespace litor::platform
             r.note = "nothing to lock";
             return r;
         }
+        HANDLE self = GetCurrentProcess();
         SIZE_T min_ws = 0, max_ws = 0;
         DWORD flags = 0;
+        if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags))
+        {
+            r.note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
+            return r;
+        }
 
         const SIZE_T margin = (SIZE_T)512 << 20;
         const SIZE_T new_min = min_ws + (SIZE_T)bytes + margin;
         const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
+        if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
+                                        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
+        {
+            r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long)(new_min >> 20)) +
+                     " MiB) failed (error " + std::to_string(GetLastError()) + ")";
+            return r;
+        }
         const uint64_t chunk = 1ull << 30;
         uint8_t *base = (uint8_t *)p;
         for (uint64_t off = 0; off < bytes; off += chunk)
@@ -63,12 +76,25 @@ namespace litor::platform
             r.note = "nothing to lock";
             return r;
         }
+        HANDLE self = GetCurrentProcess();
         SIZE_T min_ws = 0, max_ws = 0;
         DWORD flags = 0;
+        if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags))
+        {
+            r.note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
+            return r;
+        }
 
         const SIZE_T margin = (SIZE_T)512 << 20;
         const SIZE_T new_min = min_ws + (SIZE_T)total + margin;
         const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
+        if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
+                                        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
+        {
+            r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long)(new_min >> 20)) +
+                     " MiB) failed (error " + std::to_string(GetLastError()) + ")";
+            return r;
+        }
         const uint64_t chunk = 1ull << 30;
         r.ok = true;
         r.note = "locked " + std::to_string((unsigned long long)(total >> 20)) + " MiB in " +
