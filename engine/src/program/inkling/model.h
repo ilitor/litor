@@ -344,6 +344,7 @@ namespace
 
         fn f16(const std::string &name, u64 elements) const -> const void *
         {
+            const std::vector<float> v = host_f32(name, elements);
             void *tmp = nullptr, *d = nullptr;
             cuda_ok(cudaMalloc(&tmp, v.size() * sizeof(float)),
                     "cudaMalloc " + name);
