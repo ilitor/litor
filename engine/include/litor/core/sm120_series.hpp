@@ -82,6 +82,13 @@ namespace litor
 
     inline bool prefill_layer_major_default(bool, int, bool = false) { return false; }
 
+    inline bool prefill_layer_major_resolve(const char *env, bool hip, int stages, bool v026 = false)
+    {
+        if (env != nullptr && env[0] != '\0')
+            return std::atoi(env) != 0;
+        return prefill_layer_major_default(hip, stages, v026);
+    }
+
     struct SmallCardPromptPath
     {
         bool fused_off = false;
@@ -89,5 +96,17 @@ namespace litor
         bool any() const { return fused_off || layer_major; }
     };
     inline constexpr long long kSmallCardChunkBelow = 8192;
+    inline SmallCardPromptPath small_card_prompt_path(long long default_chunk, bool hip, int stages, bool native_pack, bool v026, bool fused_env_set,
+                                                      bool lm_env_set)
+    {
+        SmallCardPromptPath r;
+        if (hip || v026 || !native_pack || stages > 1 || default_chunk <= 0 || default_chunk >= kSmallCardChunkBelow)
+            return r;
+        if (fused_env_set)
+            return r;
+        r.fused_off = true;
+        r.layer_major = !lm_env_set;
+        return r;
+    }
 
 }

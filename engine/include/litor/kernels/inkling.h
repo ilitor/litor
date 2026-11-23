@@ -227,6 +227,11 @@ namespace litor::kernels
                       const float *w, float *out, int n, int rows, void *stream)
         -> void;
 
+    fn ink_draft_attn(const float *q, const float *k, const float *v,
+                      const float *ctx_k, const float *ctx_v, int lo, int hi,
+                      float *out, float *scores, int block_n, int n_head, int n_kv,
+                      int head_dim, void *stream) -> void;
+
     fn ink_draft_swiglu(const float *g, const float *u, float *out, size_t n,
                         void *stream) -> void;
 

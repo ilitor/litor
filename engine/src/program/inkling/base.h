@@ -70,6 +70,8 @@ namespace
     size_t g_elastic_reserve = elastic_reserve_default;
     long long g_vram_reserve_mib = -1;
 
+    cx size_t elastic_back = (size_t)512 << 20;
+
     cx int elastic_ctx = 16384;
 
     cx int history_max = 1024;

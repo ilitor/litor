@@ -1901,6 +1901,63 @@ namespace litor::kernels
             if (__shfl_sync(0xffffffffu, ticket, 0) != (unsigned)used - 1)
                 return;
             __threadfence();
+
+            for (int g = 0; g < group; ++g)
+            {
+                const int h = hk * group + g;
+                const float *chunks = a.scratch + (size_t)h * n_chunks * (dec_hd + 2);
+                float mc[2], lc[2], wc[2];
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+                {
+                    const int c = lane + i * lanes;
+                    mc[i] =
+                        c < used ? __ldcg(chunks + (size_t)c * (dec_hd + 2)) : neg_inf;
+                    lc[i] = c < used ? __ldcg(chunks + (size_t)c * (dec_hd + 2) + 1)
+                                     : 0.0f;
+                }
+
+                const float top = fmaxf(0.0f, lanes_max(fmaxf(mc[0], mc[1])));
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    wc[i] = expf(mc[i] - top);
+                const float all = lanes_sum(wc[0] * lc[0] + wc[1] * lc[1]) + expf(-top);
+                float acc[4] = {};
+#pragma unroll 8
+                for (int c = 0; c < used; ++c)
+                {
+                    const float w =
+                        __shfl_sync(0xffffffffu, c < lanes ? wc[0] : wc[1], c % lanes);
+                    const float *oc = chunks + (size_t)c * (dec_hd + 2) + 2 + 4 * lane;
+#pragma unroll
+                    for (int u = 0; u < 4; ++u)
+                        acc[u] += w * __ldcg(oc + u);
+                }
+                float out[4], amax = 0.0f, sum = 0.0f;
+#pragma unroll
+                for (int u = 0; u < 4; ++u)
+                {
+                    const size_t at = (size_t)h * dec_hd + 4 * lane + u;
+                    out[u] = acc[u] / all * (a.gate ? sigmoidf(a.gate[at]) : 1.0f);
+                    a.out[at] = out[u];
+                    amax = fmaxf(amax, fabsf(out[u]));
+                    sum += out[u];
+                }
+                if (!a.out_q)
+                    continue;
+                for (int s = 1; s < 8; s <<= 1)
+                {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, s));
+                    sum += __shfl_xor_sync(0xffffffffu, sum, s);
+                }
+                const float d = q8_1_finite(q81_div(amax, 127.0f));
+                q81 *q = (q81 *)a.out_q + (size_t)h * (dec_hd / 32) + lane / 8;
+#pragma unroll
+                for (int u = 0; u < 4; ++u)
+                    q->qs[(lane % 8) * 4 + u] = q8_1_quant(out[u], d, amax);
+                if (lane % 8 == 0)
+                    q->ds = q8_1_ds(d, sum);
+            }
             if (lane == 0)
                 done[hk] = 0;
         }
@@ -3499,6 +3556,72 @@ namespace litor::kernels
             const bool live = e < n_expert;
 
             const float sig = live ? sigmoidf(__ldcg(logits + e)) : 0.0f;
+            if (n_used <= 16)
+            {
+                const int lane = e & 31, warp = e >> 5, n_warps = (int)blockDim.x >> 5;
+                float cur = live ? (sig + (bias ? bias[e] : 0.0f)) : neg_inf;
+                int *s_bi = (int *)score;
+                float *s_ps = score + 16;
+                int *s_pe = (int *)(score + 32);
+                for (int r = 0; r < n_used; ++r)
+                {
+                    float bv = cur;
+                    int bi = live ? e : 0x7fffffff;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1)
+                    {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                        if (ov > bv || (ov == bv && oi < bi))
+                            bv = ov, bi = oi;
+                    }
+                    if (lane == 0)
+                        part[warp] = bv, s_bi[warp] = bi;
+                    __syncthreads();
+                    if (warp == 0)
+                    {
+                        bv = lane < n_warps ? part[lane] : neg_inf;
+                        bi = lane < n_warps ? s_bi[lane] : 0x7fffffff;
+#pragma unroll
+                        for (int o = 4; o > 0; o >>= 1)
+                        {
+                            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                            if (ov > bv || (ov == bv && oi < bi))
+                                bv = ov, bi = oi;
+                        }
+                        if (lane == 0)
+                            s_pe[r] = bi;
+                    }
+                    __syncthreads();
+                    if (e == s_pe[r])
+                    {
+                        cur = neg_inf;
+                        s_ps[r] = sig;
+                    }
+                }
+                __syncthreads();
+                if (e < n_used)
+                {
+                    float sum = 0.0f;
+                    for (int r = 0; r < n_used; ++r)
+                        sum += s_ps[r];
+                    const float ms = s_ps[e];
+                    const bool kept = !(ms < c_route_min * sum);
+                    float norm = sum;
+                    if (c_route_renorm)
+                    {
+                        norm = 0.0f;
+                        for (int r = 0; r < n_used; ++r)
+                            if (!(s_ps[r] < c_route_min * sum))
+                                norm += s_ps[r];
+                    }
+                    ids[(size_t)t * n_used + e] = s_pe[e];
+                    weights[(size_t)t * n_used + e] =
+                        kept ? ms * w_scale / (norm + 1e-20f) : 0.0f;
+                }
+                return;
+            }
             if (live)
                 score[e] = sig + (bias ? bias[e] : 0.0f);
             __syncthreads();
@@ -3507,9 +3630,14 @@ namespace litor::kernels
                 rank += score[o] > score[e] || (score[o] == score[e] && o < e);
             const bool picked = live && rank < n_used;
             const float sum = block_fold(picked ? sig : 0.0f, part, false);
+            const bool kept = picked && !(sig < c_route_min * sum);
+            const float norm =
+                c_route_renorm ? block_fold(kept ? sig : 0.0f, part, false) : sum;
             if (!picked)
                 return;
             ids[(size_t)t * n_used + rank] = e;
+            weights[(size_t)t * n_used + rank] =
+                kept ? sig * w_scale / (norm + 1e-20f) : 0.0f;
         }
 
         __global__ fn route_kernel(const float *__restrict__ logits,
@@ -3531,6 +3659,7 @@ namespace litor::kernels
                                     unsigned *done) -> void
         {
             __shared__ float part[33], score[row_block];
+            __shared__ bool last;
             const float4 *wr = (const float4 *)(w + (size_t)blockIdx.x * n_in);
             const float4 *xr = (const float4 *)x;
             float a = 0;
@@ -3538,7 +3667,15 @@ namespace litor::kernels
             for (int k = threadIdx.x; k < n_in / 4; k += row_block)
                 a += dot4(wr[k], xr[k]);
             a = block_fold(a, part, false);
+            if (threadIdx.x == 0)
+            {
+                logits[blockIdx.x] = a;
+                __threadfence();
+                last = atomicAdd(done, 1u) == gridDim.x - 1;
+            }
             __syncthreads();
+            if (!last)
+                return;
             route_token(logits, bias, ids, weights, n_expert, n_used, w_scale, 0, part,
                         score);
             if (threadIdx.x == 0)
@@ -3553,6 +3690,7 @@ namespace litor::kernels
             float w_scale, unsigned *done) -> void
         {
             __shared__ float part[33], score[row_block];
+            __shared__ bool last;
             const float4 *wr = (const float4 *)(w + (size_t)blockIdx.x * n_in);
             const float4 *xr = (const float4 *)x;
             const float4 *gr = (const float4 *)gamma;
@@ -3587,7 +3725,15 @@ namespace litor::kernels
                     xq[blockIdx.x].ds =
                         __halves2half2(__float2half(d), __float2half(d * sum));
             }
+            if (threadIdx.x == 0)
+            {
+                logits[blockIdx.x] = a;
+                __threadfence();
+                last = atomicAdd(done, 1u) == gridDim.x - 1;
+            }
             __syncthreads();
+            if (!last)
+                return;
             route_token(logits, bias, ids, weights, n_expert, n_used, w_scale, 0, part,
                         score);
             if (threadIdx.x == 0)
@@ -3605,6 +3751,7 @@ namespace litor::kernels
         {
             extern __shared__ float4 s_x[];
             __shared__ float part[33], score[row_block], wsum[4];
+            __shared__ bool last;
             const int tid = threadIdx.x, n4 = n_in / 4;
             const float4 *xr = (const float4 *)x;
             const float4 *gr = (const float4 *)gamma;
@@ -3660,7 +3807,14 @@ namespace litor::kernels
             if (tid < 2 && blockIdx.x * 2 + tid < n_expert)
                 logits[blockIdx.x * 2 + tid] =
                     (wsum[2 * tid] + wsum[2 * tid + 1]) * inv;
+            if (tid == 0)
+            {
+                __threadfence();
+                last = atomicAdd(done, 1u) == gridDim.x - 1;
+            }
             __syncthreads();
+            if (!last)
+                return;
             route_token(logits, bias, ids, weights, n_expert, n_used, w_scale, 0, part,
                         score);
             if (tid == 0)
@@ -3676,6 +3830,7 @@ namespace litor::kernels
         {
             __shared__ int4 sx[256];
             __shared__ float sd[128], part[33], score[row_block];
+            __shared__ bool last;
             const int tid = threadIdx.x, nb = n_in >> 5, n16 = n_in >> 4;
             for (int g = tid; g < nb; g += row_block)
             {
@@ -3712,7 +3867,14 @@ namespace litor::kernels
                     logits[e] = a;
             }
             __syncthreads();
+            if (tid == 0)
+            {
+                __threadfence();
+                last = atomicAdd(done, 1u) == gridDim.x - 1;
+            }
             __syncthreads();
+            if (!last)
+                return;
             route_token(logits, bias, ids, weights, n_expert, n_used, w_scale, 0, part,
                         score);
             if (tid == 0)
@@ -4027,6 +4189,63 @@ namespace litor::kernels
                 __syncthreads();
             }
             stamp(4);
+
+            if (has_router)
+            {
+                if (g < groups)
+                    for (int row = blockIdx.x * groups + g; row < f.n_expert;
+                         row += gridDim.x * groups)
+                    {
+                        float a = 0;
+                        if (f.router16)
+                        {
+                            const int2 *wr = (const int2 *)((const __half *)f.router16 + (size_t)row * n);
+#pragma unroll 5
+                            for (int k = lt; k < n / 4; k += front_group)
+                            {
+                                const int2 w = wr[k];
+                                a += dot4_f16(w.x, w.y, s_x[k]);
+                            }
+                        }
+                        else
+                        {
+                            const float4 *wr =
+                                (const float4 *)(f.router_w + (size_t)row * n);
+#pragma unroll 5
+                            for (int k = lt; k < n / 4; k += front_group)
+                                a += dot4(wr[k], s_x[k]);
+                        }
+
+                        for (int o = 16; o > 0; o >>= 1)
+                            a += __shfl_xor_sync(0xffffffffu, a, o);
+                        if ((lt & 31) == 0)
+                            gpart[g][lt >> 5][0] = a;
+                        group_bar(g);
+                        if (lt < 32)
+                        {
+                            a = lt < front_group / 32 ? gpart[g][lt][0] : 0.0f;
+                            for (int o = 16; o > 0; o >>= 1)
+                                a += __shfl_xor_sync(0xffffffffu, a, o);
+                            if (lt == 0)
+                                f.logits[row] = a;
+                        }
+                        group_bar(g);
+                    }
+                __threadfence();
+                __syncthreads();
+                __shared__ bool last;
+                __shared__ float rpart[33], score[mix_threads];
+                if (tid == 0)
+                    last = atomicAdd(f.done, 1u) == gridDim.x - 1;
+                __syncthreads();
+                stamp(5);
+                if (!last)
+                    return;
+                route_token(f.logits, f.bias, f.ids, f.weights, f.n_expert, f.n_used,
+                            f.w_scale, 0, rpart, score);
+                if (tid == 0)
+                    *f.done = 0;
+            }
             stamp(5);
         }
 
@@ -4241,6 +4460,7 @@ namespace litor::kernels
         const float *cur = c.cur[m];
         const float *msg = c.message[m];
         const __half *down_rows = (const __half *)c.down[m];
+        const bool active = t0 + 16 * warp < n_tokens;
 
         const int a_row = 16 * warp + (lane & 7) + 8 * ((lane >> 3) & 1),
                   a_col = 8 * (lane >> 4);
@@ -4254,6 +4474,54 @@ namespace litor::kernels
             acc[0][i][0] = acc[0][i][1] = acc[0][i][2] = acc[0][i][3] = 0.0f;
             acc[1][i][0] = acc[1][i][1] = acc[1][i][2] = acc[1][i][3] = 0.0f;
         }
+        for (int k0 = 0; k0 < n; k0 += cm_k)
+        {
+#pragma unroll
+
+            for (int i = 0; i < 8; ++i)
+            {
+                const int row = me / 8 + 16 * i, tok = t0 + row % cm_tokens;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (tok < n_tokens)
+                    v = *(const float4 *)((row < cm_tokens ? cur : msg) + (size_t)tok * n + k0 + 4 * xc);
+                ss[i] += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                *(uint2 *)&s_x[row][4 * xc] = make_uint2(
+                    pack_half2(f16(v.x), f16(v.y)), pack_half2(f16(v.z), f16(v.w)));
+            }
+#pragma unroll
+
+            for (int i = 0; i < 4; ++i)
+            {
+                const int row = me / 4 + 32 * i;
+                *(uint4 *)&s_d[row][8 * dc] =
+                    *(const uint4 *)(down_rows + (size_t)(row % cm_rank) * 2 * n + (size_t)(row / cm_rank) * n + k0 + 8 * dc);
+            }
+            __syncthreads();
+            if (active)
+            {
+#pragma unroll
+                for (int kk = 0; kk < cm_k; kk += 16)
+                {
+#pragma unroll
+                    for (int part = 0; part < 2; ++part)
+                    {
+                        u32 a[4];
+                        ldsm_x4(a, &s_x[part * cm_tokens + a_row][kk + a_col]);
+#pragma unroll
+                        for (int j = 0; j < cm_rank / 8; j += 2)
+                        {
+                            u32 b[4];
+                            ldsm_x4(
+                                b,
+                                &s_d[part * cm_rank + 8 * j + b_row][kk + b_col]);
+                            mma_f16_16816(acc[part][j], a, b[0], b[1]);
+                            mma_f16_16816(acc[part][j + 1], a, b[2], b[3]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
 #pragma unroll
         for (int i = 0; i < 8; ++i)
         {
@@ -4265,6 +4533,8 @@ namespace litor::kernels
                 s_ss[me / 8 + 16 * i] = v;
         }
         __syncthreads();
+        if (!active)
+            return;
 #pragma unroll
 
         for (int half = 0; half < 2; ++half)
@@ -4800,6 +5070,49 @@ namespace litor::kernels
             out[i] = w[0] * f[0] + w[1] * f[k_stride] + w[2] * f[2 * k_stride] + w[3] * f[3 * k_stride];
         }
 
+        __global__ fn __launch_bounds__(draft_hd)
+            draft_attn_kernel(const float *__restrict__ q, const float *__restrict__ k,
+                              const float *__restrict__ v,
+                              const float *__restrict__ ctx_k,
+                              const float *__restrict__ ctx_v, int lo, int hi,
+                              float *__restrict__ out, float *__restrict__ scores,
+                              int block_n, int n_head, int n_kv) -> void
+        {
+            __shared__ float s_q[draft_hd], s_red[draft_hd / lanes];
+            const int hq = blockIdx.x % n_head, kvh = hq / (n_head / n_kv),
+                      n_ctx = hi - lo, n_keys = n_ctx + block_n;
+            const int j = threadIdx.x;
+            const size_t kv = (size_t)n_kv * draft_hd;
+            float *sc = scores + (size_t)blockIdx.x * n_keys;
+            s_q[j] = q[(size_t)blockIdx.x * draft_hd + j];
+            __syncthreads();
+            float top = -INFINITY;
+            for (int i = j; i < n_keys; i += draft_hd)
+            {
+                const float *kr = key(ctx_k, k, i);
+                float dot = 0.0f;
+#pragma unroll 8
+                for (int d = 0; d < draft_hd; ++d)
+                    dot += s_q[d] * kr[d];
+                dot *= 0.08838834764831845f;
+                sc[i] = dot;
+                top = fmaxf(top, dot);
+            }
+            top = reduce(top, true);
+            float sum = 0.0f;
+            for (int i = j; i < n_keys; i += draft_hd)
+            {
+                const float p = expf(sc[i] - top);
+                sc[i] = p;
+                sum += p;
+            }
+            sum = reduce(sum, false);
+            float acc = 0.0f;
+            for (int i = 0; i < n_keys; ++i)
+                acc += sc[i] * key(ctx_v, v, i)[j];
+            out[(size_t)blockIdx.x * draft_hd + j] = acc / sum;
+        }
+
         __global__ fn draft_swiglu_kernel(const float *__restrict__ g,
                                           const float *__restrict__ u,
                                           float *__restrict__ out, size_t n) -> void
@@ -4807,6 +5120,24 @@ namespace litor::kernels
             const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
             if (i < n)
                 out[i] = g[i] / (1.0f + expf(-g[i])) * u[i];
+        }
+
+        __global__ fn draft_joint_in_kernel(const float *__restrict__ state,
+                                            const __half *__restrict__ markov,
+                                            const i32 *__restrict__ prev,
+                                            const float *__restrict__ hf,
+                                            const float *__restrict__ c,
+                                            float *__restrict__ in, int rank, int n)
+            -> void
+        {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= 2 * rank + 2 * n)
+                return;
+            in[i] = i < rank ? state[i]
+                    : i < 2 * rank
+                        ? __half2float(markov[(size_t)prev[0] * rank + i - rank])
+                    : i < 2 * rank + n ? hf[i - 2 * rank]
+                                       : c[i - 2 * rank - n];
         }
 
         __global__ fn draft_gates_kernel(const float *__restrict__ z,
@@ -4843,6 +5174,17 @@ namespace litor::kernels
         (cudaStream_t)stream>>>(feat, k_stride, t_stride, w,
                                   out, n, rows);
         check("ink_draft_fuse");
+    }
+
+    fn ink_draft_attn(const float *q, const float *k, const float *v,
+                      const float *ctx_k, const float *ctx_v, int lo, int hi,
+                      float *out, float *scores, int block_n, int n_head, int n_kv,
+                      int head_dim, void *stream) -> void
+    {
+        if (head_dim != draft_hd || n_head % n_kv != 0)
+            throw std::runtime_error("ink_draft_attn: heads of 128");
+        draft_attn_kernel<<<block_n * n_head, draft_hd, 0, (cudaStream_t)stream>>>(q, k, v, ctx_k, ctx_v, lo, hi, out, scores, block_n, n_head, n_kv);
+        check("ink_draft_attn");
     }
 
     fn ink_draft_swiglu(const float *g, const float *u, float *out, size_t n,

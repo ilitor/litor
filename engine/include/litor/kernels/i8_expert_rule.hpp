@@ -26,6 +26,20 @@ namespace litor::kernels
 
     inline bool i8_order_allows(bool fused_takes, bool staged_takes) { return !fused_takes && !staged_takes; }
 
+    inline bool i8_expert_takes(int state, const char *gcn, int64_t group_entries, bool supported);
+
+    inline bool i8_layer_takes(int raw_state, bool mmq_free, const char *gcn, int64_t group_entries, bool supported, bool fused_takes, bool staged_takes)
+    {
+        return i8_order_allows(fused_takes, staged_takes) && i8_expert_takes(i8_switch_effective(raw_state, mmq_free), gcn, group_entries, supported);
+    }
+
+    inline bool i8_expert_takes(int state, const char *gcn, int64_t group_entries, bool supported)
+    {
+        if (state == 0 || !supported || group_entries < kI8MinGroupEntries)
+            return false;
+        return state == 1 || i8_expert_class_default(state, gcn);
+    }
+
     inline constexpr int kI8FewRowsDefault = 7;
     inline constexpr int kI8FewRowsSm60 = 6;
 

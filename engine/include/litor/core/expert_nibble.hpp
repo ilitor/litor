@@ -157,9 +157,15 @@ namespace litor::core::nibble
         if (v != nullptr && std::atoi(v) == 0)
             return "LITOR_PREFILL_MMQ=0 (the FP16 prompt path reads GGUF blocks)";
         v = set("LITOR_PF_FUSED");
+        if (v != nullptr && v[0] == '1')
+            return "LITOR_PF_FUSED=1 (the fused prompt kernels read GGUF blocks)";
         v = set("LITOR_FS_SLOTS");
+        if (v != nullptr && std::atoi(v) > 0)
+            return "LITOR_FS_SLOTS (Foresight swaps GGUF blobs into slots)";
         v = set("LITOR_EXPERT_V2");
         v = set("LITOR_KV_GROW");
+        if (v != nullptr && v[0] != '0')
+            return "LITOR_KV_GROW (the elastic K/V moves slots at their GGUF size)";
         v = set("LITOR_EXP_MODE");
         return {};
     }
@@ -187,6 +193,9 @@ namespace litor::core::nibble
         }
         if (c.on && !lay.native)
             err = "LITOR_EXPERT_NIBBLE needs a native pack (native_experts.txt)";
+        for (const int64_t s : c.skip)
+            if (c.on && (s < 0 || s >= lay.n_layers) && err.empty())
+                err = "LITOR_EXPERT_NIBBLE_SKIP: layer " + std::to_string(s) + " is not in the model";
         return out;
     }
 
@@ -215,6 +224,9 @@ namespace litor::core::nibble
 
     int check_gguf(const LayerVram &L, const void *staging, int64_t n, const unsigned long long *slot_ptrs,
                    unsigned long long *bad, void *stream);
+
+    int gather_gguf(const LayerVram &L, const uint8_t * const * slots, int first, int n, void *gu_dst, uint64_t gu_stride,
+                    void *d_dst, uint64_t d_stride, uint64_t zero_bytes, void *stream);
 
     int hash_slots(const LayerVram &L, const unsigned long long *slot_ptrs, int64_t n, unsigned long long *out,
                    void *stream);

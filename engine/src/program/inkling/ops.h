@@ -1,7 +1,20 @@
 #pragma once
 
+#include "trace.h"
+
 namespace
 {
+    fn quantize(const model_t &m, state_t &s, const float *x, int n, int n_tok,
+                cudaStream_t stream) -> void
+    {
+        if (skipped('q'))
+            return;
+        if (m.has_dense)
+            dense_quantize(x, s.act, n, n_tok, stream);
+
+        if (m.has_native)
+            native_quantize_q8_1(x, s.xq, n * n_tok, 1, stream);
+    }
 
     fn gemm_f16(const mat_t &w, state_t &s, const float *x, float *y, int n_tok,
                 cudaStream_t stream, bool x_ready = false) -> void
@@ -66,9 +79,69 @@ namespace
     fn gemv(const mat_t &w, const state_t &s, float *y, int n_tok,
             cudaStream_t stream, const void *xq) -> void;
 
+    fn gemm(const mat_t &w, state_t &s, const float *x, float *y, int n_tok,
+            cudaStream_t stream, const void *xq = nullptr, bool *x_ready = nullptr)
+        -> bool
+    {
+        if (!g_mma || n_tok < g_mma_min)
+            return false;
+        static const bool dense_mmq = []
+        {
+            const char *v = std::getenv("LITOR_INK_DMMQ");
+            return v && *v == '1';
+        }();
+        if (dense_mmq && w.type == 8 && w.n_in % 64 == 0 && w.n_out % 128 == 0)
+        {
+            if (!xq)
+            {
+                native_quantize_q8_1(x, s.xq, (i64)w.n_in * n_tok, 1, stream);
+                xq = s.xq;
+            }
+            if (ink_dense_mmq(w.type, w.data, w.n_in, w.n_out, xq, y, n_tok,
+                              s.mmq_x, stream))
+            {
+                static const bool check =
+                    std::getenv("LITOR_INK_DMMQ_CHECK") != nullptr;
+                if (check)
+                {
+                    static float *ref =
+                        device_zeros<float>((size_t)max_window * 4096);
+                    gemm_f16(w, s, x, ref, n_tok, stream);
+                    compare("dense mmq", y, ref, n_tok, w.n_out, stream);
+                }
+                return true;
+            }
+        }
+
+        if (!(dequant_bf16_supported(w.type) || w.type == 18))
+            return false;
+        gemm_f16(w, s, x, y, n_tok, stream, x_ready && *x_ready);
+        if (x_ready)
+            *x_ready = true;
+
+        static const bool gemm_check =
+            std::getenv("LITOR_INK_GEMM_CHECK") != nullptr;
+        if (gemm_check && native_path(w.type))
+        {
+            static float *ref = device_zeros<float>((size_t)max_window * 4096);
+
+            static u8 *q =
+                device_zeros<u8>(native_q8_1_bytes(4096, 1) * max_window);
+            native_quantize_q8_1(x, q, (i64)w.n_in * n_tok, 1, stream);
+            gemv(w, s, ref, n_tok, stream, q);
+            char what[64];
+            std::snprintf(what, sizeof what, "gemm type %d %dx%d", w.type, w.n_out,
+                          w.n_in);
+            compare(what, y, ref, n_tok, w.n_out, stream);
+        }
+        return true;
+    }
+
     fn gemv(const mat_t &w, const state_t &s, float *y, int n_tok,
             cudaStream_t stream, const void *xq = nullptr) -> void
     {
+        if (skipped('p'))
+            return;
         if (native_path(w.type))
         {
             const size_t column = native_q8_1_bytes(w.n_in, 1);
@@ -90,6 +163,12 @@ namespace
         }
     }
 
+    fn fgemv(const float *w, const float *x, float *y, int n_in, int n_out,
+             int n_tok, cudaStream_t stream) -> void
+    {
+        ink_gemv_f32(w, x, y, n_in, n_out, n_tok, n_in, n_out, stream);
+    }
+
     fn copy(float *dst, const float *src, size_t floats, cudaStream_t stream)
         -> void
     {
@@ -103,12 +182,19 @@ namespace
            cudaStream_t stream, const ink_residual *first = nullptr, int n_sets = 1)
         -> void
     {
+        if (skipped('m'))
+            return;
         ink_states st;
         for (int b = 0; b < n_blocks; ++b)
             st.p[st.n++] = blocks[b];
         st.p[st.n++] = cur;
         ink_mix(st, query, n_q, out, n, n_tok, stream, first, n_sets,
                 (size_t)n_q * n, (size_t)n_q * n_tok * n);
+    }
+
+    fn fold_tails(int n_tok) -> bool
+    {
+        return n_tok == 1 && fused('t') && !g_trace && !skipped('m') && !skipped('e');
     }
 
     fn controls(const layer_t &lay, int first, int count, const float *const *in,
@@ -134,6 +220,8 @@ namespace
                int count, const float *const *in, const float *const *message,
                float *const *out, int n_tok, cudaStream_t stream) -> void
     {
+        if (skipped('c'))
+            return;
         const ink_controls c = controls(lay, first, count, in, message, out);
 
         static const bool check = std::getenv("LITOR_INK_CTRL_CHECK") != nullptr;
@@ -165,6 +253,16 @@ namespace
         }
     }
 
+    fn front_on(const model_t &m, int n_tok) -> bool
+    {
+        static const bool want = []
+        {
+            const char *v = std::getenv("LITOR_INK_FRONT");
+            return v && *v == '1';
+        }();
+        return want && n_tok == 1 && fused('F') && fused('n') && !g_trace && !g_check && !m.has_dense && !skipped('m') && !skipped('c') && ink_front_ok(m.hp.n_embd);
+    }
+
     fn states(const std::vector<float *> &blocks, int n_blocks, const float *cur)
         -> ink_states
     {
@@ -180,6 +278,10 @@ namespace
                    int n_f32 = 0, bool *f32_done = nullptr, bool no_gate = false)
         -> bool
     {
+        if (n_tok != 1 || !fused('g') || !inq[0] || !inq[1] || !inq[2])
+            return false;
+        if (skipped('p'))
+            return true;
         struct job
         {
             const mat_t *w;
@@ -234,20 +336,77 @@ namespace
     {
         const hparams &hp = m.hp;
         const int n = hp.n_embd, hd = hp.head_dim, kvdim = hp.kv_dim();
+        trace("attn_in_q", slot, in[0], (size_t)n_tok * n, stream);
         const float *tau = lay.swa ? nullptr : s.tau;
         stage("mix, control, norm", stream);
+
+        const bool fold_kt = n_tok == 1 && !fused('k') && fused('K') && fused('w') && fused('s') && !g_trace && !skipped('a');
         NativeMvF32 kt[3];
         int n_kt = 0;
         bool kt_done = false;
+        if (n_tok == 1 && fused('k') && fused('K') && !g_trace)
+        {
+            kt[n_kt++] = {lay.sink, in[0], s.sink, hp.n_head};
+            if (lay.k_taps)
+                kt[n_kt++] = {lay.k_taps, in[1], s.k_taps,
+                              hp.n_conv * hp.n_head_kv};
+            if (lay.v_taps)
+                kt[n_kt++] = {lay.v_taps, in[2], s.v_taps,
+                              hp.n_conv * hp.n_head_kv};
+        }
+
+        const bool side_gate = n_tok <= side_gate_max && fused('G') && fused('q') && !g_trace && !skipped('a') && !skipped('p') && inq[0] && native_path(lay.gate.type) && native_path(lay.wo.type);
         const bool grouped =
             group_gemvs(lay, s, inq, n_tok, stream, kt, n_kt, &kt_done, side_gate);
         bool x0_ready = false;
+        if (!grouped)
+        {
+            const bool need_q0 = !inq[0] && (!g_mma || n_tok < g_mma_min);
+            if (need_q0)
+                quantize(m, s, in[0], n, n_tok, stream);
+            const void *q0 = inq[0] ? inq[0] : s.xq;
+            if (!gemm(lay.wq, s, in[0], s.q, n_tok, stream, q0, &x0_ready))
+                gemv(lay.wq, s, s.q, n_tok, stream, inq[0]);
+            if (!gemm(lay.rel, s, in[0], s.r, n_tok, stream, q0, &x0_ready))
+                gemv(lay.rel, s, s.r, n_tok, stream, inq[0]);
+            if (!side_gate && !gemm(lay.gate, s, in[0], s.g, n_tok, stream, q0, &x0_ready))
+                gemv(lay.gate, s, s.g, n_tok, stream, inq[0]);
+        }
+        if (!fold_kt && !kt_done)
+            fgemv(lay.sink, in[0], s.sink, n, hp.n_head, n_tok, stream);
         stage("gemv q, rel, gate, sink", stream);
         bool x1_ready = false;
+        if (!grouped)
+        {
+            const bool same10 = in[1] == in[0];
+            if (!inq[1] && !same10 && (!g_mma || n_tok < g_mma_min))
+                quantize(m, s, in[1], n, n_tok, stream);
+            x1_ready = same10 && x0_ready;
+            if (!gemm(lay.wk, s, in[1], s.k, n_tok, stream, inq[1] ? inq[1] : s.xq,
+                      &x1_ready))
+                gemv(lay.wk, s, s.k, n_tok, stream, inq[1]);
+        }
+        if (lay.k_taps && !fold_kt && !kt_done)
+            fgemv(lay.k_taps, in[1], s.k_taps, n, hp.n_conv * hp.n_head_kv, n_tok,
+                  stream);
+        if (!grouped)
+        {
+            const bool same21 = in[2] == in[1];
+            if (!inq[2] && !same21 && (!g_mma || n_tok < g_mma_min))
+                quantize(m, s, in[2], n, n_tok, stream);
+            bool x2_ready = same21 && x1_ready;
+            if (!gemm(lay.wv, s, in[2], s.v, n_tok, stream, inq[2] ? inq[2] : s.xq,
+                      &x2_ready))
+                gemv(lay.wv, s, s.v, n_tok, stream, inq[2]);
+        }
+        if (lay.v_taps && !fold_kt && !kt_done)
+            fgemv(lay.v_taps, in[2], s.v_taps, n, hp.n_conv * hp.n_head_kv, n_tok,
+                  stream);
         if (side_gate)
             cuda_ok(cudaEventRecord(s.fork, stream), "fork");
 
         stage("gemv k, v, taps", stream);
+        trace("sinks", slot, s.sink, (size_t)n_tok * hp.n_head, stream);
         ink_kv kv;
         kv.k = s.k;
         kv.v = s.v;
@@ -271,13 +430,22 @@ namespace
         const bool batched = s.batch_ids != nullptr && visit_i >= 0;
         stage("kv store", stream);
         ink_attn a;
+        a.store = one && fused('s');
         a.kv = kv;
         a.kv_eps = hp.eps;
+        a.out_q =
+            one && fused('q') && !g_trace && native_path(lay.wo.type) && !side_gate
+                ? s.xq
+                : nullptr;
+        a.warp_decode = one && fused('w');
         a.kv_q4 = kv.kv_q4;
+        a.done = one && (a.warp_decode || fused('a')) ? s.done + 1 : nullptr;
         a.q4_gm = a.done ? reinterpret_cast<int *>(s.done + 1 + hp.n_head_kv)
                          : nullptr;
         a.q4_lg16 =
             (s.elastic ? s.kv_rows : s.n_ctx) <= 262144 ? s.attn_lg16 : nullptr;
+
+        a.gate = g_trace || side_gate ? nullptr : s.g;
         a.q_scale = lay.q_clip;
         a.r_scale = lay.rel_clip;
         a.rel_bias = lay.rel_bias;
@@ -297,6 +465,11 @@ namespace
         a.r_clip = hp.rel_clip;
 
         int n_tok_done = 0;
+        if (g_trace)
+        {
+            trace("kqv", slot, s.att, (size_t)n_tok * hp.q_dim(), stream);
+            ink_gate_mul(s.att, s.g, s.att, (size_t)n_tok * hp.q_dim(), stream);
+        }
 
         if (side_gate)
         {
@@ -309,6 +482,13 @@ namespace
         stage("attention", stream);
 
         float *wo_out = !fold_tails(n_tok) && n_tok >= 32 ? s.conv_tmp : s.a;
+        if (!gemm(lay.wo, s, s.att, wo_out, n_tok, stream))
+        {
+            if ((!a.out_q && !side_gate) || skipped('a'))
+                quantize(m, s, s.att, hp.q_dim(), n_tok, stream);
+            gemv(lay.wo, s, wo_out, n_tok, stream);
+        }
+        trace("attn_out", slot, s.a, (size_t)n_tok * n, stream);
     }
 
     fn route(const model_t &m, const layer_t &lay, state_t &s, const float *f,
@@ -326,6 +506,14 @@ namespace
                 "picks");
     }
 
+    fn distinct(const i32 *ids, size_t n) -> std::vector<i32>
+    {
+        std::vector<i32> picked(ids, ids + n);
+        std::sort(picked.begin(), picked.end());
+        picked.erase(std::unique(picked.begin(), picked.end()), picked.end());
+        return picked;
+    }
+
     fn experts_ref(const model_t &m, const layer_t &lay, state_t &s, const float *f,
                    float *out, int n_tok, cudaStream_t stream) -> void
     {
@@ -338,6 +526,8 @@ namespace
                     float *out, int first, int count, cudaStream_t stream,
                     const ink_residual *tail = nullptr) -> void
     {
+        if (skipped('e'))
+            return;
         const hparams &hp = m.hp;
         const size_t pair = (size_t)first * hp.n_used;
         void *fq = static_cast<u8 *>(s.fq) + ink_q8_1_bytes(hp.n_embd, first);

@@ -1714,6 +1714,24 @@ namespace litor::kernels
             return (unsigned)((rows + quant_rows - 1) / quant_rows);
         }
 
+        __global__ fn read_kernel(const u8 *__restrict__ arena,
+                                  const i64 *__restrict__ slot,
+                                  const i32 *__restrict__ ids, size_t offset,
+                                  size_t chunks, int n_used, float *sink) -> void
+        {
+            int acc = 0;
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+                 i < chunks * n_used; i += (size_t)gridDim.x * blockDim.x)
+            {
+                const int k = (int)(i / chunks);
+                const int4 v =
+                    ((const int4 *)(arena + slot[ids[k]] + offset))[i % chunks];
+                acc ^= v.x ^ v.y ^ v.z ^ v.w;
+            }
+            if (acc == 0x7f3a5c91)
+                sink[0] = 1.0f;
+        }
+
         __global__ fn group_kernel(const i32 *__restrict__ ids, i32 *__restrict__ order,
                                    i32 *__restrict__ lead, int pairs) -> void
         {
@@ -2077,6 +2095,8 @@ namespace litor::kernels
                     ds[(size_t)(2 * kb + h) * rows + r0 + d] = s_ds[h][d];
             }
         }
+        static_assert(sizeof(float) * mq_n * (mq_m + 1) <= 2 * sizeof(mq_stage<false>),
+                      "the epilogue's sums fit in the stages");
 
         __device__ __forceinline__ fn ldsm_x4(int (&r)[4], const void *p) -> void
         {

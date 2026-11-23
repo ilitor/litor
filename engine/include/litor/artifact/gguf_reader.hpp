@@ -413,6 +413,7 @@ namespace litor
                 throw std::runtime_error("GGUF: excessive metadata key count");
             if (n_tensors > (1ull << 20) || n_tensors > size_ / 24ull)
                 throw std::runtime_error("GGUF: excessive tensor count");
+            tensors_.reserve((size_t)n_tensors);
 
             std::set<std::string> names;
             uint64_t align = 32;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "elastic.h"
+
 namespace
 {
     struct hparams
@@ -165,6 +167,272 @@ namespace
     double g_requant_err = 0.0;
     int g_requant_n = 0;
 
+    class loader
+    {
+    public:
+        loader(const GgufFile &file, model_t &model) : file_(file), model_(model)
+        {
+        }
+
+        fn info(const std::string &name) const -> const TensorInfo &
+        {
+            const TensorInfo *t = file_.find(name);
+            if (!t)
+                throw std::runtime_error("missing tensor " + name);
+            return *t;
+        }
+        fn has(const std::string &name) const -> bool
+        {
+            return file_.find(name) != nullptr;
+        }
+
+        fn mat(const std::string &name) const -> mat_t
+        {
+            const TensorInfo &t = info(name);
+            if (t.shape.size() != 2 || !(native_mmvq_supported((int)t.type) || dense_gemv_runs((int)t.type)))
+                throw std::runtime_error(
+                    name + ": " + t.type_name() + " is not a matrix type litor-engine runs");
+            mat_t m{(int)t.type, nullptr, (int)t.shape[0], (int)t.shape[1]};
+            const size_t bytes =
+                native_mmvq_supported(m.type)
+                    ? native_mmvq_weight_bytes(m.type, m.n_in, m.n_out)
+                    : iq_row_bytes(m.type, m.n_in) * (size_t)m.n_out;
+            if (g_attn_quant && name != "output.weight" && quant_bits(m.type) > quant_bits(g_attn_quant) && m.n_in % (g_attn_quant >= 12 && g_attn_quant <= 14 ? 256 : 32) == 0)
+            {
+                void *raw = nullptr, *f32 = nullptr, *out = nullptr;
+                const size_t want =
+                    native_mmvq_weight_bytes(g_attn_quant, m.n_in, m.n_out);
+                cuda_ok(cudaMalloc(&raw, bytes), "cudaMalloc " + name);
+                cuda_ok(cudaMalloc(&f32, (size_t)m.n_in * m.n_out * sizeof(float)),
+                        "cudaMalloc " + name);
+                cuda_ok(cudaMalloc(&out, want), "cudaMalloc " + name);
+                cuda_ok(cudaMemcpy(raw, bytes_of(t, bytes), bytes,
+                                   cudaMemcpyHostToDevice),
+                        "upload " + name);
+                dequant_f32(m.type, raw, 0, m.n_out, m.n_in,
+                            static_cast<float *>(f32), nullptr);
+                ink_requant(g_attn_quant, static_cast<const float *>(f32), out,
+                            m.n_in, m.n_out, nullptr);
+                cuda_ok(cudaDeviceSynchronize(), "re-quantize " + name);
+                static const bool check = []
+                {
+                    const char *v = std::getenv("LITOR_INK_REQUANT_CHECK");
+                    return v && *v == '1';
+                }();
+
+                if (check)
+                {
+                    const size_t count = (size_t)m.n_in * m.n_out;
+                    std::vector<float> a(count), r(count);
+                    cuda_ok(cudaMemcpy(r.data(), f32, count * sizeof(float),
+                                       cudaMemcpyDeviceToHost),
+                            name);
+                    dequant_f32(g_attn_quant, out, 0, m.n_out, m.n_in,
+                                static_cast<float *>(f32), nullptr);
+                    cuda_ok(cudaDeviceSynchronize(), name);
+                    cuda_ok(cudaMemcpy(a.data(), f32, count * sizeof(float),
+                                       cudaMemcpyDeviceToHost),
+                            name);
+                    double d2 = 0, r2 = 0;
+                    for (size_t i = 0; i < count; ++i)
+                        d2 += ((double)a[i] - r[i]) * ((double)a[i] - r[i]),
+                        r2 += (double)r[i] * r[i];
+                    const double e = std::sqrt(d2 / std::max(r2, 1e-30));
+                    g_requant_err += e, ++g_requant_n;
+                    std::fprintf(stderr,
+                                 "requant %s type %d -> %d: rel rms %.4f (mean of "
+                                 "%d: %.4f)\n",
+                                 name.c_str(), (int)t.type, g_attn_quant, e,
+                                 g_requant_n, g_requant_err / g_requant_n);
+                }
+                cudaFree(raw);
+                cudaFree(f32);
+                m.type = g_attn_quant;
+
+                if (dense_repackable(m.type) && !native_path(m.type))
+                {
+                    std::vector<u8> blocks(want),
+                    packed(dense_repacked_bytes(m.type, m.n_in, m.n_out));
+                    cuda_ok(cudaMemcpy(blocks.data(), out, want,
+                                       cudaMemcpyDeviceToHost),
+                            "re-quantize " + name);
+                    cudaFree(out);
+                    dense_repack(m.type, blocks.data(), m.n_in, m.n_out,
+                                 packed.data());
+                    model_.has_dense = true;
+                    m.data = upload(packed.data(), packed.size(), name);
+                    return m;
+                }
+                model_.vram_bytes += want;
+                model_.has_native = true;
+                m.data = out;
+                return m;
+            }
+
+            if (!dense_repackable(m.type) || native_path(m.type))
+            {
+                model_.has_native = model_.has_native || native_path(m.type);
+                model_.has_dense = model_.has_dense || !native_path(m.type);
+                m.data = upload(bytes_of(t, bytes), bytes, name);
+
+                if (m.type == 8 && name != "output.weight" && name != "token_embd.weight")
+                    native_q8_0_sm60_pack_in_place(const_cast<void *>(m.data),
+                                                   m.n_in, m.n_out, name.c_str());
+                return m;
+            }
+            model_.has_dense = true;
+            std::vector<u8> packed(dense_repacked_bytes(m.type, m.n_in, m.n_out));
+            dense_repack(m.type, bytes_of(t, bytes), m.n_in, m.n_out,
+                         packed.data());
+            m.data = upload(packed.data(), packed.size(), name);
+            return m;
+        }
+
+        fn host_f32(const std::string &name, u64 elements) const
+        -> std::vector<float>
+        {
+            const TensorInfo &t = info(name);
+            const int type = (int)t.type;
+            std::vector<float> out(elements);
+            if (type == 0)
+            {
+                std::memcpy(out.data(), bytes_of(t, elements * 4), elements * 4);
+                return out;
+            }
+            if (type == 1 || type == 30)
+            {
+                const u16 *h = static_cast<const u16 *>(bytes_of(t, elements * 2));
+                for (u64 i = 0; i < elements; ++i)
+                {
+                    if (type == 30)
+                    {
+                        const u32 bits = (u32)h[i] << 16;
+                        std::memcpy(&out[i], &bits, 4);
+                    }
+                    else
+                    {
+                        out[i] = half_to_float(h[i]);
+                    }
+                }
+                return out;
+            }
+            if (type == 8 && elements % 32 == 0)
+            {
+                const u64 nb = elements / 32;
+                const u8 *src = static_cast<const u8 *>(bytes_of(t, nb * 34));
+                for (u64 b = 0; b < nb; ++b)
+                {
+                    u16 dh = 0;
+                    std::memcpy(&dh, src + b * 34, 2);
+                    const float d = half_to_float(dh);
+                    const signed char *qs =
+                        reinterpret_cast<const signed char *>(src + b * 34 + 2);
+                    for (int k = 0; k < 32; ++k)
+                        out[b * 32 + k] = d * (float)qs[k];
+                }
+                return out;
+            }
+            const bool dq_ok = type == 2 || type == 6 || type == 7 || type == 11 || type == 12 || type == 13 || type == 14 || type == 20 || type == 23 || type == 42;
+        }
+
+        fn f32(const std::string &name, u64 elements) const -> const float *
+        {
+            const std::vector<float> v = host_f32(name, elements);
+            return static_cast<const float *>(
+                upload(v.data(), v.size() * sizeof(float), name));
+        }
+
+        fn f16(const std::string &name, u64 elements) const -> const void *
+        {
+            void *tmp = nullptr, *d = nullptr;
+            cuda_ok(cudaMalloc(&tmp, v.size() * sizeof(float)),
+                    "cudaMalloc " + name);
+            cuda_ok(cudaMalloc(&d, v.size() * 2), "cudaMalloc " + name);
+            cuda_ok(cudaMemcpy(tmp, v.data(), v.size() * sizeof(float),
+                               cudaMemcpyHostToDevice),
+                    "upload " + name);
+            ink_to_f16(static_cast<const float *>(tmp), d, v.size(), nullptr);
+            cuda_ok(cudaDeviceSynchronize(), "f16 " + name);
+            cuda_ok(cudaFree(tmp), "cudaFree " + name);
+            model_.vram_bytes += v.size() * 2;
+            return d;
+        }
+
+        fn experts(const std::string &name, const std::string &scale,
+                   int n_expert) const -> experts_t
+        {
+            const TensorInfo &t = info(name);
+            if (t.shape.size() != 3 || (int)t.shape[2] != n_expert || !embed_type_supported((int)t.type))
+                throw std::runtime_error(
+                    name + ": " + t.type_name() + " experts are not a type litor-engine runs");
+            experts_t e;
+            e.type = (int)t.type;
+            e.n_in = (int)t.shape[0];
+            e.n_out = (int)t.shape[1];
+            e.bytes = iq_row_bytes(e.type, e.n_in) * (size_t)e.n_out;
+            if (e.bytes == 0 || ((u64)e.n_in * e.n_out) % 256 != 0)
+                throw std::runtime_error(name + ": " + t.type_name() + " rows of " + std::to_string(e.n_in) + " values");
+            e.data = static_cast<const u8 *>(bytes_of(t, e.bytes * n_expert));
+            e.scale = has(scale) ? host_f32(scale, n_expert)
+                                 : std::vector<float>(n_expert, 1.0f);
+            return e;
+        }
+
+        fn bytes_of(const TensorInfo &t, size_t bytes) const -> const void *
+        {
+            if (file_.data_start() + t.offset + bytes > file_.file_size())
+                throw std::runtime_error(t.name + ": data runs past the end of the file");
+            return file_.tensor_data(t);
+        }
+
+    private:
+        static fn half_to_float(u16 h) -> float
+        {
+            const u32 sign = (u32)(h >> 15) << 31, exp = (h >> 10) & 31,
+                      man = h & 1023;
+            u32 bits;
+            if (exp == 0)
+            {
+                if (man == 0)
+                {
+                    bits = sign;
+                }
+                else
+                {
+                    int e = -1;
+                    u32 m = man;
+                    do
+                    {
+                        ++e;
+                        m <<= 1;
+                    } while (!(m & 1024));
+                    bits = sign | (u32)(112 - e) << 23 | (m & 1023) << 13;
+                }
+            }
+            else
+            {
+                bits = sign | (exp == 31 ? 255u : exp + 112) << 23 | man << 13;
+            }
+            float f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        }
+
+        fn upload(const void *src, size_t bytes, const std::string &name) const
+        -> const void *
+        {
+            void *d = nullptr;
+            cuda_ok(cudaMalloc(&d, bytes), "cudaMalloc " + name);
+            cuda_ok(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice),
+                    "upload " + name);
+            model_.vram_bytes += bytes;
+            return d;
+        }
+
+        const GgufFile &file_;
+        model_t &model_;
+    };
+
     fn meta(const GgufFile &f, const std::string &key) -> double
     {
         const MetaValue *v = f.get(key);
@@ -225,6 +493,8 @@ namespace
         }
         hp.n_layer = loop_fmt ? blocks : blocks - (hp.n_pass - 1) * hp.n_core();
         hp.n_visit = loop_fmt ? blocks + (hp.n_pass - 1) * hp.n_core() : blocks;
+
+        loader load(file, m);
         const int n = hp.n_embd;
         m.output = load.mat("output.weight");
         m.output_norm = load.f32("output_norm.weight", n);

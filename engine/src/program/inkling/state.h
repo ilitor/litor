@@ -13,6 +13,7 @@ namespace
         const u8 *staged_dev = nullptr;
 
         i64 *slot = nullptr, *slot_host = nullptr;
+        int turn = 0;
 
         size_t stride = 0;
 
@@ -22,12 +23,15 @@ namespace
         int cap = 0;
 
         bool full = false;
+        std::vector<i32> slot_of;
         std::vector<i32> held;
         std::vector<u64> used;
         std::vector<u8> seen;
         std::vector<int> scratch;
 
         std::vector<u8> lent;
+
+        elastic_t map;
 
         int lent_slot[2][ink_spares] = {};
 
@@ -39,6 +43,7 @@ namespace
         fn stage_from_vram() -> bool
         {
             void *host = nullptr, *seen = nullptr;
+            const size_t n_expert = slot_of.size();
             if (!g_in_place || !full || cudaHostAlloc(&host, stride * n_expert, cudaHostAllocMapped) != cudaSuccess)
             {
                 cudaGetLastError();
@@ -54,17 +59,115 @@ namespace
             return true;
         }
 
+        fn give(int floor, cudaStream_t stream) -> size_t
+        {
+            if (!map.base || map.mapped <= map.chunk)
+                return 0;
+            const int keep =
+                (int)std::min<size_t>(cap, (map.mapped - map.chunk) / stride);
+            if (keep < floor || (!staged_dev && !stage_from_vram()))
+                return 0;
+            bool moved = false;
+            if (moved)
+                cuda_ok(cudaStreamSynchronize(stream), "keep hot expert");
+            cap = keep;
+            held.resize(cap);
+            used.resize(cap);
+            lent.resize(cap);
+            full = false;
+            map.resize(map.mapped - map.chunk);
+            return map.chunk;
+        }
+
         fn take() -> size_t
         {
+            const int most = (int)slot_of.size();
+            if (!map.base || full || cap >= most || map.mapped >= map.reserved)
+                return 0;
             const size_t before = map.mapped;
+            if (!map.resize(map.mapped + map.chunk))
+                return 0;
             cap = (int)std::min<size_t>(most, map.mapped / stride);
+            held.resize(cap, -1);
+            used.resize(cap, 0);
+            lent.resize(cap, 0);
             return map.mapped - before;
+        }
+
+        fn lend(int turn, ink_spares_t &out) -> void
+        {
+            static const float pull_margin = []
+            {
+                const char *p = std::getenv("LITOR_INK_PULL");
+                if (p && *p == '0')
+                    return -1.0f;
+                const char *v = std::getenv("LITOR_INK_PULL_MARGIN");
+                return v ? (float)std::atof(v) : 0.5f;
+            }();
+            for (int i = 0; i < cap; ++i)
+                if (!lent[i])
+                    scratch.push_back(i);
+            const int count =
+                pull_margin < 0.0f ? 0 : std::min(ink_spares, (int)scratch.size());
+            std::partial_sort(scratch.begin(), scratch.begin() + count,
+                              scratch.end(),
+                              [&](int a, int b)
+                              { return warmth(a) < warmth(b); });
+            for (int k = 0; k < count; ++k)
+            {
+                const int at = scratch[k];
+                out.dst[k] = (i64)(uintptr_t)(arena + (size_t)at * stride);
+                out.victim[k] = held[at];
+                lent_slot[turn][k] = at;
+                lent[at] |= (u8)(1 << turn);
+            }
+            out.count = count;
+            out.used = 0;
+            out.arena = (u64)(uintptr_t)arena;
+            out.arena_bytes = (u64)cap * stride;
+            out.allow[0] = out.allow[1] = out.allow[2] = out.allow[3] = 0;
+        }
+
+        fn took(int turn, const i32 *pulls, int count) -> void
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                const int e = pulls[i] & 0xffff,
+                          at = lent_slot[turn][pulls[i] >> 16];
+                if (held[at] >= 0)
+                    slot_of[held[at]] = -1;
+                held[at] = e;
+                slot_of[e] = at;
+                ++uploads;
+            }
+        }
+        fn returned(int turn) -> void
+        {
+            for (u8 &b : lent)
+                b &= (u8) ~(1 << turn);
+        }
+
+        fn tally(const i32 *ids, size_t n) -> void
+        {
+            seen.assign(slot_of.size(), 0);
+            for (size_t i = 0; i < n; ++i)
+            {
+                if (seen[ids[i]])
+                    continue;
+                seen[ids[i]] = 1;
+                ++picks;
+                cold += slot_of[ids[i]] < 0;
+            }
         }
 
         fn note(const i32 *ids, size_t n, float margin, cudaStream_t stream,
                 int n_tok = 1) -> void
         {
+            warm(ids, n, n_tok);
             const u64 before = uploads;
+            seen.assign(slot_of.size(), 0);
+            if (uploads != before)
+                send_slots(stream);
         }
 
         fn ensure(const std::vector<i32> &picked, u64 clock, cudaStream_t stream)
@@ -75,6 +178,8 @@ namespace
                     "the expert cache is smaller than one pass's picks");
             picks += picked.size();
             const u64 before = uploads;
+            if (uploads != before)
+                send_slots(stream);
         }
     };
 
@@ -84,6 +189,8 @@ namespace
               *hist_ffn = nullptr;
         u8 *k_cache = nullptr, *v_cache = nullptr;
         int ring = 0;
+
+        elastic_t k_map, v_map;
     };
 
     struct slot_state
@@ -102,8 +209,10 @@ namespace
         std::vector<visit> visits;
 
         int batch_slots = 1;
+        int active_slot = 0;
         std::vector<slot_state> slot_kv;
         const int *batch_ids = nullptr;
+        u64 graph_epoch = 0, batch_graph_epoch = 0;
 
         std::vector<float *> blocks, bank;
 
@@ -164,6 +273,15 @@ namespace
         i32 *pull_log = nullptr;
         i64 *pull_work = nullptr;
 
+        ink_spares_t *spares_dev = nullptr, *spares_host = nullptr;
+        int spares_turn = 0;
+
+        i32 *log_host[2] = {};
+        cudaEvent_t logged[2];
+
+        int log_n_tok[2] = {0, 0};
+        int log_turn = 0;
+
         bool in_place = false;
         struct rows_t
         {
@@ -202,6 +320,52 @@ namespace
         return on && kv_q4_on(hp);
     }
 
+    fn full_kv_row_bytes(const hparams &hp) -> size_t
+    {
+        return kv_q4_on(hp) ? ink_kv_row_bytes_q4(hp.n_head_kv, hp.head_dim)
+                            : ink_kv_row_bytes(hp.n_head_kv, hp.head_dim);
+    }
+
+    fn full_kv_bytes(const hparams &hp, int rows) -> size_t
+    {
+        const size_t n = kv_q4_on(hp) ? ((size_t)(rows + 31) & ~size_t(31))
+                                      : (size_t)rows;
+        return n * full_kv_row_bytes(hp);
+    }
+
+    fn kv_map(const model_t &m, state_t &s, int rows) -> bool
+    {
+        const size_t kv_row = full_kv_row_bytes(m.hp);
+        const size_t need = full_kv_bytes(m.hp, rows);
+        bool fits = true;
+        size_t least = SIZE_MAX;
+        for (visit &v : s.visits)
+            for (elastic_t *e : {&v.k_map, &v.v_map})
+            {
+                if (!e->base)
+                    continue;
+                const size_t before = e->mapped;
+                fits = fits && e->resize(need);
+                if (e->mapped > before)
+                {
+                    s.vram_bytes += e->mapped - before;
+                    cuda_ok(cudaMemset(e->base + before, 0, e->mapped - before),
+                            "cudaMemset");
+                }
+                else if (before > e->mapped)
+                {
+                    const size_t freed = before - e->mapped;
+                    s.vram_bytes = s.vram_bytes > freed ? s.vram_bytes - freed : 0;
+                }
+                least = std::min(least, e->mapped);
+            }
+        if (least != SIZE_MAX)
+            s.kv_rows = (int)std::min<size_t>(
+                s.n_ctx, kv_q4_on(m.hp) ? ((least / kv_row) & ~size_t(31))
+                                        : (least / kv_row));
+        return fits;
+    }
+
     fn ensure_ref_buffers(const model_t &m, state_t &s) -> void
     {
         if (s.raw)
@@ -221,6 +385,49 @@ namespace
         s.raw_half = raw;
     }
 
+    fn select_slot(state_t &s, int slot) -> void
+    {
+        if (slot == s.active_slot || s.slot_kv.empty())
+            return;
+        std::swap(s.visits, s.slot_kv[s.active_slot].visits);
+        std::swap(s.kv_rows, s.slot_kv[s.active_slot].kv_rows);
+        std::swap(s.visits, s.slot_kv[slot].visits);
+        std::swap(s.kv_rows, s.slot_kv[slot].kv_rows);
+        s.active_slot = slot;
+    }
+
+    fn swap_slot_kv(state_t &s, int a, int b) -> void
+    {
+        if (a == b || s.slot_kv.empty())
+            return;
+        if (a == s.active_slot)
+        {
+            std::swap(s.visits, s.slot_kv[b].visits);
+            std::swap(s.kv_rows, s.slot_kv[b].kv_rows);
+        }
+        else if (b == s.active_slot)
+        {
+            std::swap(s.visits, s.slot_kv[a].visits);
+            std::swap(s.kv_rows, s.slot_kv[a].kv_rows);
+        }
+        else
+        {
+            std::swap(s.slot_kv[a], s.slot_kv[b]);
+        }
+        ++s.batch_graph_epoch;
+    }
+
+    fn visit_of(state_t &s, int slot, int layer_i) -> visit &
+    {
+        return slot == s.active_slot ? s.visits[layer_i]
+                                     : s.slot_kv[slot].visits[layer_i];
+    }
+
+    fn kv_rows_of(const state_t &s, int slot) -> int
+    {
+        return slot == s.active_slot ? s.kv_rows : s.slot_kv[slot].kv_rows;
+    }
+
     fn make_state(const model_t &m, int n_ctx, int batch_slots = 1) -> state_t
     {
         const hparams &hp = m.hp;
@@ -231,6 +438,8 @@ namespace
         state_t s;
         s.n_ctx = n_ctx;
         const char *elastic = std::getenv("LITOR_INK_ELASTIC");
+        s.elastic =
+            g_in_place && elastic_t::supported() && (elastic ? *elastic != '0' : n_ctx > elastic_ctx || g_force_elastic);
         s.kv_rows = n_ctx;
         size_t bytes_extra = 0, floats = 0;
         for (float **f : {&s.x, &s.a, &s.prelude, &s.bank_last})
@@ -266,6 +475,8 @@ namespace
         }
         const int n_blocks = (hp.n_layer + hp.block - 1) / hp.block;
         const int n_bank_buf = std::max(1, hp.n_core() / hp.block);
+        s.blocks.resize(n_blocks);
+        s.bank.resize(n_bank_buf);
         for (float *&b : s.blocks)
             take(&b, win * n);
         for (float *&b : s.bank)
@@ -286,6 +497,14 @@ namespace
         s.ids_all = s.pull_log + (size_t)hp.n_visit * pull_row;
         s.ids_dev = s.ids_all;
         s.pull_work = device_zeros<i64>(1 + 2 * ink_spares);
+        s.spares_dev = device_zeros<ink_spares_t>(hp.n_layer);
+        s.spares_host = pinned<ink_spares_t>((size_t)slot_turns * hp.n_layer);
+        for (int i = 0; i < 2; ++i)
+        {
+            s.log_host[i] = pinned<i32>((size_t)hp.n_visit * (pull_row + log_tokens * hp.n_used));
+            cuda_ok(cudaEventCreateWithFlags(&s.logged[i], cudaEventDisableTiming),
+                    "cudaEventCreate");
+        }
         s.weights_dev = device_zeros<float>(win * hp.n_used);
         s.pick_host = pinned<i32>(logit_rows);
         for (cudaEvent_t &e : s.picked)
@@ -386,7 +605,18 @@ namespace
         s.check_worst.assign(hp.n_layer, 0.0);
         s.vram_bytes = floats * sizeof(float) + bytes_extra;
         init_visits(s.visits);
+        if (s.elastic && !kv_map(m, s, 1))
+            throw std::runtime_error("no VRAM for the KV caches' first chunk");
         s.batch_slots = std::clamp(batch_slots, 1, logit_rows);
+        if (s.batch_slots > 1)
+        {
+            s.slot_kv.resize(s.batch_slots);
+            for (int k = 1; k < s.batch_slots; ++k)
+            {
+                init_visits(s.slot_kv[k].visits);
+                s.slot_kv[k].kv_rows = s.elastic ? 0 : n_ctx;
+            }
+        }
         return s;
     }
 
@@ -406,6 +636,7 @@ namespace
             return v ? (*v == '1' ? 1 : 0) : -1;
         }();
         const bool compact_q8 = env_nvfp4 == 1;
+        s.residents.resize(hp.n_layer);
         size_t spent = 0;
         for (int l = 0; l < hp.n_layer; ++l)
         {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "graphs.h"
+
 namespace
 {
     using steady = std::chrono::steady_clock;
@@ -34,6 +36,12 @@ namespace
     fn parse(int argc, char **argv) -> options
     {
         options o;
+        if (o.model.empty() || (o.tokens.empty() && !o.serve))
+            throw std::runtime_error(
+                "usage: litor-engine -m model.gguf (--tokens id,id,... [-n N] "
+                "[--top K] [--check] "
+                "[--trace] | --serve) [--ctx N] [--experts fast|ref] "
+                "[--expert-cache-mib N]");
         return o;
     }
 }

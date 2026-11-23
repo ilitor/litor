@@ -68,6 +68,17 @@ namespace litor::core
     inline int32_t spec_pick(const SpecP &P, const double *w, double sum, float u)
     {
         double cum = 0.0;
+        int last = -1;
+        for (int i = 0; i < P.n; ++i)
+        {
+            if (!(w[i] > 0.0))
+                continue;
+            last = i;
+            cum += w[i] / sum;
+            if ((double)u < cum)
+                return P.id[i];
+        }
+        return last >= 0 ? P.id[last] : P.id[P.n > 0 ? P.n - 1 : 0];
     }
 
     inline int32_t spec_sample(const SpecP &P, float u_pick)

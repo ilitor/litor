@@ -24,6 +24,7 @@ namespace litor::core
             std::map<const void *, uint64_t> sim_ptrs;
             uint64_t soft_bytes = 0;
             uint64_t hard_bytes = 0;
+            bool taken = false;
             uint64_t arena_pinned = 0;
             int hard_retries = 0;
             State()
@@ -97,6 +98,9 @@ namespace litor::core
     inline void pin_reserve_take()
     {
         std::lock_guard<std::mutex> g(s.mu);
+        if (s.taken)
+            return;
+        s.taken = true;
         const uint64_t soft_mib = pin_detail::soft_reserve_default_mib();
         if (soft_mib == 0)
             return;
