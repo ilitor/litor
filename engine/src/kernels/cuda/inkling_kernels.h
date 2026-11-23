@@ -5710,6 +5710,7 @@ namespace litor::kernels
         int sms = 0, dev = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        const u8 *pr = (const u8 *)proxy;
         const q81 *xr = (const q81 *)xq;
         cx int proxy_threads = hp_warps * 32;
         const bool g64 = bits == 1 && head_g64_on();
