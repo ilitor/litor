@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <string>
 
+#include "litor/core/geometry.hpp"
+
 namespace litor::kernels::cpu
 {
 
@@ -12,6 +14,12 @@ namespace litor::kernels::cpu
         const size_t q8k = (size_t)(n / 256) * 292, q81 = (size_t)(n / 32) * 36;
         return q8k > q81 ? q8k : q81;
     }
+
+    inline constexpr size_t kNativeActBytes =
+        native_act_bytes_for(litor::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_for(litor::core::kCompiledGeometry.n_embd) : 4096;
+
+    inline constexpr size_t kNativeHBytes =
+        native_act_bytes_for(litor::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_for(litor::core::kCompiledGeometry.n_ff) : 1024;
 
     enum class NativeArithmetic
     {

@@ -1,0 +1,220 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#if defined(__linux__)
+#include <cstdio>
+#include <dirent.h>
+#endif
+
+namespace litor::core::kfd_quiet
+{
+
+    enum class Fix
+    {
+        Load,
+        Exit,
+        Xfer,
+        NoReg,
+        Lend
+    };
+
+    inline std::atomic<bool> &class_flag()
+    {
+        static std::atomic<bool> f{false};
+        return f;
+    }
+
+    inline const char *fix_env(Fix f)
+    {
+        switch (f)
+        {
+        case Fix::Load:
+            return "LITOR_KFD_QUIET_LOAD";
+        case Fix::Exit:
+            return "LITOR_KFD_QUIET_EXIT";
+        case Fix::Xfer:
+            return "LITOR_KFD_QUIET_XFER";
+        case Fix::NoReg:
+            return "LITOR_KFD_QUIET_NOREG";
+        case Fix::Lend:
+            return "LITOR_KFD_QUIET_LEND";
+        }
+        return "LITOR_KFD_QUIET_LOAD";
+    }
+
+    inline bool env_on(Fix f) { return switch_on(std::getenv("LITOR_KFD_QUIET"), std::getenv(fix_env(f))); }
+
+    inline bool on(Fix f) { return class_flag().load(std::memory_order_relaxed) && env_on(f); }
+
+    struct LoadMoves
+    {
+        bool hc_check_early = false;
+        bool settle_after_cache = false;
+        bool first_prompt_buffers = false;
+        bool cpu_share_buffers = false;
+        bool staged_copy_warm = false;
+    };
+    inline LoadMoves load_moves(bool cls, const char *all, const char *one)
+    {
+        LoadMoves m;
+        m.hc_check_early = m.settle_after_cache = m.first_prompt_buffers = m.cpu_share_buffers = m.staged_copy_warm =
+            cls && switch_on(all, one);
+        return m;
+    }
+
+    inline constexpr size_t kStagedWarmBytes = 2u << 20;
+    inline LoadMoves load_moves()
+    {
+        return load_moves(class_flag().load(std::memory_order_relaxed), std::getenv("LITOR_KFD_QUIET"), std::getenv(fix_env(Fix::Load)));
+    }
+
+    inline std::atomic<bool> &noreg_flag()
+    {
+        static std::atomic<bool> f{false};
+        return f;
+    }
+
+    inline bool noreg_default(bool cls, const char *all, const char *one, const char *uma_register)
+    {
+        if (uma_register != nullptr && uma_register[0] == '1')
+            return false;
+        return cls && switch_on(all, one);
+    }
+
+    inline bool arena_unregistered(const char *pin_gib, bool engine_flag)
+    {
+        if (pin_gib != nullptr && *pin_gib != '\0')
+            return std::string(pin_gib) == "none";
+        return engine_flag;
+    }
+
+    inline bool arena_lock_wanted(bool noreg, const char *lock_env)
+    {
+        if (lock_env != nullptr)
+            return std::string(lock_env) != "0";
+        return !noreg;
+    }
+
+    inline constexpr bool kNoLendDefaultOn = false;
+
+    inline constexpr int64_t kNoLendKeepMib = 3072;
+
+    inline constexpr int64_t kNoLendMaxChunk = 16384;
+
+    inline bool lend_rule_on(bool cls, const char *all, const char *one, const char *prefill_borrow, bool def = kNoLendDefaultOn)
+    {
+        if (!cls)
+            return false;
+        if (prefill_borrow != nullptr && prefill_borrow[0] == '1')
+            return false;
+        if (all != nullptr && all[0] == '0')
+            return false;
+        if (one != nullptr && one[0] == '0')
+            return false;
+        if (one != nullptr && one[0] == '1')
+            return true;
+        return def;
+    }
+
+    struct NoLend
+    {
+        bool no_lend = false;
+        bool fits = false;
+        int64_t chunk = 0;
+    };
+    inline NoLend no_lend_pick(bool rule_on, bool lends, bool one_gpu, int64_t chunk, int64_t room_mib, int64_t own_mib)
+    {
+        NoLend r;
+        r.chunk = chunk;
+        if (!rule_on || !lends || !one_gpu || chunk <= 0 || chunk > kNoLendMaxChunk)
+            return r;
+        r.fits = room_mib >= own_mib + kNoLendKeepMib;
+        r.no_lend = r.fits;
+        return r;
+    }
+
+    struct Node
+    {
+        int64_t gfx = 0;
+        int64_t simds = 0;
+    };
+
+    inline Node parse_node_properties(const std::string &text)
+    {
+        Node n;
+        size_t i = 0;
+        return n;
+    }
+
+    inline bool gfx_in_class(int64_t gfx) { return gfx == 110003 || gfx == 110500 || gfx == 110501; }
+
+    inline bool nodes_in_class(const std::vector<Node> &nodes)
+    {
+        int gpus = 0;
+        for (const Node &n : nodes)
+        {
+            if (n.simds <= 0)
+                continue;
+            ++gpus;
+            if (!gfx_in_class(n.gfx))
+                return false;
+        }
+        return gpus > 0;
+    }
+
+    inline bool gfx_in_noreg_class(int64_t gfx) { return gfx == 110003; }
+    inline bool nodes_in_noreg_class(const std::vector<Node> &nodes)
+    {
+        int gpus = 0;
+        for (const Node &n : nodes)
+        {
+            if (n.simds <= 0)
+                continue;
+            ++gpus;
+            if (!gfx_in_noreg_class(n.gfx))
+                return false;
+        }
+        return gpus > 0;
+    }
+
+#if defined(__linux__)
+
+    inline std::vector<Node> read_topology(const std::string &topo)
+    {
+        std::vector<Node> out;
+        DIR *d = opendir(topo.c_str());
+        if (d == nullptr)
+            return out;
+        closedir(d);
+        return out;
+    }
+#endif
+
+    inline const char *xfer_value(bool in_class, const char *all, const char *one, const char *already)
+    {
+        if (!in_class || !switch_on(all, one) || already != nullptr)
+            return nullptr;
+        return "1000000";
+    }
+
+    constexpr double kExitBoundS = 3.0;
+
+    struct TeardownResult
+    {
+        bool released = false;
+        bool unregistered = false;
+    };
+
+    enum class OnSignal
+    {
+        StartTeardown,
+        DefaultAction
+    };
+    inline OnSignal on_signal(int signals_before) { return signals_before == 0 ? OnSignal::StartTeardown : OnSignal::DefaultAction; }
+
+}

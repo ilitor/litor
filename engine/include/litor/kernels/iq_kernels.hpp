@@ -6,9 +6,17 @@
 namespace litor::kernels
 {
 
+    bool embed_type_supported(int ggml_type) noexcept;
+
+    size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
+
     void quantize_q8_1_rows(const float *x, int64_t n_rows, int64_t n_cols, void *y, void *stream);
 
     void iq_mmvq(int ggml_type, const void *w, const void *x_q8_1, float *y, int n_in, int n_out, int ncols, void *stream);
+    void iq_dequant_f32(int ggml_type, const void *src, int64_t n, float *dst, void *stream);
+
+    void iq_embed_rows(int ggml_type, const void *table, size_t row_bytes, const int32_t *tokens, int64_t n_tok,
+                       int64_t n_embd, float *out, void *stream);
 
     void iq_dequant_gu_f16(int ggml_type, const void *gate, const void *up, int64_t n_ff, int64_t n_embd, uint16_t *dst,
                            void *stream, const float *tail = nullptr);
@@ -102,6 +110,9 @@ namespace litor::kernels
     NativeExpertExpdecParams native_expert_expdec_params();
 
     bool native_expert_expdec_takes(const NativeExpertLayout &L, bool &gu, bool &down);
+
+    bool gemm_iq_f16_grouped(int ty, const void *W, size_t expert_bytes, int n_out, int K, const void *X, int ldx,
+                             const int32_t *bounds, int n_experts, int max_rows, float *Y, int ldy, void *stream);
     void iq_set_old_kernels(bool old);
     bool iq_old_kernels();
 

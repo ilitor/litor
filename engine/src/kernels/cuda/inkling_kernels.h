@@ -32,6 +32,7 @@ namespace litor::kernels
 
         cx int attn_chunks = 64;
         cx int attn_group = 4;
+        cx int attn_rel = 32;
         cx int max_queries = 4;
 
         cx int mix_sums = ink_max_states * (1 + max_queries);
@@ -1500,6 +1501,8 @@ namespace litor::kernels
                                         int chunk, int n_chunks) -> void
         {
             extern __shared__ float s_p[];
+            __shared__ float s_q[attn_group][attn_block], s_r[attn_group][attn_rel],
+            part[33];
 
             __shared__ float s_wg[attn_group][attn_chunks], part_g[33 * attn_group];
             __shared__ bool s_last;
@@ -1718,6 +1721,7 @@ namespace litor::kernels
                                unsigned *done) -> void
         {
             __shared__ __align__(16) float s_q[dec_warps][attn_group][dec_hd];
+            __shared__ __align__(16) float s_r[dec_warps][attn_group][attn_rel];
             const int warp = threadIdx.x / lanes, lane = threadIdx.x % lanes,
                       wid = blockIdx.x * dec_warps + warp;
 
@@ -1772,6 +1776,113 @@ namespace litor::kernels
 #pragma unroll
                 for (int u = 0; u < 4; ++u)
                     o[g][u] = 0.0f;
+            }
+            for (int base = 0; base < count; base += lanes)
+            {
+                const int j = j0 + base + lane;
+                const bool live = base + lane < count;
+                float logit[attn_group], vs = 0.0f;
+#pragma unroll
+                for (int g = 0; g < attn_group; ++g)
+                    logit[g] = neg_inf;
+                if (live)
+                {
+                    const size_t row = (size_t)((p - j) % a.ring_rows) * row_bytes;
+                    const i8 *kr = (const i8 *)a.k_cache + row;
+                    int4 w4[dec_hd / 16];
+#pragma unroll
+                    for (int c = 0; c < dec_hd / 16; ++c)
+                        w4[c] = ((const int4 *)(kr + hk * dec_hd))[c];
+                    const float ks = a.scale * ((const float *)(kr + kv_dim))[hk];
+                    vs = ((const float *)((const i8 *)a.v_cache + row + kv_dim))[hk];
+                    float4 rb[attn_rel / 4];
+                    const bool rel = j < a.extent;
+#pragma unroll
+                    for (int r = 0; r < attn_rel / 4; ++r)
+                        rb[r] = rel && 4 * r < a.n_rel
+                                    ? ((const float4 *)(a.rel_bias + (size_t)j * a.n_rel))[r]
+                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    float dot[attn_group] = {};
+#pragma unroll
+                    for (int c = 0; c < dec_hd / 16; ++c)
+                    {
+                        const int w[4] = {w4[c].x, w4[c].y, w4[c].z, w4[c].w};
+#pragma unroll
+                        for (int u = 0; u < 4; ++u)
+                        {
+                            const float k0 = (float)(i8)w[u],
+                                        k1 = (float)(i8)(w[u] >> 8);
+                            const float k2 = (float)(i8)(w[u] >> 16),
+                                        k3 = (float)(i8)(w[u] >> 24);
+#pragma unroll
+                            for (int g = 0; g < attn_group; ++g)
+                            {
+                                if (g >= group)
+                                    continue;
+                                const float4 q =
+                                    ((const float4 *)s_q[warp][g])[4 * c + u];
+                                dot[g] += q.x * k0 + q.y * k1 + q.z * k2 + q.w * k3;
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int g = 0; g < attn_group; ++g)
+                    {
+                        if (g >= group)
+                            continue;
+                        float bias = 0.0f;
+#pragma unroll
+                        for (int r = 0; r < attn_rel / 4; ++r)
+                        {
+                            const float4 s = ((const float4 *)s_r[warp][g])[r];
+                            bias += s.x * rb[r].x + s.y * rb[r].y + s.z * rb[r].z + s.w * rb[r].w;
+                        }
+                        logit[g] = ks * dot[g] + bias - a.sink[hk * group + g];
+                    }
+                }
+
+                float pw[attn_group] = {};
+#pragma unroll
+                for (int g = 0; g < attn_group; ++g)
+                {
+                    if (g >= group)
+                        continue;
+                    const float top = fmaxf(m[g], lanes_max(logit[g]));
+                    const float keep = expf(m[g] - top),
+                                e = live ? expf(logit[g] - top) : 0.0f;
+                    l[g] = l[g] * keep + lanes_sum(e);
+#pragma unroll
+                    for (int u = 0; u < 4; ++u)
+                        o[g][u] *= keep;
+                    pw[g] = e * vs;
+                    m[g] = top;
+                }
+                const int n = min(lanes, count - base),
+                          first = (p - j0 - base) % a.ring_rows;
+                const i8 *vc = (const i8 *)a.v_cache + hk * dec_hd + 4 * lane;
+                int v4[lanes];
+#pragma unroll
+                for (int k = 0; k < lanes; ++k)
+                {
+                    const int at = first - k < 0 ? first - k + a.ring_rows : first - k;
+                    v4[k] = k < n ? *(const int *)(vc + (size_t)at * row_bytes) : 0;
+                }
+#pragma unroll
+                for (int k = 0; k < lanes; ++k)
+                {
+                    const float x0 = (float)(i8)v4[k], x1 = (float)(i8)(v4[k] >> 8);
+                    const float x2 = (float)(i8)(v4[k] >> 16),
+                                x3 = (float)(i8)(v4[k] >> 24);
+#pragma unroll
+                    for (int g = 0; g < attn_group; ++g)
+                    {
+                        if (g >= group)
+                            continue;
+                        const float pk = __shfl_sync(0xffffffffu, pw[g], k);
+                        o[g][0] += pk * x0, o[g][1] += pk * x1, o[g][2] += pk * x2,
+                        o[g][3] += pk * x3;
+                    }
+                }
             }
             for (int g = 0; g < group; ++g)
             {
@@ -1838,6 +1949,7 @@ namespace litor::kernels
         {
             cx int gr = group_t ? group_t : attn_group;
             __shared__ __align__(16) i8 s_q8[gr][dec_hd];
+            __shared__ __align__(16) float s_r[gr][attn_rel];
             __shared__ float s_qd[gr], s_sink[gr], s_m[d2_warps][gr], s_l[d2_warps][gr];
             __shared__ __align__(16) float s_o[d2_warps][gr][dec_hd];
             __shared__ bool s_last;
@@ -2119,6 +2231,7 @@ namespace litor::kernels
         {
             cx int gr = group_t ? group_t : attn_group;
             __shared__ __align__(16) i8 s_q8[gr][dec_hd];
+            __shared__ __align__(16) float s_r[gr][attn_rel];
             __shared__ int s_qb[gr][4];
             __shared__ float s_qd[gr], s_sink[gr], s_m[d2_warps][gr], s_l[d2_warps][gr];
             __shared__ __align__(16) float s_o[d2_warps][gr][dec_hd];
@@ -2432,6 +2545,7 @@ namespace litor::kernels
         {
             cx int gr = group_t ? group_t : attn_group;
             __shared__ __align__(16) i8 s_q8[gr][dec_hd];
+            __shared__ __align__(16) float s_r[gr][attn_rel];
             __shared__ int s_qb[gr][4];
             __shared__ float s_qd[gr], s_sink[gr];
             const int warp = threadIdx.x / lanes, lane = threadIdx.x % lanes;
@@ -2969,6 +3083,8 @@ namespace litor::kernels
             const size_t row_bytes =
                 a.kv_q4 ? (kv_half + (size_t)a.n_head_kv * 4 * sizeof(u16))
                         : (kv_dim + a.n_head_kv * sizeof(float));
+            const int head = warp / pf_wph, sub = warp % pf_wph, h = hk * group + head;
+            const bool live_warp = head < group;
 
             if (live_warp)
             {
@@ -3389,6 +3505,10 @@ namespace litor::kernels
             int rank = 0;
             for (int o = 0; live && o < n_expert; ++o)
                 rank += score[o] > score[e] || (score[o] == score[e] && o < e);
+            const bool picked = live && rank < n_used;
+            const float sum = block_fold(picked ? sig : 0.0f, part, false);
+            if (!picked)
+                return;
             ids[(size_t)t * n_used + rank] = e;
         }
 
@@ -4007,6 +4127,74 @@ namespace litor::kernels
         check("ink_rms_norm_q8_1");
     }
 
+    fn ink_mix(const ink_states &states, const float *query, int n_q, float *out,
+               int n, int n_tokens, void *stream, const ink_residual *first,
+               int n_sets, size_t q_stride, size_t o_stride) -> void
+    {
+        if (first && n_tokens != 1)
+            throw std::runtime_error(
+                "ink_mix: the residual step first takes one token");
+        if (states.n < 1 || states.n > ink_max_states || n_q < 1 || n_q > max_queries || n % 4 != 0)
+            throw std::runtime_error("ink_mix: 1.." + std::to_string(ink_max_states) + " states and 1.." + std::to_string(max_queries) + " queries of a multiple of 4 values");
+        const int threads = std::min(mix_threads, (n / 4 + 31) / 32 * 32);
+        const ink_residual res = first ? *first : ink_residual{};
+        const bool small = states.n <= 6;
+        switch (n_q)
+        {
+        case 1:
+            if (small)
+                launch(mix_kernel<1, 6, true>);
+            else
+                launch(mix_kernel<1, ink_max_states, false>);
+            break;
+        case 2:
+            if (small)
+                launch(mix_kernel<2, 6, false>);
+            else
+                launch(mix_kernel<2, ink_max_states, false>);
+            break;
+        case 3:
+            if (small)
+                launch(mix_kernel<3, 6, true>);
+            else
+                launch(mix_kernel<3, ink_max_states, false>);
+            break;
+        default:
+            if (small)
+                launch(mix_kernel<4, 6, false>);
+            else
+                launch(mix_kernel<4, ink_max_states, false>);
+            break;
+        }
+        check("ink_mix");
+    }
+
+    fn ink_mix_norm_q8_1(const ink_states &states, const float *query, int n_q,
+                         const ink_norms &norms, int n, float eps, bool exact_sum,
+                         void *stream, const ink_residual *first) -> void
+    {
+        if (states.n < 1 || states.n > ink_max_states || (n_q != 1 && n_q != 3) || n % 128 != 0 || n / 4 > mix_threads)
+            throw std::runtime_error("ink_mix_norm_q8_1: bad geometry");
+        const bool small = states.n <= 6;
+        const int threads = n / 4;
+        const ink_residual res = first ? *first : ink_residual{};
+        if (n_q == 1)
+        {
+            if (small)
+                go(mix_norm_q8_1_kernel<1, 6, true>);
+            else
+                go(mix_norm_q8_1_kernel<1, ink_max_states, false>);
+        }
+        else
+        {
+            if (small)
+                go(mix_norm_q8_1_kernel<3, 6, true>);
+            else
+                go(mix_norm_q8_1_kernel<3, ink_max_states, false>);
+        }
+        check("ink_mix_norm_q8_1");
+    }
+
     fn ink_to_f16(const float *src, void *dst, size_t n, void *stream) -> void
     {
         if ((n & 3u) == 0)
@@ -4282,6 +4470,9 @@ namespace litor::kernels
     fn ink_control(const ink_controls &c, float *h, int n, int rank, int n_tokens,
                    void *stream) -> void
     {
+        if (c.n < 1 || c.n > ink_max_controls || n % 4 != 0 || rank % 8 != 0 || rank > control_rank)
+            throw std::runtime_error(
+                "ink_control: 1..3 modules, a rank of 8..128 in eights");
 
         if (n_tokens >= ctrl_tokens && rank == 64 && n % 64 == 0)
         {
@@ -4406,6 +4597,10 @@ namespace litor::kernels
         -> void
     {
         const int group = a.n_head_kv > 0 ? a.n_head / a.n_head_kv : 0;
+        if (group < 1 || group > attn_group || a.n_head % a.n_head_kv != 0 || a.head_dim > attn_block || a.head_dim % 16 != 0 || a.n_rel > attn_rel || (a.out_q && a.head_dim % 32 != 0) || (a.store && n_tokens != 1))
+            throw std::runtime_error("ink_attention: at most 4 query heads a KV "
+                                     "head, even heads of at most 128, 32 "
+                                     "relative dims");
         const size_t smem = (size_t)(group + 1) * chunk * sizeof(float);
 
         static size_t smem_set = 40 * 1024;
@@ -5333,6 +5528,61 @@ namespace litor::kernels
             }
         }
 
+        template <int qtype>
+        __global__ fn __launch_bounds__(hp_warps * 32)
+            head_exact_kernel(const u8 *__restrict__ head, const float *__restrict__ h,
+                              const int *__restrict__ aux, float *__restrict__ logits,
+                              int n_in, float cap) -> void
+        {
+            cx int block_bytes = qtype == 12 ? 144 : 176,
+                   qs_bytes = qtype == 12 ? 16 : 48;
+            const int k = blockIdx.x * hp_warps + threadIdx.x / 32,
+                      lane = threadIdx.x % 32;
+            if (k >= min(aux[hp_count], ink_head_cap))
+                return;
+            const int row = aux[hp_cand + k], nsb = n_in / 256, gi = lane / 4,
+                      t0 = 8 * (lane % 4), j64 = gi / 2, hi = gi % 2;
+            const u8 *r = head + (size_t)row * nsb * block_bytes;
+            float acc = 0.0f;
+            for (int b = 0; b < nsb; ++b)
+            {
+                const u8 *sb = r + (size_t)b * block_bytes;
+                const float d = __half2float(
+                    __ushort_as_half(*reinterpret_cast<const unsigned short *>(sb)));
+                const float dmin = __half2float(
+                    __ushort_as_half(*reinterpret_cast<const unsigned short *>(sb + 2)));
+                const u8 *sc = sb + 4;
+                const int s = gi < 4 ? sc[gi] & 63
+                                     : (sc[gi + 4] & 0xF) | ((sc[gi - 4] >> 6) << 4);
+                const int m =
+                    gi < 4 ? sc[gi + 4] & 63 : (sc[gi + 4] >> 4) | ((sc[gi] >> 6) << 4);
+                const float d1 = d * (float)s, m1 = dmin * (float)m;
+                const uint2 q =
+                    *reinterpret_cast<const uint2 *>(sb + qs_bytes + 32 * j64 + t0);
+                uint2 qh = make_uint2(0u, 0u);
+                if cx (qtype == 13)
+                    qh = *reinterpret_cast<const uint2 *>(sb + 16 + t0);
+                const float4 x0 =
+                    *reinterpret_cast<const float4 *>(h + 256 * b + 32 * gi + t0);
+                const float4 x1 =
+                    *reinterpret_cast<const float4 *>(h + 256 * b + 32 * gi + t0 + 4);
+                const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                {
+                    const u32 word = i < 4 ? q.x : q.y, hword = i < 4 ? qh.x : qh.y;
+                    int v = (int)((word >> (8 * (i % 4) + 4 * hi)) & 0xFu);
+                    if cx (qtype == 13)
+                        v += (int)((hword >> (8 * (i % 4) + 2 * j64 + hi)) & 1u) << 4;
+                    acc += (d1 * (float)v - m1) * xv[i];
+                }
+            }
+            for (int o = 16; o > 0; o >>= 1)
+                acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            if (lane == 0)
+                logits[row] = cap > 0.0f ? cap * fast_tanhf(acc / cap) : acc;
+        }
+
         __global__ fn __launch_bounds__(hp_warps * 32)
             head_exact_q8_packed_kernel(const i8 *__restrict__ qs,
                                         const __half *__restrict__ dpl,
@@ -5352,6 +5602,34 @@ namespace litor::kernels
             for (int b = 0; b < nb; ++b)
                 acc = fmaf(__half2float(__ldg(dr + b)) * (float)__ldg(qr + 32 * b + lane),
                            h[32 * b + lane], acc);
+            for (int o = 16; o > 0; o >>= 1)
+                acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            if (lane == 0)
+                logits[row] = cap > 0.0f ? cap * fast_tanhf(acc / cap) : acc;
+        }
+
+        __global__ fn __launch_bounds__(hp_warps * 32)
+            head_exact_q8_0_kernel(const u8 *__restrict__ head,
+                                   const float *__restrict__ h,
+                                   const int *__restrict__ aux,
+                                   float *__restrict__ logits, int n_in, float cap)
+                -> void
+        {
+            const int k = blockIdx.x * hp_warps + threadIdx.x / 32,
+                      lane = threadIdx.x % 32;
+            if (k >= min(aux[hp_count], ink_head_cap))
+                return;
+            const int row = aux[hp_cand + k], nb = n_in / 32;
+            const u8 *r = head + (size_t)row * nb * 34;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; ++b)
+            {
+                const u8 *blk = r + (size_t)b * 34;
+                const float d = __half2float(
+                    __ushort_as_half(*reinterpret_cast<const unsigned short *>(blk)));
+                acc = fmaf(d * (float)static_cast<i8>(blk[2 + lane]),
+                           h[32 * b + lane], acc);
+            }
             for (int o = 16; o > 0; o >>= 1)
                 acc += __shfl_xor_sync(0xffffffffu, acc, o);
             if (lane == 0)
@@ -5420,6 +5698,58 @@ namespace litor::kernels
         return (unsigned)(sms * per);
     }
 
+    fn ink_head2(const void *proxy, const void *head, int head_type, const void *xq,
+                 const float *h, float *proxy_logits, int *aux, float *logits,
+                 int n_in, int n_valid, int n_padded, float cap, void *stream,
+                 int bits, int select) -> void
+    {
+        const cudaStream_t st = (cudaStream_t)stream;
+        cudaMemsetAsync(aux, 0, (size_t)hp_cand * sizeof(int), st);
+
+        cudaMemsetAsync(aux + hp_max, 0x80, sizeof(int), st);
+        int sms = 0, dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        const q81 *xr = (const q81 *)xq;
+        cx int proxy_threads = hp_warps * 32;
+        const bool g64 = bits == 1 && head_g64_on();
+        if (n_in == 2304 && bits == 1 && g64)
+            head_proxy_gemv_kernel<72, 1, 1><<<proxy_grid<72, 1, 1>(sms), proxy_threads, 0, st>>>(pr, xr, proxy_logits, aux, n_valid, n_padded);
+        else if (n_in == 2304 && bits == 1)
+            head_proxy_gemv_kernel<72, 1, 0><<<proxy_grid<72, 1, 0>(sms), proxy_threads, 0, st>>>(pr, xr, proxy_logits, aux, n_valid, n_padded);
+        else if (n_in == 2304)
+            head_proxy_gemv_kernel<72, 2, 0><<<proxy_grid<72, 2, 0>(sms), proxy_threads, 0, st>>>(pr, xr, proxy_logits, aux, n_valid, n_padded);
+        else if (bits == 1 && g64)
+            head_proxy_gemv_kernel<96, 1, 1><<<proxy_grid<96, 1, 1>(sms), proxy_threads, 0, st>>>(pr, xr, proxy_logits, aux, n_valid, n_padded);
+        else if (bits == 1)
+            head_proxy_gemv_kernel<96, 1, 0><<<proxy_grid<96, 1, 0>(sms), proxy_threads, 0, st>>>(pr, xr, proxy_logits, aux, n_valid, n_padded);
+        else
+            head_proxy_gemv_kernel<96, 2, 0><<<proxy_grid<96, 2, 0>(sms), proxy_threads, 0, st>>>(pr, xr, proxy_logits, aux, n_valid, n_padded);
+        head_hist_kernel<<<(unsigned)(sms * 4), 256, 0, st>>>(proxy_logits, aux, n_padded);
+        head_select_kernel<<<(unsigned)(sms * 4), hp_select_threads, 0, st>>>(proxy_logits, aux, logits, n_padded, std::clamp(select, 1, ink_head_cap));
+        if (head_type == 8)
+        {
+            const int8_t *qs = nullptr;
+            const void *dpl = nullptr;
+            int pn_in = 0, pn_out = 0;
+            if (native_q8_0_packed_lookup(head, &qs, &dpl, &pn_in, &pn_out) && pn_in == n_in)
+                head_exact_q8_packed_kernel
+                        << <
+                    ink_head_cap / hp_warps,
+                hp_warps * 32, 0, st>>>((const i8 *)qs, (const __half *)dpl, h, aux, logits, n_in, cap);
+            else
+                head_exact_q8_0_kernel
+                        << <
+                    ink_head_cap / hp_warps,
+                hp_warps * 32, 0, st>>>((const u8 *)head, h, aux, logits, n_in, cap);
+        }
+        else if (head_type == 12)
+            head_exact_kernel<12><<<ink_head_cap / hp_warps, hp_warps * 32, 0, st>>>((const u8 *)head, h, aux, logits, n_in, cap);
+        else
+            head_exact_kernel<13><<<ink_head_cap / hp_warps, hp_warps * 32, 0, st>>>((const u8 *)head, h, aux, logits, n_in, cap);
+        check("ink_head2");
+    }
+
     __global__ fn head_pick_kernel(const int *__restrict__ aux,
                                    const float *__restrict__ logits,
                                    i32 *__restrict__ out) -> void
@@ -5430,6 +5760,17 @@ namespace litor::kernels
                   w = threadIdx.x / 32;
         float bv = neg_inf;
         int bi = 0x7fffffff;
+        for (int k = threadIdx.x; k < count; k += blockDim.x)
+        {
+            const int i = aux[hp_cand + k];
+            take(logits[i], i);
+        }
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            const float v = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int i = __shfl_xor_sync(0xffffffffu, bi, o);
+            take(v, i);
+        }
         if (lane == 0)
             sv[w] = bv, si[w] = bi;
         __syncthreads();
@@ -5437,6 +5778,12 @@ namespace litor::kernels
             return;
         bv = lane < (int)blockDim.x / 32 ? sv[lane] : neg_inf;
         bi = lane < (int)blockDim.x / 32 ? si[lane] : 0x7fffffff;
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            const float v = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int i = __shfl_xor_sync(0xffffffffu, bi, o);
+            take(v, i);
+        }
         if (lane == 0)
             *out = bi == 0x7fffffff ? 0 : bi;
     }

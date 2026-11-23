@@ -777,6 +777,30 @@ namespace litor::kernels
             {
                 return ((size_t)unit_rows * ((size_t)(n_in / QK8_1) * (a_bytes + b_bytes) + (size_t)(n_in / qk) * c_bytes) + 15) / 16 * 16;
             }
+
+            static __device__ __forceinline__ fn decode(const u8 *m, int unit_rows,
+                                                        int row, int row_parts, int i,
+                                                        const u32 *g) -> part_t
+            {
+                const unsigned k = (unsigned)i / parts_n,
+                               r = (unsigned)row % unit_rows;
+                const u8 *u = m + (size_t)((unsigned)row / unit_rows) * unit_bytes(row_parts * QK8_1, unit_rows);
+                const unsigned at =
+                    (k * unit_rows + r) * parts_n + (unsigned)i % parts_n;
+                return self::decode_raw(
+                    sec{u + at * a_bytes,
+                        u + (unsigned)(unit_rows * row_parts * a_bytes) + at * b_bytes,
+                        u + (unsigned)(unit_rows * row_parts * (a_bytes + b_bytes)) + (k * unit_rows + r) * c_bytes},
+                    g);
+            }
+            static __device__ __forceinline__ fn dot(const u8 *m, int unit_rows,
+                                                     int row, int row_parts,
+                                                     const block_q8_1 *y, int i,
+                                                     const u32 *g) -> float
+            {
+                return part_dot<same_scale, has_bias>(
+                    decode(m, unit_rows, row, row_parts, i, g), y[i]);
+            }
         };
 
         template <>
@@ -1122,6 +1146,77 @@ namespace litor::kernels
                 to[i] = from[i];
         }
 
+        template <int qtype, int iter>
+        __global__ fn __launch_bounds__(block_threads, EXPERT_BPS)
+            gate_up_kernel(const u8 *__restrict__ arena, const i64 *__restrict__ slot,
+                           const i32 *__restrict__ ids,
+                           const block_q8_1 *__restrict__ xq, float *__restrict__ gu,
+                           int n_in, int n_out, int n_used, int per_token, i32 *miss,
+                           const float *__restrict__ weights) -> void
+        {
+            extern __shared__ block_q8_1 sy[];
+            const int token = blockIdx.x / per_token, lane = threadIdx.x % warp_size;
+            __shared__ __align__(16) u32 s_grid[shared_grid<qtype>];
+            stage_grid<qtype>(s_grid);
+            stage_q8_1(sy, xq + (size_t)token * (n_in / QK8_1), n_in / QK8_1);
+            __syncthreads();
+            const int parts = n_in / fmt<qtype>::qk * fmt<qtype>::parts_n,
+                      groups = (n_out + gu_rows - 1) / gu_rows;
+            cx int unit_rows = gu_unit<qtype>;
+            for (int u = (blockIdx.x % per_token) * warps + threadIdx.x / warp_size;
+                 u < groups * n_used; u += per_token * warps)
+            {
+                const int pair = token * n_used + u / groups,
+                          row0 = u % groups * gu_rows;
+
+                if (weights && weights[pair] == 0.0f)
+                    continue;
+                const i64 at = slot[ids[pair]];
+                if (at < 0)
+                {
+                    miss[0] = 1;
+                    continue;
+                }
+                const u8 *mat = arena + at;
+                float acc[gu_rows] = {};
+                if cx (iter > 0)
+                {
+#pragma unroll
+                    for (int k = 0; k < iter; ++k)
+                    {
+                        const int i = lane + k * warp_size, r = i / parts;
+                        const float d = fmt<qtype>::dot(mat, unit_rows, row0 + r, parts,
+                                                        sy, i % parts, s_grid);
+#pragma unroll
+                        for (int j = 0; j < gu_rows; ++j)
+                            acc[j] += r == j ? d : 0.0f;
+                    }
+                }
+                else
+                {
+                    for (int i = lane; i < gu_rows * parts; i += warp_size)
+                    {
+                        const int r = i / parts;
+                        const float d =
+                            row0 + r < n_out
+                                ? fmt<qtype>::dot(mat, unit_rows, row0 + r, parts, sy,
+                                                  i % parts, s_grid)
+                                : 0.0f;
+#pragma unroll
+                        for (int j = 0; j < gu_rows; ++j)
+                            acc[j] += r == j ? d : 0.0f;
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < gu_rows; ++j)
+                {
+                    const float sum = warp_sum(acc[j]);
+                    if (lane == 0 && row0 + j < n_out)
+                        gu[(size_t)pair * n_out + row0 + j] = sum;
+                }
+            }
+        }
+
         __global__ fn situ_quantize_kernel(const float *__restrict__ gu,
                                            const float *__restrict__ scale,
                                            const i32 *__restrict__ ids,
@@ -1313,6 +1408,115 @@ namespace litor::kernels
                 kj[j] = i / fixed_parts;
                 pj[j] = i % fixed_parts;
             }
+            for (int row = blockIdx.x * df_warps + threadIdx.x / warp_size; row < n_out;
+                 row += per_token * df_warps)
+            {
+                float acc = 0.0f;
+                if (total == down_max_parts)
+                {
+#pragma unroll
+                    for (int j = 0; j < unroll_parts; ++j)
+                    {
+                        const int i = lane + j * warp_size;
+                        acc += part_dot_split<fmt_t::has_bias, fmt_t::same_scale>(
+                            fmt_t::decode(s_mat[kj[j]], 1, row, fixed_parts, pj[j],
+                                          s_grid),
+                            s_q0[i], s_q1[i], s_ds[i]);
+                    }
+                }
+                else
+                {
+                    for (int i = lane; i < total; i += warp_size)
+                    {
+                        const int k = i / fixed_parts, p = i % fixed_parts;
+                        acc += part_dot_split<fmt_t::has_bias, fmt_t::same_scale>(
+                            fmt_t::decode(s_mat[k], 1, row, fixed_parts, p, s_grid),
+                            s_q0[i], s_q1[i], s_ds[i]);
+                    }
+                }
+                acc = warp_sum(acc);
+                if (lane == 0)
+                {
+                    if (tail.x)
+                    {
+                        const ink_residual_in rin =
+                            ink_residual_load(tail, row, n_out, p0);
+                        ink_residual_store(tail, rin, acc, row, n_out, p0);
+                    }
+                    else
+                    {
+                        out[row] = acc;
+                    }
+                }
+            }
+        }
+
+        template <int qtype>
+        __global__ fn __launch_bounds__(block_threads, EXPERT_BPS)
+            gate_up_lanes_kernel(const u8 *__restrict__ arena,
+                                 const i64 *__restrict__ slot,
+                                 const i32 *__restrict__ ids,
+                                 const block_q8_1 *__restrict__ xq,
+                                 float *__restrict__ gu, int n_out, int n_used,
+                                 int per_token, i32 *miss,
+                                 const float *__restrict__ weights) -> void
+        {
+            using fmt_t = fmt<qtype>;
+            static_assert(fmt_t::parts_n * gu_rows == warp_size,
+                          "a warp is GU_ROWS rows of PARTS lanes");
+            cx int parts_n = unroll_parts * fmt_t::parts_n;
+            __shared__ int4 s_q0[parts_n], s_q1[parts_n];
+            __shared__ float2 s_ds[parts_n];
+            __shared__ __align__(16) u32 s_grid[shared_grid<qtype>];
+            __shared__ const u8 *s_mat[max_used];
+            __shared__ int s_pair[max_used], s_n_act;
+            const int token = blockIdx.x / per_token, lane = threadIdx.x % warp_size,
+                      r = lane / fmt_t::parts_n, j = lane % fmt_t::parts_n;
+            stage_grid<qtype>(s_grid);
+            stage_split(s_q0, s_q1, s_ds, xq + (size_t)token * parts_n, parts_n);
+            if (threadIdx.x == 0)
+            {
+                int na = 0;
+                for (int k = 0; k < n_used; ++k)
+                {
+                    const int pair = token * n_used + k;
+                    if (weights && weights[pair] == 0.0f)
+                        continue;
+                    const i64 at = slot[ids[pair]];
+                    if (at < 0)
+                    {
+                        miss[0] = 1;
+                        continue;
+                    }
+                    s_mat[na] = arena + at;
+                    s_pair[na] = pair;
+                    ++na;
+                }
+                s_n_act = na;
+            }
+            __syncthreads();
+            const int groups = n_out / gu_rows, n_act = s_n_act;
+            for (int u = (blockIdx.x % per_token) * warps + threadIdx.x / warp_size;
+                 u < groups * n_act; u += per_token * warps)
+            {
+                const int idx = u / groups, pair = s_pair[idx],
+                          row = u % groups * gu_rows + r;
+                const u8 *w = s_mat[idx];
+                float acc = 0.0f;
+#pragma unroll
+                for (int k = 0; k < unroll_parts; ++k)
+                {
+                    const int p = k * fmt_t::parts_n + j;
+                    acc += part_dot_split<fmt_t::has_bias, fmt_t::same_scale>(
+                        fmt_t::decode(w, gu_rows, row, parts_n, p, s_grid), s_q0[p],
+                        s_q1[p], s_ds[p]);
+                }
+#pragma unroll
+                for (int o = 1; o < fmt_t::parts_n; o <<= 1)
+                    acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                if (j == 0)
+                    gu[(size_t)pair * n_out + row] = acc;
+            }
         }
 
         cx int union_max = 4;
@@ -1342,7 +1546,98 @@ namespace litor::kernels
                                                  const i64 *__restrict__ slot,
                                                  int n_pairs, int n_used) -> void
         {
+            if (threadIdx.x < warp_size)
+            {
+                const int l = threadIdx.x;
+
+                const int e = l < n_pairs ? ids[l] : -1 - l;
+                const unsigned same = match_any(e), below = (1u << l) - 1;
+
+                const bool lead = l < n_pairs && (same & below) == 0;
+                const unsigned leads = __ballot_sync(0xffffffffu, lead);
+                const int k = __popc(leads & below);
+                if (lead)
+                {
+                    u.at[k] = slot[e];
+#pragma unroll
+                    for (int t = 0; t < union_max; ++t)
+                        u.pair[k][t] = -1;
+                }
+                __syncwarp();
+                const int mine = __shfl_sync(0xffffffffu, k, __ffs(same) - 1);
+                if (l < n_pairs)
+                    u.pair[mine][l / n_used] = (i8)l;
+                if (l == 0)
+                    u.n = __popc(leads);
+            }
             __syncthreads();
+        }
+
+        template <int qtype>
+        __global__ fn __launch_bounds__(block_threads, EXPERT_BPS)
+            gate_up_union_kernel(const u8 *__restrict__ arena,
+                                 const i64 *__restrict__ slot,
+                                 const i32 *__restrict__ ids,
+                                 const block_q8_1 *__restrict__ xq,
+                                 float *__restrict__ gu, int n_out, int n_used,
+                                 int n_tokens, i32 *miss) -> void
+        {
+            using fmt_t = fmt<qtype>;
+            static_assert(fmt_t::parts_n * gu_rows == warp_size,
+                          "a warp is GU_ROWS rows of PARTS lanes");
+            cx int parts_n = unroll_parts * fmt_t::parts_n;
+            __shared__ int4 s_q0[union_max][parts_n], s_q1[union_max][parts_n];
+            __shared__ float2 s_ds[union_max][parts_n];
+            __shared__ __align__(16) u32 s_grid[shared_grid<qtype>];
+            __shared__ union_t s_u;
+            const int lane = threadIdx.x % warp_size, r = lane / fmt_t::parts_n,
+                      j = lane % fmt_t::parts_n;
+            stage_grid<qtype>(s_grid);
+            for (int t = 0; t < n_tokens; ++t)
+                stage_split(s_q0[t], s_q1[t], s_ds[t], xq + (size_t)t * parts_n,
+                            parts_n);
+            make_union(s_u, ids, slot, n_tokens * n_used, n_used);
+            const int groups = n_out / gu_rows;
+            for (int unit = blockIdx.x * warps + threadIdx.x / warp_size;
+                 unit < groups * s_u.n; unit += gridDim.x * warps)
+            {
+                const int ue = unit / groups, row = unit % groups * gu_rows + r;
+                const i64 at = s_u.at[ue];
+                if (at < 0)
+                {
+                    miss[0] = 1;
+                    continue;
+                }
+                int pr[union_max];
+#pragma unroll
+                for (int t = 0; t < union_max; ++t)
+                    pr[t] = s_u.pair[ue][t];
+                const u8 *w = arena + at;
+                float acc[union_max] = {};
+#pragma unroll
+                for (int k = 0; k < unroll_parts; ++k)
+                {
+                    const int p = k * fmt_t::parts_n + j;
+                    const part_t d = fmt_t::decode(w, gu_rows, row, parts_n, p, s_grid);
+#pragma unroll
+                    for (int t = 0; t < union_max; ++t)
+                        if (pr[t] >= 0)
+                            acc[t] += part_dot_split<fmt_t::has_bias, fmt_t::same_scale>(
+                                d, s_q0[t][p], s_q1[t][p], s_ds[t][p]);
+                }
+#pragma unroll
+                for (int t = 0; t < union_max; ++t)
+                {
+                    if (pr[t] < 0)
+                        continue;
+                    float a = acc[t];
+#pragma unroll
+                    for (int o = 1; o < fmt_t::parts_n; o <<= 1)
+                        a += __shfl_xor_sync(0xffffffffu, a, o);
+                    if (j == 0)
+                        gu[(size_t)pr[t] * n_out + row] = a;
+                }
+            }
         }
 
         template <int qtype>
@@ -1370,6 +1665,38 @@ namespace litor::kernels
             make_union(s_u, ids, slot, n_pairs, n_used);
             const int parts = n_in / fmt<qtype>::qk * fmt<qtype>::parts_n,
                       items = s_u.n * parts;
+            for (int row = blockIdx.x * warps + threadIdx.x / warp_size; row < n_out;
+                 row += gridDim.x * warps)
+            {
+                float acc[union_max] = {};
+                for (int i = lane; i < items; i += warp_size)
+                {
+                    const int ue = i / parts, p = i - ue * parts;
+                    const i64 at = s_u.at[ue];
+                    if (at < 0)
+                        continue;
+                    const part_t d = fmt<qtype>::decode(arena + at + down_at, 1, row,
+                                                        parts, p, s_grid);
+#pragma unroll
+                    for (int t = 0; t < union_max; ++t)
+                    {
+                        const int pr = s_u.pair[ue][t];
+                        if (pr >= 0)
+                            acc[t] +=
+                            s_w[pr] * part_dot<fmt<qtype>::same_scale, fmt<qtype>::has_bias>(
+                                          d, sy[pr * nb + p]);
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < union_max; ++t)
+                {
+                    if (t >= n_tokens)
+                        break;
+                    const float a = warp_sum(acc[t]);
+                    if (lane == 0)
+                        out[(size_t)t * n_out + row] = a;
+                }
+            }
         }
 
         fn lanes_on() -> bool
@@ -1385,6 +1712,108 @@ namespace litor::kernels
         fn row_blocks(int rows) -> unsigned
         {
             return (unsigned)((rows + quant_rows - 1) / quant_rows);
+        }
+
+        __global__ fn group_kernel(const i32 *__restrict__ ids, i32 *__restrict__ order,
+                                   i32 *__restrict__ lead, int pairs) -> void
+        {
+            __shared__ i32 s_id[group_pairs];
+            for (int i = threadIdx.x; i < pairs; i += blockDim.x)
+                s_id[i] = ids[i];
+            __syncthreads();
+            for (int i = threadIdx.x; i < pairs; i += blockDim.x)
+            {
+                const int e = s_id[i];
+                int rank = 0, before = 0, same = 0;
+                for (int j = 0; j < pairs; ++j)
+                {
+                    const int o = s_id[j];
+                    rank += o < e || (o == e && j < i);
+                    before += o == e && j < i;
+                    same += o == e;
+                }
+                order[rank] = i;
+                lead[rank] =
+                    before % ink_group == 0 ? min(ink_group, same - before) : 0;
+            }
+        }
+
+        template <int qtype>
+        __global__ fn rows_kernel(const u8 *__restrict__ arena,
+                                  const i64 *__restrict__ slot, size_t offset,
+                                  const i32 *__restrict__ ids,
+                                  const i32 *__restrict__ order,
+                                  const i32 *__restrict__ lead,
+                                  const block_q8_1 *__restrict__ x, int x_div,
+                                  float *__restrict__ out, int n_in, int n_out,
+                                  int per_unit, i32 *miss, int unit_rows) -> void
+        {
+            extern __shared__ block_q8_1 sy[];
+            const int r = blockIdx.x / per_unit, kn = lead[r],
+                      lane = threadIdx.x % warp_size, nb = n_in / QK8_1;
+            if (kn == 0)
+                return;
+            int pair[ink_group];
+#pragma unroll
+            for (int j = 0; j < ink_group; ++j)
+            {
+                pair[j] = order[r + min(j, kn - 1)];
+                if (j < kn)
+                    stage_q8_1(sy + j * nb, x + (size_t)(pair[j] / x_div) * nb, nb);
+            }
+            __shared__ __align__(16) u32 s_grid[shared_grid<qtype>];
+            stage_grid<qtype>(s_grid);
+            __syncthreads();
+            const i64 at = slot[ids[pair[0]]];
+            if (at < 0)
+            {
+                miss[0] = 1;
+                return;
+            }
+            const int parts = n_in / QK8_1, groups = (n_out + gu_rows - 1) / gu_rows;
+            for (int u = (blockIdx.x % per_unit) * warps + threadIdx.x / warp_size;
+                 u < groups; u += per_unit * warps)
+            {
+                const int row0 = u * gu_rows;
+                const u8 *mat = arena + at + offset;
+                float acc[ink_group][gu_rows];
+#pragma unroll
+                for (int j = 0; j < ink_group; ++j)
+#pragma unroll
+                    for (int q = 0; q < gu_rows; ++q)
+                        acc[j][q] = 0.0f;
+                for (int i = lane; i < gu_rows * parts; i += warp_size)
+                {
+                    const int rr = i / parts, ip = i % parts;
+                    if (row0 + rr >= n_out)
+                        continue;
+                    const part_t p = fmt<qtype>::decode(mat, unit_rows, row0 + rr,
+                                                        parts, ip, s_grid);
+#pragma unroll
+                    for (int j = 0; j < ink_group; ++j)
+                    {
+                        if (j >= kn)
+                            continue;
+                        const float d =
+                            part_dot<fmt<qtype>::same_scale, fmt<qtype>::has_bias>(
+                                p, sy[j * nb + ip]);
+#pragma unroll
+                        for (int q = 0; q < gu_rows; ++q)
+                            acc[j][q] += rr == q ? d : 0.0f;
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < ink_group; ++j)
+#pragma unroll
+                    for (int q = 0; q < gu_rows; ++q)
+                    {
+                        if (j >= kn)
+                            continue;
+                        const float sum = warp_sum(acc[j][q]);
+                        if (lane == 0 && row0 + q < n_out)
+                            out[(size_t)pair[j] * n_out + row0 + q] = sum;
+                    }
+            }
         }
 
         __global__ fn sum_kernel(const i32 *__restrict__ ids,
@@ -1454,6 +1883,35 @@ namespace litor::kernels
                max_experts = 256;
         cx int mq_n = 64;
 
+        __global__ fn sort_kernel(const i32 *__restrict__ ids, i32 *__restrict__ order,
+                                  i32 *__restrict__ bounds, int pairs, int n_expert)
+            -> void
+        {
+            __shared__ int count[max_experts], cursor[max_experts];
+            for (int i = threadIdx.x; i < n_expert; i += blockDim.x)
+                count[i] = 0;
+            __syncthreads();
+            for (int i = threadIdx.x; i < pairs; i += blockDim.x)
+                atomicAdd(&count[ids[i]], 1);
+            __syncthreads();
+
+            if (threadIdx.x == 0)
+            {
+                int sum = 0, tiles = 0;
+                for (int e = 0; e < n_expert; ++e)
+                {
+                    cursor[e] = bounds[e] = sum, sum += count[e];
+                    bounds[n_expert + 1 + e] = tiles,
+                                          tiles += (count[e] + mq_n - 1) / mq_n;
+                }
+                bounds[n_expert] = sum;
+                bounds[2 * n_expert + 1] = tiles;
+            }
+            __syncthreads();
+            for (int i = threadIdx.x; i < pairs; i += blockDim.x)
+                order[atomicAdd(&cursor[ids[i]], 1)] = i;
+        }
+
         __device__ __forceinline__ fn situ_val(float g, float u, float beta,
                                                float inv_beta, float lb, float inv_lb)
             -> float
@@ -1475,6 +1933,100 @@ namespace litor::kernels
             const float s = scale[ids[pair]];
             act[(size_t)pair * n_ff + i] = __float2half(
                 situ_val(row[i] * s, row[n_ff + i] * s, beta, inv_beta, lb, inv_lb));
+        }
+
+        template <int qtype>
+        __global__ fn __launch_bounds__(mm_threads)
+            mma_kernel(const u8 *__restrict__ arena, const i64 *__restrict__ slot,
+                       size_t offset, const i32 *__restrict__ order,
+                       const i32 *__restrict__ bounds, const __half *__restrict__ x,
+                       int x_div, float *__restrict__ y, int n_in, int n_out,
+                       int unit_rows) -> void
+        {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            using namespace nvcuda;
+
+            __shared__ __align__(
+                32) unsigned char tiles[2 * mm_n * mm_ld * sizeof(__half)];
+            __shared__ __align__(16) u32 s_grid[shared_grid<qtype>];
+            __half(*sw)[mm_ld] = (__half(*)[mm_ld])tiles;
+            __half(*sx)[mm_ld] =
+                (__half(*)[mm_ld])(tiles + mm_n * mm_ld * sizeof(__half));
+            const int e = blockIdx.y, r0 = bounds[e] + blockIdx.z * mm_m,
+                      r1 = bounds[e + 1];
+            if (r0 >= r1)
+                return;
+            const i64 at = slot[e];
+            if (at < 0)
+                return;
+            stage_grid<qtype>(s_grid);
+            const int rows = min(mm_m, r1 - r0), n0 = blockIdx.x * mm_n,
+                      warp = threadIdx.x / warp_size, nch = (rows + 15) / 16;
+            const u8 *grid_n = arena + at + offset;
+
+            const int tr = threadIdx.x / 2, th = threadIdx.x % 2;
+            const __half *xr =
+                tr < rows ? x + (size_t)(order[r0 + tr] / x_div) * n_in : nullptr;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[mm_m / 16];
+#pragma unroll
+            for (int i = 0; i < mm_m / 16; ++i)
+                wmma::fill_fragment(acc[i], 0.0f);
+            for (int k0 = 0; k0 < n_in; k0 += mm_k)
+            {
+                __syncthreads();
+                uint4 *dx = (uint4 *)&sx[tr][th * 32];
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    dx[q] = xr ? ((const uint4 *)(xr + k0 + th * 32))[q]
+                               : make_uint4(0, 0, 0, 0);
+                const part_t p = fmt<qtype>::decode(grid_n, unit_rows, n0 + tr,
+                                                    n_in / 32, k0 / 32 + th, s_grid);
+                __half2 *dw = (__half2 *)&sw[tr][th * 32];
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                {
+                    const float s = j < 4 ? p.s0 : p.s1;
+                    const int w = p.w[j];
+                    dw[2 * j] = __floats2half2_rn(s * (float)(i8)w + p.bias,
+                                                  s * (float)(i8)(w >> 8) + p.bias);
+                    dw[2 * j + 1] =
+                        __floats2half2_rn(s * (float)(i8)(w >> 16) + p.bias,
+                                          s * (float)(i8)(w >> 24) + p.bias);
+                }
+                __syncthreads();
+#pragma unroll
+                for (int kk = 0; kk < mm_k; kk += 16)
+                {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>
+                        a;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major>
+                        b;
+                    wmma::load_matrix_sync(b, &sw[warp * 16][kk], mm_ld);
+#pragma unroll
+                    for (int i = 0; i < mm_m / 16; ++i)
+                    {
+                        if (i >= nch)
+                            break;
+                        wmma::load_matrix_sync(a, &sx[i * 16][kk], mm_ld);
+                        wmma::mma_sync(acc[i], a, b, acc[i]);
+                    }
+                }
+            }
+            __syncthreads();
+
+            float (*so)[mm_n + 4] = (float (*)[mm_n + 4]) tiles;
+#pragma unroll
+            for (int i = 0; i < mm_m / 16; ++i)
+                if (i < nch)
+                    wmma::store_matrix_sync(&so[i * 16][warp * 16], acc[i], mm_n + 4,
+                                            wmma::mem_row_major);
+            __syncthreads();
+            for (int i = threadIdx.x; i < rows * mm_n; i += mm_threads)
+            {
+                const int r = i / mm_n, c = i % mm_n;
+                y[(size_t)order[r0 + r] * n_out + n0 + c] = so[r][c];
+            }
+#endif
         }
 
         cx int mq_m = 128, mq_k = 64, mq_p = mq_k + 16, mq_threads = 256;
@@ -1692,6 +2244,12 @@ namespace litor::kernels
             {
                 return raw_load<qtype>(
                     fmt_sec<qtype>(grid_n, unit_rows, row, row_parts, part));
+            }
+            __device__ __forceinline__ fn decode(const dense_raw &r, const u32 *g,
+                                                 int) const -> part_t
+            {
+                return fmt<qtype>::decode_raw(
+                    sec{(const u8 *)r.a, (const u8 *)&r.b, (const u8 *)&r.c}, g);
             }
             __device__ __forceinline__ fn decode_mmq(const dense_raw &r, const u32 *g,
                                                      int) const -> part_t
@@ -1921,6 +2479,40 @@ namespace litor::kernels
             }
         }
 
+        template <int qtype>
+        __global__ fn __launch_bounds__(mq_threads, 2)
+            mmq_kernel(const u8 *__restrict__ arena, const i64 *__restrict__ slot,
+                       size_t offset, const i32 *__restrict__ order,
+                       const i32 *__restrict__ bounds, int n_expert, mq_x x,
+                       float *__restrict__ y, int n_in, int n_out, int unit_rows)
+                -> void
+        {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            __shared__ __align__(16) mq_stage<fmt<qtype>::has_bias> st[2];
+            __shared__ __align__(16) u32 s_grid[shared_grid<qtype>];
+            __shared__ int s_tile[2], s_magic;
+            const i32 *tiles = bounds + n_expert + 1;
+            const int tile = blockIdx.y, me = threadIdx.x;
+            if (tile >= tiles[n_expert])
+                return;
+            if (me < n_expert && tiles[me] <= tile && tile < tiles[me + 1])
+                s_tile[0] = me, s_tile[1] = bounds[me] + (tile - tiles[me]) * mq_n;
+            if (me == 0)
+                s_magic = mq_magic;
+            stage_grid<qtype>(s_grid);
+            __syncthreads();
+            const int e = s_tile[0], r0 = s_tile[1], r1 = bounds[e + 1];
+            const i64 at = slot[e];
+            if (at < 0)
+                return;
+            mmq_tiles(
+                expert_weights<qtype>{arena + at + offset, unit_rows, n_in / QK8_1}, st,
+                s_grid, s_magic, blockIdx.x * mq_m, n_in, min(mq_n, r1 - r0), x, r0,
+                [&](int cp)
+                { return order[r0 + cp]; }, y, n_out);
+#endif
+        }
+
         template <class wt_t>
         __global__ fn __launch_bounds__(mq_threads, 2)
             mmq_dense_kernel(wt_t wt, mq_x x, float *__restrict__ y, int n_in,
@@ -1952,6 +2544,38 @@ namespace litor::kernels
             return mq_x{qs, ds, rows};
         }
 
+        template <int qtype>
+        fn launch_mmq(const ink_expert_layer &e, bool down, const i32 *order,
+                      const i32 *bounds, mq_x x, float *y, int n_expert,
+                      cudaStream_t stream) -> void
+        {
+            static const bool attr = []
+            {
+                cudaFuncSetAttribute(mmq_kernel<qtype>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+                return true;
+            }();
+            (void)attr;
+            const int n_in = down ? e.n_ff : e.n_embd,
+                      n_out = down ? e.n_embd : 2 * e.n_ff;
+
+            const dim3 grid(n_out / mq_m,
+                            (x.rows + mq_n - 1) / mq_n + std::min(n_expert, x.rows));
+            mmq_kernel<qtype><<<grid, mq_threads, 0, stream>>>(e.arena, e.slot, down ? e.down_at : 0, order, bounds, n_expert, x, y, n_in, n_out, down ? 1 : gu_unit<qtype>);
+        }
+
+        template <int qtype>
+        fn launch_mma(const ink_expert_layer &e, bool down, const i32 *order,
+                      const i32 *bounds, const void *x16, int x_div, float *y,
+                      int n_expert, int max_rows, cudaStream_t stream) -> void
+        {
+            const int n_in = down ? e.n_ff : e.n_embd,
+                      n_out = down ? e.n_embd : 2 * e.n_ff;
+            const dim3 grid(n_out / mm_n, n_expert, (max_rows + mm_m - 1) / mm_m);
+            mma_kernel<qtype><<<grid, mm_threads, 0, stream>>>(e.arena, e.slot, down ? e.down_at : 0, order, bounds, (const __half *)x16, x_div, y, n_in, n_out, down ? 1 : gu_unit<qtype>);
+        }
+
         fn blocks_per_token(int units, int n_tokens) -> int
         {
             static const int resident = []
@@ -1974,6 +2598,35 @@ namespace litor::kernels
                                  ? std::min(fixed, resident)
                                  : (resident + n_tokens - 1) / n_tokens;
             return std::max(1, std::min(want, (units + warps - 1) / warps));
+        }
+
+        template <int qtype>
+        fn launch_gate_up(const ink_expert_layer &e, const i32 *ids, const void *xq,
+                          float *gu, int n_tokens, int n_used, i32 *miss,
+                          cudaStream_t stream, const float *weights) -> void
+        {
+            const int n_out = 2 * e.n_ff,
+                      per_token = blocks_per_token(
+                          (n_out + gu_rows - 1) / gu_rows * n_used, n_tokens);
+
+            if cx (fmt<qtype>::parts_n * gu_rows == warp_size)
+            {
+                if (e.n_embd == unroll_parts * fmt<qtype>::qk && n_out % gu_rows == 0 && lanes_on())
+                {
+                    carveout<gate_up_lanes_kernel<qtype>>();
+                    gate_up_lanes_kernel<qtype><<<per_token * n_tokens, block_threads, 0, stream>>>(e.arena, e.slot, ids, (const block_q8_1 *)xq, gu, n_out, n_used, per_token, miss, weights);
+                    return;
+                }
+            }
+            const bool unrolled =
+                gu_rows * (e.n_embd / QK8_1) == unroll_parts * warp_size && n_out % gu_rows == 0 && unroll_on();
+            if (unrolled)
+                carveout<gate_up_kernel<qtype, unroll_parts>>();
+            else
+                carveout<gate_up_kernel<qtype, 0>>();
+            kernel<<<per_token * n_tokens, block_threads, ink_q8_1_bytes(e.n_embd, 1),
+            stream>>>(e.arena, e.slot, ids, (const block_q8_1 *)xq, gu,
+                        e.n_embd, n_out, n_used, per_token, miss, weights);
         }
         fn down_fast_on() -> bool
         {
@@ -2007,6 +2660,24 @@ namespace litor::kernels
             kernel<<<per_token * n_tokens, block_threads,
             ink_q8_1_bytes(e.n_ff, n_used), stream>>>(e.arena, e.slot, e.down_at, ids, weights, e.scale_d, (const block_q8_1 *)act, out, e.n_ff, e.n_embd, n_used, per_token, tail);
         }
+
+        template <int qtype>
+        fn launch_gate_up_union(const ink_expert_layer &e, const i32 *ids,
+                                const void *xq, float *gu, int n_tokens, int n_used,
+                                i32 *miss, cudaStream_t stream) -> void
+        {
+            if cx (fmt<qtype>::parts_n * gu_rows == warp_size)
+            {
+                const int n_out = 2 * e.n_ff;
+                carveout<gate_up_union_kernel<qtype>>();
+                gate_up_union_kernel<qtype><<<blocks_per_token(n_out / gu_rows * n_used * n_tokens, 1),
+                block_threads, 0, stream>>>(e.arena, e.slot, ids, (const block_q8_1 *)xq, gu, n_out, n_used, n_tokens, miss);
+            }
+            else
+            {
+                throw std::runtime_error("ink_expert_gate_up_union: a QK 256 gate|up");
+            }
+        }
         template <int qtype>
         fn launch_down_union(const ink_expert_layer &e, const i32 *ids,
                              const float *weights, const void *act, float *out,
@@ -2035,6 +2706,38 @@ namespace litor::kernels
         const bool qk256 = e.type_gu == 12 || e.type_gu == 13 || e.type_gu == 16 || e.type_gu == 17 || e.type_gu == 18 || e.type_gu == 19 || e.type_gu == 22;
         const int block = ink_expert_block(e.type_d);
         return union_on() && n_tokens >= 2 && n_tokens <= union_max && n_tokens * n_used <= warp_size && qk256 && e.n_embd == unroll_parts * 256 && (2 * e.n_ff) % gu_rows == 0 && block > 0 && e.n_ff % block == 0 && ink_q8_1_bytes(e.n_ff, n_tokens * n_used) <= 48 * 1024;
+    }
+
+    fn ink_expert_gate_up_union(const ink_expert_layer &e, const i32 *ids,
+                                const void *xq, float *gu, int n_tokens, int n_used,
+                                i32 *miss, void *stream) -> void
+    {
+        cudaStream_t s = (cudaStream_t)stream;
+        switch (e.type_gu)
+        {
+        case 12:
+            launch_gate_up_union<12>(e, ids, xq, gu, n_tokens, n_used, miss, s);
+            break;
+        case 13:
+            launch_gate_up_union<13>(e, ids, xq, gu, n_tokens, n_used, miss, s);
+            break;
+        case 16:
+            launch_gate_up_union<16>(e, ids, xq, gu, n_tokens, n_used, miss, s);
+            break;
+        case 17:
+            launch_gate_up_union<17>(e, ids, xq, gu, n_tokens, n_used, miss, s);
+            break;
+        case 18:
+            launch_gate_up_union<18>(e, ids, xq, gu, n_tokens, n_used, miss, s);
+            break;
+        case 19:
+            launch_gate_up_union<19>(e, ids, xq, gu, n_tokens, n_used, miss, s);
+            break;
+        default:
+            launch_gate_up_union<22>(e, ids, xq, gu, n_tokens, n_used, miss, s);
+            break;
+        }
+        check("ink_expert_gate_up_union");
     }
 
     fn ink_expert_down_union(const ink_expert_layer &e, const i32 *ids,
@@ -2279,8 +2982,159 @@ namespace litor::kernels
         check("ink_quantize_q8_1");
     }
 
+    fn ink_expert_gate_up(const ink_expert_layer &e, const i32 *ids, const void *xq,
+                          float *gu, int n_tokens, int n_used, i32 *miss,
+                          void *stream, const float *weights) -> void
+    {
+        const int block = ink_expert_block(e.type_gu);
+        if (block == 0 || e.n_embd % block != 0 || e.n_embd % QK8_1 != 0)
+            throw std::runtime_error("ink_expert_gate_up: type " + std::to_string(e.type_gu) + " rows of " + std::to_string(e.n_embd));
+        cudaStream_t s = (cudaStream_t)stream;
+        switch (e.type_gu)
+        {
+        case 6:
+            launch_gate_up<6>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 7:
+            launch_gate_up<7>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 8:
+            launch_gate_up<8>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 12:
+            launch_gate_up<12>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 13:
+            launch_gate_up<13>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 16:
+            launch_gate_up<16>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 17:
+            launch_gate_up<17>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 18:
+            launch_gate_up<18>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 19:
+            launch_gate_up<19>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 22:
+            launch_gate_up<22>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 39:
+            launch_gate_up<39>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 20:
+            launch_gate_up<20>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        case 40:
+            launch_gate_up<40>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        default:
+            launch_gate_up<42>(e, ids, xq, gu, n_tokens, n_used, miss, s, weights);
+            break;
+        }
+        check("ink_expert_gate_up");
+    }
+
+    fn ink_expert_group(const i32 *ids, i32 *order, i32 *lead, int n_pairs,
+                        void *stream) -> void
+    {
+        if (n_pairs > group_pairs)
+            throw std::runtime_error("ink_expert_group: at most 1024 pairs");
+        group_kernel<<<1, std::min(group_pairs, (n_pairs + 31) / 32 * 32), 0,
+        (cudaStream_t)stream>>>(ids, order, lead, n_pairs);
+        check("ink_expert_group");
+    }
+
     namespace
     {
+        template <int qtype>
+        fn launch_rows(const ink_expert_layer &e, bool down, const i32 *ids,
+                       const i32 *order, const i32 *lead, const void *x, float *out,
+                       int n_pairs, int n_used, i32 *miss, cudaStream_t stream) -> void
+        {
+            const int n_in = down ? e.n_ff : e.n_embd,
+                      n_out = down ? e.n_embd : 2 * e.n_ff;
+            const int per_unit =
+                blocks_per_token((n_out + gu_rows - 1) / gu_rows, n_pairs);
+            rows_kernel<qtype><<<per_unit * n_pairs, block_threads, ink_q8_1_bytes(n_in, ink_group),
+            stream>>>(e.arena, e.slot, down ? e.down_at : 0, ids, order, lead,
+                        (const block_q8_1 *)x, down ? 1 : n_used, out, n_in, n_out,
+                        per_unit, miss, down ? 1 : gu_unit<qtype>);
+        }
+    }
+
+    fn ink_expert_rows(const ink_expert_layer &e, bool down, const i32 *ids,
+                       const i32 *order, const i32 *lead, const void *x, float *out,
+                       int n_pairs, int n_used, i32 *miss, void *stream) -> void
+    {
+        const int type = down ? e.type_d : e.type_gu,
+                  n_in = down ? e.n_ff : e.n_embd, block = ink_expert_block(type);
+        if (block == 0 || n_in % block != 0)
+            throw std::runtime_error("ink_expert_rows: type " + std::to_string(type) + " rows of " + std::to_string(n_in));
+        cudaStream_t s = (cudaStream_t)stream;
+        switch (type)
+        {
+        case 6:
+            launch_rows<6>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                           miss, s);
+            break;
+        case 7:
+            launch_rows<7>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                           miss, s);
+            break;
+        case 8:
+            launch_rows<8>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                           miss, s);
+            break;
+        case 12:
+            launch_rows<12>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        case 13:
+            launch_rows<13>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        case 16:
+            launch_rows<16>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        case 17:
+            launch_rows<17>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        case 18:
+            launch_rows<18>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        case 19:
+            launch_rows<19>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        case 22:
+            launch_rows<22>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        case 39:
+            launch_rows<39>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        case 20:
+            launch_rows<20>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        case 40:
+            launch_rows<40>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        default:
+            launch_rows<42>(e, down, ids, order, lead, x, out, n_pairs, n_used,
+                            miss, s);
+            break;
+        }
+        check("ink_expert_rows");
     }
 
     fn ink_expert_sum(const ink_expert_layer &e, const i32 *ids,
@@ -2512,6 +3366,20 @@ namespace litor::kernels
         }
     }
 
+    fn ink_expert_pull(i64 *slot, ink_spares_t *spares, const i32 *ids, int n_pairs,
+                       const u8 *host, size_t stride, i64 *work, i32 *log,
+                       void *stream, float *weights, float cold_min, int cold_cap,
+                       float cold_mass) -> void
+    {
+        if (stride % 16)
+            throw std::runtime_error(
+                "ink_expert_pull: a slot is a multiple of 16 bytes");
+        const cudaStream_t s = (cudaStream_t)stream;
+        pull_assign_kernel<<<1, warp_size, 0, s>>>(slot, spares, ids, weights, n_pairs, (u64)(uintptr_t)host, (u64)stride, work, log, cold_min, cold_cap, cold_mass);
+        pull_copy_kernel<<<pull_blocks, block_threads, 0, s>>>(work, stride / 16);
+        check("ink_expert_pull");
+    }
+
     fn ink_expert_read(const ink_expert_layer &e, bool down, const i32 *ids,
                        int n_used, float *sink, void *stream) -> size_t
     {
@@ -2525,9 +3393,93 @@ namespace litor::kernels
         return bytes * n_used;
     }
 
+    fn ink_expert_sort(const i32 *ids, i32 *order, i32 *bounds, int n_pairs,
+                       int n_expert, void *stream) -> void
+    {
+        if (n_expert > max_experts)
+            throw std::runtime_error("ink_expert_sort: at most 256 experts");
+        sort_kernel<<<1, 1024, 0, (cudaStream_t)stream>>>(ids, order, bounds, n_pairs, n_expert);
+        check("ink_expert_sort");
+    }
+
+    fn ink_expert_situ_f16(const ink_expert_layer &e, const i32 *ids,
+                           const float *gu, void *act16, int n_pairs, float beta,
+                           float linear_beta, void *stream) -> void
+    {
+        const float inv_beta = 1.0f / beta,
+                    inv_lb = linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f;
+        situ_f16_kernel<<<dim3((e.n_ff + 255) / 256, n_pairs), 256, 0,
+        (cudaStream_t)stream>>>(gu, e.scale_gu, ids, (__half *)act16, e.n_ff, beta, inv_beta,
+                                  linear_beta, inv_lb);
+        check("ink_expert_situ_f16");
+    }
+
     fn ink_mmq_scratch(int rows, int n_in) -> size_t
     {
         return (size_t)rows * n_in / 8 * 9 + 64;
+    }
+
+    fn ink_expert_mmq(const ink_expert_layer &e, bool down, const i32 *order,
+                      const i32 *bounds, const void *xq, int x_div, float *y,
+                      int n_expert, int n_pairs, void *scratch, void *stream)
+        -> bool
+    {
+();
+        const int type = down ? e.type_d : e.type_gu,
+                  n_in = down ? e.n_ff : e.n_embd,
+                  n_out = down ? e.n_embd : 2 * e.n_ff;
+        const int block = ink_expert_block(type);
+        if (!on || block == 0 || n_expert > mq_threads || n_in % mq_k != 0 || n_in % block != 0 || n_out % mq_m != 0)
+            return false;
+        cudaStream_t s = (cudaStream_t)stream;
+        const mq_x x = mmq_gather(xq, order, x_div, n_pairs, n_in, scratch, s);
+        switch (type)
+        {
+        case 6:
+            launch_mmq<6>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 7:
+            launch_mmq<7>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 8:
+            launch_mmq<8>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 12:
+            launch_mmq<12>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 13:
+            launch_mmq<13>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 16:
+            launch_mmq<16>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 17:
+            launch_mmq<17>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 18:
+            launch_mmq<18>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 19:
+            launch_mmq<19>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 22:
+            launch_mmq<22>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 39:
+            launch_mmq<39>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 20:
+            launch_mmq<20>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        case 40:
+            launch_mmq<40>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        default:
+            launch_mmq<42>(e, down, order, bounds, x, y, n_expert, s);
+            break;
+        }
+        check("ink_expert_mmq");
+        return true;
     }
 
     fn ink_dense_mmq(int ggml_type, const void *w, int n_in, int n_out,
@@ -2542,6 +3494,81 @@ namespace litor::kernels
         const dim3 grid(n_out / mq_m, (n_tok + mq_n - 1) / mq_n);
         mmq_dense_kernel<dense_q8><<<grid, mq_threads, 0, s>>>(dense_q8{(const u8 *)w, n_in / QK8_1 * 34}, x, y, n_in, n_out);
         check("ink_dense_mmq");
+        return true;
+    }
+
+    fn ink_expert_mma(const ink_expert_layer &e, bool down, const i32 *order,
+                      const i32 *bounds, const void *x16, int x_div, float *y,
+                      int n_expert, int max_rows, void *stream) -> bool
+    {
+();
+        const int type = down ? e.type_d : e.type_gu,
+                  n_in = down ? e.n_ff : e.n_embd,
+                  n_out = down ? e.n_embd : 2 * e.n_ff;
+        const int block = ink_expert_block(type);
+        if (!tensor_cores || block == 0 || n_in % mm_k != 0 || n_in % block != 0 || n_out % mm_n != 0)
+            return false;
+        cudaStream_t s = (cudaStream_t)stream;
+        switch (type)
+        {
+        case 6:
+            launch_mma<6>(e, down, order, bounds, x16, x_div, y, n_expert,
+                          max_rows, s);
+            break;
+        case 7:
+            launch_mma<7>(e, down, order, bounds, x16, x_div, y, n_expert,
+                          max_rows, s);
+            break;
+        case 8:
+            launch_mma<8>(e, down, order, bounds, x16, x_div, y, n_expert,
+                          max_rows, s);
+            break;
+        case 12:
+            launch_mma<12>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        case 13:
+            launch_mma<13>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        case 16:
+            launch_mma<16>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        case 17:
+            launch_mma<17>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        case 18:
+            launch_mma<18>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        case 19:
+            launch_mma<19>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        case 22:
+            launch_mma<22>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        case 39:
+            launch_mma<39>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        case 20:
+            launch_mma<20>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        case 40:
+            launch_mma<40>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        default:
+            launch_mma<42>(e, down, order, bounds, x16, x_div, y, n_expert,
+                           max_rows, s);
+            break;
+        }
+        check("ink_expert_mma");
         return true;
     }
 

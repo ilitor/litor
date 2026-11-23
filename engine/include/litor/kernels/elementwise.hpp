@@ -11,6 +11,8 @@ namespace litor::kernels
 
     void scale_inplace(float *x, int64_t n, float s, void *stream);
 
+    void add_inplace(float *dst, const float *src, int64_t n, void *stream);
+
     void f32_to_f16_bulk(const float *x, uint16_t *y, int64_t n, void *stream);
 
     void f32_to_bf16_bulk(const float *x, uint16_t *y, int64_t n, void *stream);

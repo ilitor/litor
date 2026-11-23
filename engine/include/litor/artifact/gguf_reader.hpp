@@ -15,6 +15,7 @@
 
 #include "litor/artifact/gguf_split.hpp"
 #include "litor/artifact/model_family.hpp"
+#include "litor/core/geometry.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -256,6 +257,20 @@ namespace litor
         }
     }
 
+    struct TensorInfo
+    {
+        std::string name;
+        std::vector<uint64_t> shape;
+        uint32_t type = 0;
+        uint64_t offset = 0;
+        uint64_t elements() const
+        {
+            uint64_t n = 1;
+            return n;
+        }
+        const char *type_name() const { return ggml_type_name(type); }
+    };
+
     class Cursor
     {
     public:
@@ -290,6 +305,159 @@ namespace litor
         size_t pos_ = 0;
     };
 
+    struct MetaValue
+    {
+        uint64_t u = 0;
+        double f = 0;
+        std::string s;
+        uint64_t count = 0;
+        std::vector<MetaValue> items;
+    };
+
+    class GgufFile
+    {
+    public:
+        explicit GgufFile(const std::string &path) : path_(path)
+        {
+            try
+            {
+                open();
+            }
+            catch (...)
+            {
+                close();
+                throw;
+            }
+        }
+        ~GgufFile() { close(); }
+        GgufFile(const GgufFile &) = delete;
+        GgufFile &operator=(const GgufFile &) = delete;
+        const std::map<std::string, MetaValue> &metadata() const { return meta_; }
+        uint32_t version() const { return version_; }
+        uint64_t data_start() const { return data_start_; }
+        uint64_t file_size() const { return size_; }
+        const std::string &path() const { return path_; }
+        const uint8_t *tensor_data(const TensorInfo &t) const { return base_ + data_start_ + t.offset; }
+
+    private:
+        void open()
+        {
+#ifdef _WIN32
+            HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+                throw std::runtime_error("cannot open " + path_);
+            LARGE_INTEGER li{};
+            GetFileSizeEx(h, &li);
+            size_ = (uint64_t)li.QuadPart;
+            HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            if (!m)
+            {
+                CloseHandle(h);
+                throw std::runtime_error("CreateFileMapping failed");
+            }
+            base_ = (const uint8_t *)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+            if (!base_)
+            {
+                CloseHandle(m);
+                CloseHandle(h);
+                throw std::runtime_error("MapViewOfFile failed");
+            }
+            map_ = m;
+            file_ = h;
+#else
+            int fd = ::open(path_.c_str(), O_RDONLY);
+            if (fd < 0)
+                throw std::runtime_error("cannot open " + path_);
+            fd_ = fd;
+            struct stat st{};
+            if (fstat(fd, &st) != 0)
+                throw std::runtime_error("fstat failed");
+            size_ = (uint64_t)st.st_size;
+            void *p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (p == MAP_FAILED)
+                throw std::runtime_error("mmap failed");
+            base_ = (const uint8_t *)p;
+#endif
+            parse();
+        }
+        void close()
+        {
+#ifdef _WIN32
+            if (base_)
+                UnmapViewOfFile(base_);
+            if (map_)
+                CloseHandle((HANDLE)map_);
+            if (file_)
+                CloseHandle((HANDLE)file_);
+#else
+            if (base_)
+                munmap((void *)base_, size_);
+            if (fd_ >= 0)
+                ::close(fd_);
+#endif
+        }
+
+        void parse()
+        {
+            Cursor c(base_, size_);
+            const uint32_t magic = c.read<uint32_t>();
+            if (magic != 0x46554747u)
+                throw std::runtime_error("not a GGUF file (bad magic)");
+            version_ = c.read<uint32_t>();
+            if (version_ != 3)
+                throw std::runtime_error("GGUF v" + std::to_string(version_) + ", this reader handles v3");
+            const uint64_t n_tensors = c.read<uint64_t>();
+            const uint64_t n_kv = c.read<uint64_t>();
+            if (n_kv > (1ull << 20))
+                throw std::runtime_error("GGUF: excessive metadata key count");
+            if (n_tensors > (1ull << 20) || n_tensors > size_ / 24ull)
+                throw std::runtime_error("GGUF: excessive tensor count");
+
+            std::set<std::string> names;
+            uint64_t align = 32;
+            alignment_ = align;
+            data_start_ = (c.pos() + align - 1) / align * align;
+            if (data_start_ > size_)
+            {
+                if (n_tensors != 0)
+                    throw std::runtime_error("GGUF: data section starts past EOF");
+                data_start_ = size_;
+            }
+        }
+
+        std::string path_;
+        const uint8_t *base_ = nullptr;
+        uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+        uint32_t version_ = 0;
+#ifdef _WIN32
+        void *file_ = nullptr;
+        void *map_ = nullptr;
+#else
+        int fd_ = -1;
+#endif
+        std::vector<TensorInfo> tensors_;
+        std::map<std::string, MetaValue> meta_;
+    };
+
+    inline uint64_t tensor_payload_bytes(const TensorInfo &t)
+    {
+        int be = 0, bb = 0;
+        if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t)be)
+            return 0;
+        uint64_t elements = 1;
+        for (uint64_t d : t.shape)
+        {
+            if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d)
+                return 0;
+            elements *= d;
+        }
+        const uint64_t blocks = elements / (uint64_t)be;
+        if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t)bb)
+            return 0;
+        return blocks * (uint64_t)bb;
+    }
+
     class GgufModel
     {
     public:
@@ -303,11 +471,23 @@ namespace litor
         static GgufModel open(const std::string &any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
 
         size_t size() const { return shards_.size(); }
+        const GgufFile &shard(size_t i) const { return *shards_[i]; }
+
+        const GgufFile &meta() const { return *shards_[0]; }
+
+        bool in_bounds(const TensorInfo &t, size_t s) const
+        {
+            const GgufFile &g = *shards_[s];
+            const uint64_t bytes = tensor_payload_bytes(t);
+            const uint64_t payload = g.file_size() - g.data_start();
+            return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
+        }
 
     private:
         void validate_split() const
         {
             const size_t n = shards_.size();
+            const MetaValue *count0 = shards_[0]->get("split.count");
             if (n == 1)
             {
                 if (count0 && count0->u > 1)
@@ -315,7 +495,114 @@ namespace litor
                                              ", but it was opened as a whole model");
                 return;
             }
+            if (!shards_[0]->get("general.architecture"))
+                throw std::runtime_error("GGUF: " + shards_[0]->path() + " has no general.architecture; the first shard "
+                                                                         "of a split model carries the metadata");
         }
+
+        std::vector<std::unique_ptr<GgufFile>> shards_;
+        std::map<std::string, std::pair<size_t, const TensorInfo *>> index_;
     };
+
+    inline ModelFamily model_family(const GgufFile &g)
+    {
+        const MetaValue *arch = g.get("general.architecture");
+        return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
+    }
+
+    inline std::string read_geometry(const GgufFile &f, core::ModelGeometry &g)
+    {
+        g = core::kCompiledGeometry;
+        const MetaValue *arch = f.get("general.architecture");
+        if (!arch)
+            return "missing general.architecture";
+        if (arch->s != "qwen4exp")
+            return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
+        const std::string p = "qwen4exp.";
+        std::string err;
+
+        int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
+        if (!read_int("attention.value_length", value_length, false) ||
+            !read_int("expert_shared_feed_forward_length", ff_shexp, false))
+            return err;
+        if (value_length != g.head_dim)
+            return p + "attention.value_length = " + std::to_string(value_length) + " and attention.key_length = " +
+                   std::to_string(g.head_dim) + ": the attention kernels use one head width for both";
+        if (ff_shexp != g.n_ff)
+            return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
+                   " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
+                   ": the shared expert is read with the routed experts' width";
+
+        if (g.n_head % g.n_head_kv != 0)
+            return p + "attention.head_count = " + std::to_string(g.n_head) + " is not a multiple of head_count_kv = " +
+                   std::to_string(g.n_head_kv);
+
+        if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads)
+            return p + "ssm.inner_size = " + std::to_string(g.ssm_value_dim) + ", but ssm.state_size x ssm.time_step_rank = " +
+                   std::to_string(g.ssm_state_size * g.ssm_v_heads) + ": the GDN kernels take square heads";
+        g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
+        if (g.n_expert_used > g.n_expert || g.n_expert_used > 64)
+            return p + "expert_used_count = " + std::to_string(g.n_expert_used) + ", the router takes 1.." +
+                   std::to_string(std::min<int64_t>(g.n_expert, 64)) + " of " + std::to_string(g.n_expert) + " experts";
+        if (g.n_rot > g.head_dim || g.n_rot > g.idx_key_dim || g.n_rot % 2)
+            return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
+        return {};
+    }
+
+    inline std::string geometry_unsupported(const core::ModelGeometry &g)
+    {
+        const core::ModelGeometry &c = core::kCompiledGeometry;
+        const Pin pins[] = {
+            {"block_count", &core::ModelGeometry::n_layers},
+            {"embedding_length", &core::ModelGeometry::n_embd},
+            {"full_attention_interval", &core::ModelGeometry::qsa_interval},
+            {"ssm.state_size", &core::ModelGeometry::ssm_state_size},
+            {"ssm.group_count", &core::ModelGeometry::ssm_k_heads},
+            {"ssm.time_step_rank", &core::ModelGeometry::ssm_v_heads},
+            {"ssm.conv_kernel", &core::ModelGeometry::ssm_d_conv},
+            {"ssm.inner_size", &core::ModelGeometry::ssm_value_dim},
+            {"attention.head_count", &core::ModelGeometry::n_head},
+            {"attention.head_count_kv", &core::ModelGeometry::n_head_kv},
+            {"attention.key_length", &core::ModelGeometry::head_dim},
+            {"rope.dimension_count", &core::ModelGeometry::n_rot},
+            {"attention.indexer.head_count", &core::ModelGeometry::idx_q_heads},
+            {"attention.indexer.key_length", &core::ModelGeometry::idx_key_dim},
+            {"attention.compress_ratios", &core::ModelGeometry::idx_block},
+            {"attention.indexer.top_k", &core::ModelGeometry::idx_top_k},
+            {"hyper_connection.count", &core::ModelGeometry::hc},
+            {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr},
+            {"expert_feed_forward_length", &core::ModelGeometry::n_ff},
+        };
+
+        if (std::abs(g.rms_eps - c.rms_eps) > 1e-6 * c.rms_eps)
+        {
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "qwen4exp.attention.layer_norm_rms_epsilon = %g, the kernels are compiled for %g",
+                          g.rms_eps, c.rms_eps);
+            return buf;
+        }
+        return {};
+    }
+
+    inline std::string check_architecture(const GgufFile &f)
+    {
+        const MetaValue *arch = f.get("general.architecture");
+        if (!arch)
+            return "missing general.architecture";
+        const ModelFamily family = model_family_from_arch(arch->s);
+        core::ModelGeometry g;
+        std::string err = read_geometry(f, g);
+        if (err.empty())
+            err = geometry_unsupported(g);
+        return err;
+    }
+
+    inline std::string check_engine_architecture(const GgufFile &g)
+    {
+        std::string err = check_architecture(g);
+        if (!err.empty())
+            return err;
+        return model_family_not_supported(model_family(g));
+    }
 
 }

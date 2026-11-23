@@ -1,10 +1,18 @@
 #pragma once
 
+#include "litor/core/geometry.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace litor::kernels::cpu
 {
+
+    inline constexpr int H = litor::core::kCompiledGeometry.n_embd;
+    inline constexpr int FF = litor::core::kCompiledGeometry.n_ff;
+    inline constexpr int NE = litor::core::kCompiledGeometry.n_expert;
+    static_assert(H == litor::core::kCompiledGeometry.n_embd && FF == litor::core::kCompiledGeometry.n_ff,
+                  "the CPU expert path is compiled for core/geometry.hpp");
     inline constexpr int QK = 64;
     inline constexpr int QKA = 32;
     inline constexpr int BB = 18;

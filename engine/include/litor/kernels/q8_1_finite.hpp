@@ -16,6 +16,7 @@ namespace litor::kernels
     {
 #if defined(LITOR_Q81_FASTMATH_DIV) && defined(__CUDA_ARCH__) && !defined(__HIPCC__)
         float r;
+        asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
         return r;
 #else
         return a / b;

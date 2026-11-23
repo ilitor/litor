@@ -37,6 +37,7 @@ target_compile_options(litor_warnings INTERFACE
 add_library(litor_core STATIC
   src/core/device.cu
   src/core/pinned.cu
+  src/core/graph.cpp
   src/platform/memory.cpp)
 target_include_directories(litor_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(litor_core PUBLIC litor_warnings CUDA::cudart)

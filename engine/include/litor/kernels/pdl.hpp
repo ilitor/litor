@@ -62,6 +62,7 @@ namespace litor::kernels
     {
 #if !defined(__HIPCC__)
 #endif
+        kernel << < grid, block, smem, stream >>> (std::forward<Args>(args)...);
     }
 
 #endif

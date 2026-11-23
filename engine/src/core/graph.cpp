@@ -1,0 +1,140 @@
+#include "litor/core/graph.hpp"
+
+#include "litor/platform/cpu_relax.hpp"
+
+#include <chrono>
+#include <cstdio>
+
+namespace litor::core
+{
+    namespace
+    {
+
+    }
+
+    CapturedGraph &CapturedGraph::operator=(CapturedGraph &&o) noexcept
+    {
+        if (this != &o)
+        {
+            reset();
+            graph_ = o.graph_;
+            exec_ = o.exec_;
+            done_ = o.done_;
+            nodes_ = o.nodes_;
+            o.graph_ = nullptr;
+            o.exec_ = nullptr;
+            o.done_ = nullptr;
+            o.nodes_ = 0;
+        }
+        return *this;
+    }
+
+    void CapturedGraph::reset()
+    {
+        if (exec_)
+        {
+            cudaGraphExecDestroy(exec_);
+            exec_ = nullptr;
+        }
+        if (graph_)
+        {
+            cudaGraphDestroy(graph_);
+            graph_ = nullptr;
+        }
+        if (done_)
+        {
+            cudaEventDestroy(done_);
+            done_ = nullptr;
+        }
+        nodes_ = 0;
+    }
+
+    bool CapturedGraph::end(void *stream, std::string &err)
+    {
+        cudaError_t e = cudaStreamEndCapture((cudaStream_t)stream, &graph_);
+
+        nodes_ = 0;
+        e = cudaGraphGetNodes(graph_, nullptr, &nodes_);
+
+        if (nodes_ == 0)
+        {
+            err = "end: the capture recorded ZERO nodes - the body launched nothing";
+            reset();
+            return false;
+        }
+
+        e = cudaGraphInstantiateWithFlags(&exec_, graph_, cudaGraphInstantiateFlagUseNodePriority);
+
+        e = cudaEventCreateWithFlags(&done_, cudaEventDisableTiming);
+        return true;
+    }
+
+    bool CapturedGraph::launch(void *stream, std::string &err) const
+    {
+        if (!exec_)
+        {
+            err = "launch: not recorded";
+            return false;
+        }
+        cudaError_t e = cudaGraphLaunch(exec_, (cudaStream_t)stream);
+        e = cudaEventRecord(done_, (cudaStream_t)stream);
+        return true;
+    }
+
+    bool CapturedGraph::wait_ms(int timeout_ms) const
+    {
+        if (!done_)
+            return false;
+        for (;;)
+        {
+            const cudaError_t q = cudaEventQuery(done_);
+            if (q == cudaSuccess)
+                return true;
+            if (q != cudaErrorNotReady)
+                return false;
+            if (std::chrono::steady_clock::now() >= deadline)
+                return false;
+            for (int i = 0; i < 64; ++i)
+                litor_cpu_pause();
+        }
+    }
+
+    bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<void()> &body, std::string &err)
+    {
+        const Key k{(int)type, n_tokens};
+        if (graphs_.count(k))
+            return true;
+
+        CapturedGraph g;
+        if (!g.begin(stream_, err))
+            return false;
+        body();
+
+        const cudaError_t body_err = cudaGetLastError();
+        if (!g.end(stream_, err))
+            return false;
+        ++captures_;
+        return true;
+    }
+
+    bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::string &err) const
+    {
+        const CapturedGraph *g = find(type, n_tokens);
+        if (!g)
+        {
+            char buf[128];
+            std::snprintf(buf, sizeof buf, "launch: no graph recorded for %s n=%d", to_string(type), n_tokens);
+            err = buf;
+            return false;
+        }
+        if (!g->launch(stream_, err))
+            return false;
+        if (!g->wait_ms(timeout_ms))
+        {
+            err = "launch: timed out waiting for the graph to complete";
+            return false;
+        }
+        return true;
+    }
+
+}

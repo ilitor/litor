@@ -46,6 +46,15 @@ namespace litor::kernels
         float *keep = nullptr;
     };
 
+    fn ink_mix(const ink_states &states, const float *query, int n_q, float *out,
+               int n, int n_tokens, void *stream,
+               const ink_residual *first = nullptr, int n_sets = 1,
+               size_t q_stride = 0, size_t o_stride = 0) -> void;
+
+    fn ink_mix_norm_q8_1(const ink_states &states, const float *query, int n_q,
+                         const ink_norms &norms, int n, float eps, bool exact_sum,
+                         void *stream, const ink_residual *first = nullptr) -> void;
+
     il cx int ink_max_controls = 3;
 
     struct ink_controls
@@ -252,17 +261,39 @@ namespace litor::kernels
         const float *scale_gu = nullptr;
         const float *scale_d = nullptr;
     };
+
+    il cx int ink_spares = 16;
     struct ink_spares_t
     {
+        i64 dst[ink_spares];
+
+        i32 victim[ink_spares];
         i32 count, used;
 
         u64 arena, arena_bytes;
         u64 allow[4];
     };
 
+    fn ink_expert_pull(i64 *slot, ink_spares_t *spares, const i32 *ids, int n_pairs,
+                       const u8 *host, size_t stride, i64 *work, i32 *log,
+                       void *stream, float *weights = nullptr,
+                       float cold_min = 0.0f, int cold_cap = 0,
+                       float cold_mass = 0.18f) -> void;
+
+    fn ink_expert_gate_up(const ink_expert_layer &e, const i32 *ids, const void *xq,
+                          float *gu, int n_tokens, int n_used, i32 *miss,
+                          void *stream, const float *weights = nullptr) -> void;
+
     fn ink_set_route_min(float share, bool renorm = false) -> void;
 
     il cx int ink_group = 4;
+
+    fn ink_expert_group(const i32 *ids, i32 *order, i32 *lead, int n_pairs,
+                        void *stream) -> void;
+
+    fn ink_expert_rows(const ink_expert_layer &e, bool down, const i32 *ids,
+                       const i32 *order, const i32 *lead, const void *x, float *out,
+                       int n_pairs, int n_used, i32 *miss, void *stream) -> void;
 
     fn ink_expert_sum(const ink_expert_layer &e, const i32 *ids,
                       const float *weights, const float *rows, float *out,
@@ -279,6 +310,9 @@ namespace litor::kernels
 
     fn ink_expert_union_ok(const ink_expert_layer &e, int n_tokens,
                            int n_used) noexcept -> bool;
+    fn ink_expert_gate_up_union(const ink_expert_layer &e, const i32 *ids,
+                                const void *xq, float *gu, int n_tokens, int n_used,
+                                i32 *miss, void *stream) -> void;
     fn ink_expert_down_union(const ink_expert_layer &e, const i32 *ids,
                              const float *weights, const void *act, float *out,
                              int n_tokens, int n_used, void *stream) -> void;
@@ -295,11 +329,24 @@ namespace litor::kernels
                                   bool gate_up, float scale_mult, void *stream)
         -> void;
 
+    fn ink_expert_sort(const i32 *ids, i32 *order, i32 *bounds, int n_pairs,
+                       int n_expert, void *stream) -> void;
+
     fn ink_mmq_scratch(int rows, int n_in) -> size_t;
+    fn ink_expert_mmq(const ink_expert_layer &e, bool down, const i32 *order,
+                      const i32 *bounds, const void *xq, int x_div, float *y,
+                      int n_expert, int n_pairs, void *scratch, void *stream)
+        -> bool;
+    fn ink_expert_mma(const ink_expert_layer &e, bool down, const i32 *order,
+                      const i32 *bounds, const void *x16, int x_div, float *y,
+                      int n_expert, int max_rows, void *stream) -> bool;
 
     fn ink_dense_mmq(int ggml_type, const void *w, int n_in, int n_out,
                      const void *xq, float *y, int n_tok, void *scratch,
                      void *stream) -> bool;
+    fn ink_expert_situ_f16(const ink_expert_layer &e, const i32 *ids,
+                           const float *gu, void *act16, int n_pairs, float beta,
+                           float linear_beta, void *stream) -> void;
 
     fn ink_requant(int to_type, const float *x, void *out, int n_in, int n_out,
                    void *stream) -> void;
@@ -312,6 +359,10 @@ namespace litor::kernels
     fn ink_head_proxy(const float *w, void *proxy, int n_in, int row0, int rows,
                       void *stream, int bits = 2) -> void;
     fn ink_head2_ok(int head_type, int n_in) -> bool;
+    fn ink_head2(const void *proxy, const void *head, int head_type, const void *xq,
+                 const float *h, float *proxy_logits, int *aux, float *logits,
+                 int n_in, int n_valid, int n_padded, float cap, void *stream,
+                 int bits = 2, int select = ink_head_select) -> void;
 
     fn ink_head2_pick(const int *aux, const float *logits, i32 *out, void *stream)
         -> void;

@@ -5,11 +5,16 @@
 namespace litor::kernels
 {
 
+    std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
+
     void native_mmvq_set_multi_exact(bool exact);
     bool native_mmvq_multi_exact();
 
     void native_mmvq_set_b6_rows(int mode);
     int native_mmvq_b6_rows();
+
+    void native_quantize_q8_1(const float *x, void *x_q8_1, int n_in, int ncols,
+                              void *stream);
 
     void native_q5_k_mmvq(const void *weights, const void *x_q8_1, float *y,
                           int n_in, int n_out, int ncols, void *stream);
@@ -71,6 +76,8 @@ namespace litor::kernels
 
     bool native_q8_0_sm60_pack(const void *weights, int n_in, int n_out, const char *what);
     bool native_q8_0_sm60_pack_quiet(const void *weights, int n_in, int n_out, const char *what);
+
+    bool native_q8_0_sm60_pack_in_place(void *weights, int n_in, int n_out, const char *what);
     void native_q8_0_sm60_release(const void *weights);
 
     bool native_q6_k_packed_enabled();
@@ -86,12 +93,33 @@ namespace litor::kernels
     void native_iq4_nl_f32(const void *weights, const float *x, void *scratch_q8_1,
                            float *y, int n_in, int n_out, int ncols, void *stream);
 
+    bool native_mmvq_supported(int ggml_type) noexcept;
+    std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
+    void native_mmvq(int ggml_type, const void *weights, const void *x_q8_1, float *y,
+                     int n_in, int n_out, int ncols, void *stream);
+
     bool native_mmvq_pair(int ggml_type, const void *w1, const void *w2, const void *x_q8_1, float *y1, float *y2,
                           int n_in, int n_out, int ncols, void *stream);
 
     inline constexpr int NATIVE_MV_GROUP = 8;
+    struct NativeMv
+    {
+        const void *w = nullptr;
+        const void *x_q8_1 = nullptr;
+        float *y = nullptr;
+        int n_out = 0;
+    };
 
     inline constexpr int NATIVE_MV_F32 = 4;
+    struct NativeMvF32
+    {
+        const float *w = nullptr;
+        const float *x = nullptr;
+        float *y = nullptr;
+        int n_out = 0;
+    };
+    bool native_mmvq_group(int ggml_type, const NativeMv *mv, int n, int n_in, void *stream,
+                           const NativeMvF32 *f32 = nullptr, int n_f32 = 0);
 
     constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4
                                                                                     : 8; }
