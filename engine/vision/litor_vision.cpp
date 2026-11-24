@@ -1,0 +1,76 @@
+#include "gguf.h"
+#include "llama.h"
+#include "mtmd-helper.h"
+#include "mtmd.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#if defined(_MSC_VER)
+#pragma warning(disable : 4996)
+#endif
+
+namespace
+{
+
+    int projection_dim(const char *path)
+    {
+        gguf_init_params p{};
+        p.no_alloc = true;
+        gguf_context *g = gguf_init_from_file(path, p);
+        if (!g)
+            return 0;
+        const int64_t key = gguf_find_key(g, "clip.vision.projection_dim");
+        const int n = key < 0 ? 0 : (int)gguf_get_val_u32(g, key);
+        gguf_free(g);
+        return n;
+    }
+
+    struct Encoded
+    {
+        size_t n = 0, nx = 0, ny = 0;
+        std::string error;
+    };
+
+}
+
+int main(int argc, char **argv)
+{
+    std::string mmproj, model;
+    bool gpu = false;
+    int threads = 0, max_tokens = 0, min_tokens = 0;
+    if (mmproj.empty())
+    {
+        std::printf("ERR --mmproj <file> is needed\n");
+        return 2;
+    }
+    const int n_embd = projection_dim(mmproj.c_str());
+    if (n_embd <= 0)
+    {
+        std::printf("ERR %s is not a vision projector file\n", mmproj.c_str());
+        return 2;
+    }
+    llama_model *text = nullptr;
+    cp.use_gpu = gpu;
+    cp.print_timings = false;
+    cp.warmup = gpu;
+    if (threads > 0)
+        cp.n_threads = threads;
+    if (min_tokens > 0)
+        cp.image_min_tokens = min_tokens;
+    mtmd_context *ctx = mtmd_init_from_file(mmproj.c_str(), text, cp);
+    std::fprintf(stderr, "litor-vision: tower loaded (%s), rows of %d, at most %d image tokens a picture\n",
+                 gpu ? "GPU" : "CPU", n_embd, max_tokens > 0 ? max_tokens : 4096);
+    std::printf("READY %d mtmd\n", n_embd);
+    std::fflush(stdout);
+    mtmd_free(ctx);
+    if (text)
+        llama_model_free(text);
+    llama_backend_free();
+    return 0;
+}
