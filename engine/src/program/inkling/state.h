@@ -268,6 +268,8 @@ namespace
         i32 *tokens, *pos, *ids;
         float *weights;
 
+        i32 *tokens_dev, *pos_dev, *ids_dev;
+
         i32 *ids_all = nullptr;
 
         i32 *pull_log = nullptr;
@@ -293,6 +295,8 @@ namespace
 
         const float *img_rows = nullptr;
         float *weights_dev;
+
+        i32 *pick_dev, *pick_host;
         cudaEvent_t picked[2];
 
         cudaStream_t side;
@@ -492,6 +496,8 @@ namespace
         s.pos = pinned<i32>(win);
         s.ids = pinned<i32>(win * hp.n_used);
         s.weights = pinned<float>(win * hp.n_used);
+        s.tokens_dev = device_zeros<i32>(win);
+        s.pos_dev = device_zeros<i32>(win);
         s.pull_log =
             device_zeros<i32>((size_t)hp.n_visit * (pull_row + win * hp.n_used));
         s.ids_all = s.pull_log + (size_t)hp.n_visit * pull_row;
@@ -506,6 +512,7 @@ namespace
                     "cudaEventCreate");
         }
         s.weights_dev = device_zeros<float>(win * hp.n_used);
+        s.pick_dev = device_zeros<i32>(logit_rows);
         s.pick_host = pinned<i32>(logit_rows);
         for (cudaEvent_t &e : s.picked)
             cuda_ok(cudaEventCreateWithFlags(&e, cudaEventDisableTiming),

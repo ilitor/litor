@@ -7,6 +7,9 @@ fn kernel_bench(const model_t &m, state_t &s, cudaStream_t stream) -> void
     const hparams &hp = m.hp;
     const int n = hp.n_embd;
     s.pos[0] = 5;
+    cudaMemcpy(s.pos_dev, s.pos, 4, cudaMemcpyHostToDevice);
+    run("tau (1 thread block)", 1000, [&]
+        { ink_tau(s.pos_dev, s.tau, 1, hp.log_floor, hp.log_alpha, stream); });
     run("rms_norm 2304", 1000,
         [&]
         { ink_rms_norm(s.x, nullptr, s.f, n, 1, n, n, hp.eps, stream); });
@@ -46,4 +49,23 @@ fn kernel_bench(const model_t &m, state_t &s, cudaStream_t stream) -> void
             ink_softcap(s.logits, hp.n_vocab_padded, hp.n_vocab, 1, hp.softcap,
                         stream);
         });
+    {
+        sampling chat;
+        chat.temperature = 1.0f, chat.top_p = 0.95f, chat.top_k = 20;
+        run("pick greedy", 200,
+            [&]
+            {
+                sample_tokens(s.logits, 1, hp.n_vocab_padded, nullptr, 0,
+                              sampler(sampling{}, 5), s.pick_dev, stream);
+            });
+        if (m.head_proxy)
+            run("pick greedy, two-step head", 200, [&]
+                { ink_head2_pick(s.head_aux, s.logits, s.pick_dev, stream); });
+        run("pick t 1, top_p .95, top_k 20", 200,
+            [&]
+            {
+                sample_tokens(s.logits, 1, hp.n_vocab_padded, nullptr, 0,
+                              sampler(chat, 5), s.pick_dev, stream);
+            });
+    }
 }

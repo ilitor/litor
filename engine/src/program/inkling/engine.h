@@ -53,6 +53,7 @@ namespace
             bool active = false;
             int pos = 0, generated = 0, max_new = 0;
             sampling sp;
+            std::vector<i32> reply;
             steady::time_point decode_t0;
         };
         std::deque<slot_meta> slots;
@@ -180,6 +181,54 @@ namespace
             if (draft)
                 draft_note(m, s, *draft, first, n_tok, stream);
             held.insert(held.end(), ids, ids + n_tok);
+        }
+
+        fn sample_row(int slot_row, int out_idx, int pos, const sampling &sp,
+                      const std::vector<i32> &reply, const float *logits,
+                      bool from_head2) -> void
+        {
+            const hparams &hp = m.hp;
+            SamplerParams p = sampler(sp, pos);
+            int h = 0;
+            i32 *h_dev = history + (size_t)slot_row * history_max;
+            if (sp.penalized() && !reply.empty())
+            {
+                h = std::min(sp.penalty_last_n, history_max);
+                p.penalty_last_n = h;
+                p.penalty_repeat = sp.penalty_repeat;
+                p.penalty_freq = sp.penalty_freq;
+                p.penalty_present = sp.penalty_present;
+                i32 *h_host = history_host + (size_t)slot_row * history_max;
+                penalty_rows(reply.data(), (i64)reply.size() - 1, &reply.back(), 1,
+                             h, h_host);
+                cuda_ok(cudaMemcpyAsync(h_dev, h_host, (size_t)h * sizeof(i32),
+                                        cudaMemcpyHostToDevice, stream),
+                        "penalty history");
+            }
+            i32 *dst = s.pick_dev + out_idx;
+            if (from_head2 && !p.logit_bias && !h && p.temperature <= 0.0f)
+                ink_head2_pick(s.head_aux, logits, dst, stream);
+            else if (from_head2 && !p.logit_bias && p.top_k > 0 && p.top_k <= 256)
+                ink_head2_sample(s.head_aux, logits, h ? h_dev : nullptr, h,
+                                 p.temperature, p.top_k, p.top_p, p.min_p,
+                                 p.penalty_repeat, p.penalty_freq,
+                                 p.penalty_present, p.penalty_last_n, p.seed,
+                                 p.counter, dst, stream);
+            else
+                sample_tokens(logits, 1, hp.n_vocab_padded, h ? h_dev : nullptr, h,
+                              p, dst, stream);
+        }
+
+        fn pick(int row, int pos, const sampling &sp, const std::vector<i32> &reply)
+            -> i32
+        {
+            const float *logits = s.logits + (size_t)row * m.hp.n_vocab_padded;
+            sample_row(0, 0, pos, sp, reply, logits, m.head_proxy && row == 0);
+            cuda_ok(cudaMemcpyAsync(s.pick_host, s.pick_dev, sizeof(i32),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "pick");
+            cuda_ok(cudaStreamSynchronize(stream), "pick");
+            return s.pick_host[0];
         }
 
         template <class each_fn>
@@ -360,6 +409,16 @@ namespace
         {
             fit_context(m, s, graphs, best_len, stream);
             size_t at = 0;
+            full_kv((int)p.tokens.size(),
+                    [&](u8 *dev, size_t b)
+                    {
+                        const size_t rows_b = std::min(
+                            b, (size_t)best_len * full_kv_row_bytes(m.hp));
+                        cuda_ok(cudaMemcpy(dev, p.kv.data() + at, rows_b,
+                                           cudaMemcpyHostToDevice),
+                                "unpark");
+                        at += b;
+                    });
             restore(mark_i < 0 ? *p.live : *p.marks[mark_i]);
             while (!marks.empty() && marks.back()->len > (int)held.size())
                 marks.pop_back();
@@ -434,6 +493,8 @@ namespace
                 return live_len;
             }
             park();
+            if (const int len = unpark(prompt))
+                return len;
             reset();
             std::fprintf(stderr,
                          "litor serve: resume: reused=0/%d (fresh; prev_live=%d "
@@ -467,6 +528,39 @@ namespace
                     active[n_act++] = k;
             forward_batch(m, s, batch_graphs, active, n_act, path, stream);
             const hparams &hp = m.hp;
+            if (m.head_proxy)
+            {
+                const size_t xq_stride = native_q8_1_bytes(hp.n_embd, 1);
+                for (int b = 0; b < n_act; ++b)
+                {
+                    const int sid = active[b];
+                    const slot_meta &sm = slots[sid];
+                    ink_head2(m.head_proxy, m.output.data, m.output.type,
+                              static_cast<const u8 *>(s.xq) + (size_t)b * xq_stride,
+                              s.h + (size_t)b * hp.n_embd, s.proxy_logits,
+                              s.head_aux, s.logits, hp.n_embd, hp.n_vocab,
+                              hp.n_vocab_padded, hp.softcap, stream, m.head_bits,
+                              m.head_select);
+                    sample_row(b, b, sm.pos, sm.sp, sm.reply, s.logits, true);
+                }
+            }
+            else
+            {
+                gemv(m.output, s, s.logits, n_act, stream);
+                ink_softcap(s.logits, hp.n_vocab_padded, hp.n_vocab, n_act,
+                            hp.softcap, stream);
+                for (int b = 0; b < n_act; ++b)
+                {
+                    const int sid = active[b];
+                    const slot_meta &sm = slots[sid];
+                    sample_row(b, b, sm.pos, sm.sp, sm.reply,
+                               s.logits + (size_t)b * hp.n_vocab_padded, false);
+                }
+            }
+            cuda_ok(cudaMemcpyAsync(s.pick_host, s.pick_dev,
+                                    (size_t)n_act * sizeof(i32),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "batch pick");
             cuda_ok(cudaStreamSynchronize(stream), "batch pick");
             return true;
         }

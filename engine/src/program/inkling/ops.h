@@ -16,9 +16,22 @@ namespace
             native_quantize_q8_1(x, s.xq, n * n_tok, 1, stream);
     }
 
+    fn blas_on(cudaStream_t stream) -> void
+    {
+        if (!g_blas)
+        {
+            void *ws = nullptr;
+            cuda_ok(cudaMalloc(&ws, 32u << 20), "cuBLAS workspace");
+            if (cublasCreate(&g_blas) != CUBLAS_STATUS_SUCCESS || cublasSetWorkspace(g_blas, ws, 32u << 20) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("cuBLAS");
+        }
+        cublasSetStream(g_blas, stream);
+    }
+
     fn gemm_f16(const mat_t &w, state_t &s, const float *x, float *y, int n_tok,
                 cudaStream_t stream, bool x_ready = false) -> void
     {
+        blas_on(stream);
         dequant_f16(w.type, w.data, 0, w.n_out, w.n_in, static_cast<u16 *>(s.w16),
                     stream);
         if (!x_ready)
@@ -166,6 +179,15 @@ namespace
     fn fgemv(const float *w, const float *x, float *y, int n_in, int n_out,
              int n_tok, cudaStream_t stream) -> void
     {
+        if (n_tok >= 16)
+        {
+            blas_on(stream);
+            const float one = 1.0f, zero = 0.0f;
+            if (cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, n_tok, n_in,
+                            &one, w, n_in, x, n_in, &zero, y, n_out) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("cublasSgemm " + std::to_string(n_out) + " x " + std::to_string(n_in));
+            return;
+        }
         ink_gemv_f32(w, x, y, n_in, n_out, n_tok, n_in, n_out, stream);
     }
 
@@ -428,6 +450,9 @@ namespace
 
         const bool one = n_tok == 1;
         const bool batched = s.batch_ids != nullptr && visit_i >= 0;
+        if (!batched && !skipped('a') && !(one && fused('s')))
+            ink_kv_store(kv, s.pos_dev, n_tok, hp.n_head_kv, hd, v.ring, hp.qk_clip,
+                         hp.eps, stream);
         stage("kv store", stream);
         ink_attn a;
         a.store = one && fused('s');
@@ -465,6 +490,77 @@ namespace
         a.r_clip = hp.rel_clip;
 
         int n_tok_done = 0;
+        if (batched && !skipped('a'))
+        {
+            for (int b = 0; b < n_tok; ++b)
+            {
+                const int sid = s.batch_ids[b];
+                visit &vb = visit_of(s, sid, visit_i);
+                ink_kv kv_b = kv;
+                kv_b.k = s.k + (size_t)b * kvdim;
+                kv_b.v = s.v + (size_t)b * kvdim;
+                kv_b.k_taps = lay.k_taps
+                                  ? s.k_taps + (size_t)b * hp.n_conv * hp.n_head_kv
+                                  : nullptr;
+                kv_b.v_taps = lay.v_taps
+                                  ? s.v_taps + (size_t)b * hp.n_conv * hp.n_head_kv
+                                  : nullptr;
+                kv_b.k_ring = vb.hist_k;
+                kv_b.v_ring = vb.hist_v;
+                kv_b.k_cache = vb.k_cache;
+                kv_b.v_cache = vb.v_cache;
+                ink_attn ab = a;
+                ab.store = fused('s');
+                ab.kv = kv_b;
+                ab.k_cache = vb.k_cache;
+                ab.v_cache = vb.v_cache;
+                ab.ring_rows = vb.ring;
+                ab.out_q = nullptr;
+                ab.warp_decode = fused('w');
+                ab.done = (ab.warp_decode || fused('a')) ? s.done + 1 : nullptr;
+                ab.q4_gm = ab.done
+                               ? reinterpret_cast<int *>(s.done + 1 + hp.n_head_kv)
+                               : nullptr;
+                ab.q4_lg16 =
+                    (s.elastic ? kv_rows_of(s, sid) : s.n_ctx) <= 262144
+                        ? s.attn_lg16
+                        : nullptr;
+                ab.q = s.q + (size_t)b * hp.q_dim();
+                ab.r = s.r + (size_t)b * hp.n_head * hp.n_rel;
+                ab.sink = s.sink + (size_t)b * hp.n_head;
+                ab.gate = a.gate ? s.g + (size_t)b * hp.q_dim() : nullptr;
+                ab.tau = tau ? tau + b : nullptr;
+                ab.out = s.att + (size_t)b * hp.q_dim();
+                if (!ab.store)
+                    ink_kv_store(kv_b, s.pos_dev + b, 1, hp.n_head_kv, hd, vb.ring,
+                                 hp.qk_clip, hp.eps, stream);
+                ink_attention(ab, s.pos_dev + b, 1, stream);
+            }
+            n_tok_done = n_tok;
+        }
+        else if (!skipped('a') && n_tok > 1)
+        {
+            a.q = s.q, a.r = s.r, a.sink = s.sink, a.tau = tau, a.out = s.att;
+            if (a.gate)
+                a.gate = s.g;
+            if (ink_attention_prefill(a, s.pos_dev, n_tok, stream))
+                n_tok_done = n_tok;
+        }
+
+        for (int t = n_tok_done; t < n_tok && !skipped('a'); t += attn_tokens)
+        {
+            a.q = s.q + (size_t)t * hp.q_dim();
+            a.r = s.r + (size_t)t * hp.n_head * hp.n_rel;
+            a.sink = s.sink + (size_t)t * hp.n_head;
+            if (fold_kt)
+                a.sink_w = lay.sink, a.sink_x = in[0], a.n_embd = n;
+            if (a.gate)
+                a.gate = s.g + (size_t)t * hp.q_dim();
+            a.tau = tau ? tau + t : nullptr;
+            a.out = s.att + (size_t)t * hp.q_dim();
+            ink_attention(a, s.pos_dev + t, std::min(attn_tokens, n_tok - t),
+                          stream);
+        }
         if (g_trace)
         {
             trace("kqv", slot, s.att, (size_t)n_tok * hp.q_dim(), stream);
@@ -496,6 +592,32 @@ namespace
     {
         const hparams &hp = m.hp;
         const size_t picks = (size_t)n_tok * hp.n_used;
+        if (n_tok == 1 && fused('r'))
+        {
+            ink_router(lay.router, f, s.route, lay.router_bias, s.ids_dev,
+                       s.weights_dev, hp.n_embd, hp.n_expert, hp.n_used, hp.w_scale,
+                       s.done, stream);
+        }
+        else if (n_tok >= 16 && g_mma && lay.router16)
+        {
+            blas_on(stream);
+            ink_to_f16(f, s.in16, (size_t)n_tok * hp.n_embd, stream);
+            const float one = 1.0f, zero = 0.0f;
+            if (cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, hp.n_expert, n_tok,
+                             hp.n_embd, &one, lay.router16, CUDA_R_16F, hp.n_embd,
+                             s.in16, CUDA_R_16F, hp.n_embd, &zero, s.route,
+                             CUDA_R_32F, hp.n_expert, CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("cublasGemmEx router16");
+            ink_route(s.route, lay.router_bias, s.ids_dev, s.weights_dev,
+                      hp.n_expert, hp.n_used, n_tok, hp.w_scale, stream);
+        }
+        else
+        {
+            fgemv(lay.router, f, s.route, hp.n_embd, hp.n_expert, n_tok, stream);
+            ink_route(s.route, lay.router_bias, s.ids_dev, s.weights_dev,
+                      hp.n_expert, hp.n_used, n_tok, hp.w_scale, stream);
+        }
         if (!readback)
             return;
         cuda_ok(cudaMemcpyAsync(s.ids, s.ids_dev, picks * sizeof(i32),

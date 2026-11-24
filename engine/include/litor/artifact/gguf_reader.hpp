@@ -305,14 +305,44 @@ namespace litor
         size_t pos_ = 0;
     };
 
+    enum class MetaType : uint32_t
+    {
+        U8 = 0,
+        I8,
+        U16,
+        I16,
+        U32,
+        I32,
+        F32,
+        BOOL,
+        STRING,
+        ARRAY,
+        U64,
+        I64,
+        F64
+    };
+
     struct MetaValue
     {
+        MetaType type = MetaType::U32;
         uint64_t u = 0;
         double f = 0;
         std::string s;
+        MetaType elem = MetaType::U32;
         uint64_t count = 0;
         std::vector<MetaValue> items;
+        bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
+        double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
     };
+
+    inline MetaValue read_value(Cursor &c, MetaType t, int depth = 0, bool keep_all = false)
+    {
+        if (depth > 2)
+            throw std::runtime_error("GGUF: array nesting too deep");
+        MetaValue v;
+        v.type = t;
+        return v;
+    }
 
     class GgufFile
     {
@@ -533,6 +563,12 @@ namespace litor
             return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
                    " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
                    ": the shared expert is read with the routed experts' width";
+        if (const MetaValue *v = f.get("tokenizer.ggml.tokens"))
+        {
+            if (v->type != MetaType::ARRAY || v->count == 0)
+                return "tokenizer.ggml.tokens is not a list of tokens";
+            g.n_vocab = (int64_t)v->count;
+        }
 
         if (g.n_head % g.n_head_kv != 0)
             return p + "attention.head_count = " + std::to_string(g.n_head) + " is not a multiple of head_count_kv = " +
@@ -547,6 +583,43 @@ namespace litor
                    std::to_string(std::min<int64_t>(g.n_expert, 64)) + " of " + std::to_string(g.n_expert) + " experts";
         if (g.n_rot > g.head_dim || g.n_rot > g.idx_key_dim || g.n_rot % 2)
             return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
+
+        if (const MetaValue *v = f.get(p + "attention.compress_ratios"))
+        {
+            if (v->type != MetaType::ARRAY || v->count != (uint64_t)g.n_layers || v->items.size() != v->count)
+                return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
+                       " layers";
+
+            bool given = false;
+            for (int64_t l = 0; l < g.n_layers && !given; ++l)
+                given = v->items[(size_t)l].u != 0;
+            if (!given)
+            {
+                static bool said = false;
+                if (!said)
+                {
+                    said = true;
+                    std::fprintf(stderr, "litor: %sattention.compress_ratios is all zeros (a converter's placeholder): "
+                                         "using the compiled pooling block of %lld cells (#2396)\n",
+                                 p.c_str(), (long long)g.idx_block);
+                }
+                return {};
+            }
+            int64_t block = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+            {
+                const int64_t r = (int64_t)v->items[(size_t)l].u;
+                if ((r != 0) != core::is_qsa_layer(g, l) || r < 0 || (block && r && r != block))
+                    return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
+                           ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
+                           std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
+                           (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
+                if (r)
+                    block = r;
+            }
+            if (block)
+                g.idx_block = block;
+        }
         return {};
     }
 

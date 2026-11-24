@@ -471,6 +471,7 @@ namespace
         hp.head_dim = (int)key("attention.key_length");
         hp.n_rel = (int)key("attention.relative_length");
         hp.n_swa = (int)key("attention.sliding_window");
+        hp.n_conv = (int)key("shortconv.l_cache");
         hp.n_expert = (int)key("expert_count");
         hp.n_used = (int)key("expert_used_count");
         hp.block = (int)key("attn_res.block_size");

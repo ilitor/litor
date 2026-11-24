@@ -15,7 +15,22 @@ namespace
     {
         const hparams &hp = m.hp;
         const int n = hp.n_embd;
+        if (fed)
+        {
+            ink_feed(s.pick_dev, s.tokens_dev, s.pos_dev, stream);
+        }
+        else
+        {
+            cuda_ok(cudaMemcpyAsync(s.tokens_dev, s.tokens, n_tok * sizeof(i32),
+                                    cudaMemcpyHostToDevice, stream),
+                    "tokens");
+            cuda_ok(cudaMemcpyAsync(s.pos_dev, s.pos, n_tok * sizeof(i32),
+                                    cudaMemcpyHostToDevice, stream),
+                    "positions");
+        }
         g_profile.start(stream);
+        iq_embed_rows(m.embd_type, m.embd, m.embd_row_bytes, s.tokens_dev, n_tok, n,
+                      s.x, stream);
         trace("embd", -1, s.x, (size_t)n_tok * n, stream);
         ink_rms_norm(s.x, m.tok_norm, s.x, n, n_tok, n, n, hp.eps, stream);
         trace("embd_norm", -1, s.x, (size_t)n_tok * n, stream);
@@ -241,6 +256,20 @@ namespace
         const int slot = trace_slot(hp, p.layer_i);
 
         float *out = n_tok >= 32 ? s.conv_tmp : s.moe;
+        if (s.batch_ids)
+        {
+            for (int b = 0; b < n_tok; ++b)
+                ink_conv(s.moe + (size_t)b * hp.n_embd,
+                         visit_of(s, s.batch_ids[b], p.layer_i).hist_ffn,
+                         s.pos_dev + b, m.layers[p.ip].ffn_conv, nullptr,
+                         out + (size_t)b * hp.n_embd, hp.n_embd, 1, 1, stream);
+        }
+        else
+        {
+            ink_conv(s.moe, s.visits[p.layer_i].hist_ffn, s.pos_dev,
+                     m.layers[p.ip].ffn_conv, nullptr, out, hp.n_embd, 1, n_tok,
+                     stream);
+        }
         trace("ffn_out", slot, out, row, stream);
         add_inplace(s.x, out, (i64)row, stream);
         trace("l_out", slot, s.x, row, stream);
@@ -278,6 +307,13 @@ namespace
 
         ink_residual tail;
         const bool fold = fold_tails(n_tok);
+        if (fold)
+        {
+            tail.w = m.layers[p.ip].ffn_conv;
+            tail.ring = s.visits[p.layer_i].hist_ffn;
+            tail.pos = s.pos_dev;
+            tail.x = s.x;
+        }
         experts_fast(m, s.residents[p.ip], s, s.f, s.moe, 0, n_tok, stream,
                      fold ? &tail : nullptr);
         stage("experts", stream);
