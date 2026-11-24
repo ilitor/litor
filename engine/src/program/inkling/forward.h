@@ -34,6 +34,7 @@ namespace
         trace("embd", -1, s.x, (size_t)n_tok * n, stream);
         ink_rms_norm(s.x, m.tok_norm, s.x, n, n_tok, n, n, hp.eps, stream);
         trace("embd_norm", -1, s.x, (size_t)n_tok * n, stream);
+        ink_tau(s.pos_dev, s.tau, n_tok, hp.log_floor, hp.log_alpha, stream);
     }
 
     fn inject_rows(const model_t &m, state_t &s, cudaStream_t stream) -> void

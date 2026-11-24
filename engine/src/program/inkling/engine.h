@@ -408,6 +408,7 @@ namespace
         fn restore_parked(parked_t p, int best_len, int mark_i) -> int
         {
             fit_context(m, s, graphs, best_len, stream);
+            cuda_ok(cudaStreamSynchronize(stream), "unpark");
             size_t at = 0;
             full_kv((int)p.tokens.size(),
                     [&](u8 *dev, size_t b)

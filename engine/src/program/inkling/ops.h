@@ -584,6 +584,22 @@ namespace
                 quantize(m, s, s.att, hp.q_dim(), n_tok, stream);
             gemv(lay.wo, s, wo_out, n_tok, stream);
         }
+        if (!fold_tails(n_tok))
+        {
+            if (batched)
+            {
+                for (int b = 0; b < n_tok; ++b)
+                    ink_conv(wo_out + (size_t)b * n,
+                             visit_of(s, s.batch_ids[b], visit_i).hist_attn,
+                             s.pos_dev + b, lay.attn_conv, nullptr,
+                             s.a + (size_t)b * n, n, 1, 1, stream);
+            }
+            else
+            {
+                ink_conv(wo_out, v.hist_attn, s.pos_dev, lay.attn_conv, nullptr,
+                         s.a, n, 1, n_tok, stream);
+            }
+        }
         trace("attn_out", slot, s.a, (size_t)n_tok * n, stream);
     }
 
