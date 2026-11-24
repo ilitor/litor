@@ -43,10 +43,13 @@ namespace
         mtmd_helper_bitmap_wrapper pic = mtmd_helper_bitmap_init_from_file(ctx, image.c_str(), false, mtmd_helper_init_opt_default());
         if (!pic.bitmap)
             return r.error = "the file is not a picture this reader decodes (JPEG, PNG, BMP, GIF)", r;
+        mtmd_input_chunks *chunks = mtmd_input_chunks_init();
         const std::string marker = mtmd_default_marker();
         const mtmd_input_text text{marker.c_str(), marker.size(), false, true};
         const mtmd_bitmap *pics[1] = {pic.bitmap};
         const int32_t rc = mtmd_tokenize(ctx, chunks, &text, pics, 1);
+        if (rc != 0)
+            r.error = rc == 2 ? "the picture could not be prepared for the tower" : "the picture did not become one image";
         if (r.error.empty() && r.n == 0)
             r.error = "the picture gave no image rows";
         mtmd_input_chunks_free(chunks);

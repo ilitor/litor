@@ -453,6 +453,8 @@ namespace litor
             if (const MetaValue *a = get("general.alignment"))
                 if (a->u)
                     align = a->u;
+            if (align == 0 || align > (1ull << 20) || (align & (align - 1)) != 0)
+                throw std::runtime_error("GGUF: invalid alignment");
             alignment_ = align;
             if (c.pos() > (std::numeric_limits<uint64_t>::max)() - (align - 1))
                 throw std::runtime_error("GGUF: alignment overflow");
@@ -551,6 +553,9 @@ namespace litor
                                                                           "split.tensors.count)");
                 tensors += g.tensors().size();
             }
+            if (total && tensors != total->u)
+                throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
+                                         " tensors, but split.tensors.count is " + std::to_string(total->u));
         }
 
         std::vector<std::unique_ptr<GgufFile>> shards_;
