@@ -37,6 +37,23 @@ namespace
         std::string error;
     };
 
+    Encoded encode(mtmd_context *ctx, const std::string &image, const std::string &out, int n_embd)
+    {
+        Encoded r;
+        mtmd_helper_bitmap_wrapper pic = mtmd_helper_bitmap_init_from_file(ctx, image.c_str(), false, mtmd_helper_init_opt_default());
+        if (!pic.bitmap)
+            return r.error = "the file is not a picture this reader decodes (JPEG, PNG, BMP, GIF)", r;
+        const std::string marker = mtmd_default_marker();
+        const mtmd_input_text text{marker.c_str(), marker.size(), false, true};
+        const mtmd_bitmap *pics[1] = {pic.bitmap};
+        const int32_t rc = mtmd_tokenize(ctx, chunks, &text, pics, 1);
+        if (r.error.empty() && r.n == 0)
+            r.error = "the picture gave no image rows";
+        mtmd_input_chunks_free(chunks);
+        mtmd_bitmap_free(pic.bitmap);
+        return r;
+    }
+
 }
 
 int main(int argc, char **argv)

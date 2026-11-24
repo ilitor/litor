@@ -362,10 +362,13 @@ namespace litor
         ~GgufFile() { close(); }
         GgufFile(const GgufFile &) = delete;
         GgufFile &operator=(const GgufFile &) = delete;
+
+        const std::vector<TensorInfo> &tensors() const { return tensors_; }
         const std::map<std::string, MetaValue> &metadata() const { return meta_; }
         uint32_t version() const { return version_; }
         uint64_t data_start() const { return data_start_; }
         uint64_t file_size() const { return size_; }
+        uint64_t alignment() const { return alignment_; }
         const std::string &path() const { return path_; }
         const uint8_t *tensor_data(const TensorInfo &t) const { return base_ + data_start_ + t.offset; }
 
@@ -447,7 +450,12 @@ namespace litor
 
             std::set<std::string> names;
             uint64_t align = 32;
+            if (const MetaValue *a = get("general.alignment"))
+                if (a->u)
+                    align = a->u;
             alignment_ = align;
+            if (c.pos() > (std::numeric_limits<uint64_t>::max)() - (align - 1))
+                throw std::runtime_error("GGUF: alignment overflow");
             data_start_ = (c.pos() + align - 1) / align * align;
             if (data_start_ > size_)
             {
@@ -529,6 +537,20 @@ namespace litor
             if (!shards_[0]->get("general.architecture"))
                 throw std::runtime_error("GGUF: " + shards_[0]->path() + " has no general.architecture; the first shard "
                                                                          "of a split model carries the metadata");
+            const MetaValue *total = shards_[0]->get("split.tensors.count");
+            uint64_t tensors = 0;
+            for (size_t i = 0; i < n; ++i)
+            {
+                const GgufFile &g = *shards_[i];
+                const MetaValue *count = g.get("split.count");
+                const MetaValue *no = g.get("split.no");
+                const MetaValue *tc = g.get("split.tensors.count");
+                if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+                    throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
+                                             " of " + std::to_string(n) + " of this model (split.count / split.no / "
+                                                                          "split.tensors.count)");
+                tensors += g.tensors().size();
+            }
         }
 
         std::vector<std::unique_ptr<GgufFile>> shards_;

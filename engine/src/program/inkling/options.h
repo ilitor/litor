@@ -31,6 +31,7 @@ namespace
         std::string embed_swap;
         int spec = -1;
         bool kv_q8 = true;
+        int prefill = 512;
     };
 
     fn parse(int argc, char **argv) -> options

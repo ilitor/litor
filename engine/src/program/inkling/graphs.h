@@ -28,6 +28,7 @@ namespace
             core::CapturedGraph g;
             int runs = 0;
         };
+        std::map<batch_key, entry_t> entries;
     };
 
     fn harvest(const model_t &m, state_t &s, int turn, bool wait) -> void
