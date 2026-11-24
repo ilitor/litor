@@ -55,12 +55,24 @@ int main(int argc, char **argv)
         std::printf("ERR %s is not a vision projector file\n", mmproj.c_str());
         return 2;
     }
+    llama_backend_init();
     llama_model *text = nullptr;
+    if (!model.empty())
+    {
+        llama_model_params mp = llama_model_default_params();
+        mp.vocab_only = true;
+        text = llama_model_load_from_file(model.c_str(), mp);
+        if (!text)
+            std::fprintf(stderr, "litor-vision: %s was not read; going on without its vocabulary\n", model.c_str());
+    }
+    mtmd_context_params cp = mtmd_context_params_default();
     cp.use_gpu = gpu;
     cp.print_timings = false;
     cp.warmup = gpu;
     if (threads > 0)
         cp.n_threads = threads;
+    if (max_tokens > 0)
+        cp.image_max_tokens = max_tokens;
     if (min_tokens > 0)
         cp.image_min_tokens = min_tokens;
     mtmd_context *ctx = mtmd_init_from_file(mmproj.c_str(), text, cp);
