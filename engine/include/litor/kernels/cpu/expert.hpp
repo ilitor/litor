@@ -51,7 +51,10 @@ namespace litor::kernels::cpu
 
     struct CpuFeatures
     {
+        bool avx512f = false;
         bool avx512_vbmi = false;
+
+        const char *reason() const;
     };
     CpuFeatures cpu_features();
 

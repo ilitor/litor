@@ -10,6 +10,7 @@ namespace litor::core
 
     struct DeviceInfo
     {
+        int ordinal = -1;
         std::string name;
         int cc_major = 0, cc_minor = 0;
         uint64_t total_bytes = 0;
@@ -17,10 +18,18 @@ namespace litor::core
         std::string arch;
     };
 
+    std::string gpu_arch_problem(int ordinal);
+
     const char *compiled_gpu_archs();
 
     int device_count();
+
+    bool device_summary(int ordinal, std::string &name, std::string &detail);
+
+    void set_primary_device(int ordinal);
     int primary_device();
+
+    DeviceInfo device_info(int ordinal = 0);
 
     std::string device_code_error();
 
@@ -37,6 +46,7 @@ namespace litor::core
     class DeviceArena
     {
     public:
+        explicit DeviceArena(uint64_t bytes, int ordinal = 0, bool poison = false);
         ~DeviceArena();
         DeviceArena(const DeviceArena &) = delete;
         DeviceArena &operator=(const DeviceArena &) = delete;
@@ -44,6 +54,7 @@ namespace litor::core
         uint64_t capacity() const { return capacity_; }
         uint64_t used() const { return used_; }
         uint64_t peak() const { return used_; }
+        int ordinal() const { return ordinal_; }
         void *base() const { return base_; }
 
     private:

@@ -44,6 +44,7 @@ namespace
     struct stamps_t
     {
         bool on = false, armed = false;
+        std::vector<cudaEvent_t> events;
         std::vector<int> stage_of;
         std::vector<std::pair<std::string, double>> stages;
         int passes = 0;
@@ -59,11 +60,19 @@ namespace
                 ++i;
             if (i == stages.size())
                 stages.emplace_back(stage, 0.0);
+            events.push_back(e);
             stage_of.push_back((int)i);
         }
 
         fn collect() -> void
         {
+            for (size_t i = 1; i < events.size(); ++i)
+            {
+                float ms = 0;
+                cuda_ok(cudaEventElapsedTime(&ms, events[i - 1], events[i]),
+                        "cudaEventElapsedTime");
+                stages[stage_of[i]].second += ms;
+            }
             ++passes;
         }
         fn print() const -> void
@@ -71,6 +80,9 @@ namespace
             if (!passes)
                 return;
             double total = 0;
+            std::printf(
+                "stamps, ms a pass over %d passes (%.2f in all, %zu events):\n",
+                passes, total / passes, events.size());
         }
     } g_stamps;
 

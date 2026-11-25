@@ -22,7 +22,9 @@ namespace litor::core
             uint64_t sim_used = 0;
             uint64_t sim_peak = 0;
             std::map<const void *, uint64_t> sim_ptrs;
+            void *soft = nullptr;
             uint64_t soft_bytes = 0;
+            void *hard = nullptr;
             uint64_t hard_bytes = 0;
             bool taken = false;
             uint64_t arena_pinned = 0;
@@ -105,6 +107,8 @@ namespace litor::core
         if (soft_mib == 0)
             return;
         const uint64_t hard_mib = soft_mib / 4 > 64 ? soft_mib / 4 : 64;
+        take(s.hard, s.hard_bytes, hard_mib);
+        take(s.soft, s.soft_bytes, soft_mib);
     }
     inline uint64_t pin_sim_peak() { return pin_detail::st().sim_peak; }
 

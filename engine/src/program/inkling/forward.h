@@ -62,6 +62,8 @@ namespace
     struct plan
     {
         int layer_i = 0, ip = 0;
+        bool core = false, save_prelude = false, restart = false, messages = false,
+             push = false;
         int n_prelude = 0, n_bank = 0, n_blocks_in = 0, n_blocks_ffn = 0;
     };
     fn plan_visit(const hparams &hp, cursor &c, int layer_i) -> plan
@@ -70,9 +72,30 @@ namespace
         p.layer_i = layer_i;
         p.ip = hp.layer_of(layer_i);
         p.core = hp.in_core(layer_i);
+
+        if (p.core)
+        {
+            const int pass = hp.pass_of(layer_i);
+            if (p.ip == hp.core_start && pass == 0)
+            {
+                c.n_prelude = c.n_blocks;
+                p.save_prelude = true;
+            }
+            else if (p.ip == hp.core_start)
+            {
+                c.n_bank = c.n_blocks - c.n_prelude - 1;
+                c.n_blocks = c.n_prelude;
+                p.restart = true;
+            }
+            p.messages = pass > 0;
+        }
         p.n_prelude = c.n_prelude;
         p.n_bank = c.n_bank;
         p.n_blocks_in = c.n_blocks;
+
+        p.push = p.ip % hp.block == 0;
+        if (p.push)
+            ++c.n_blocks;
         p.n_blocks_ffn = c.n_blocks;
         return p;
     }
@@ -106,10 +129,15 @@ namespace
         const float *msg =
             pass_msgs ? s.msg_pass + (size_t)4 * (p.ip - hp.core_start) * n
                       : s.msg;
+        if (p.messages && !pass_msgs)
+            mix(s.bank, p.n_bank, s.bank_last,
+                m.loop_q4 + (size_t)4 * (p.ip - hp.core_start) * n, 4, s.msg, n,
+                n_tok, stream);
 
         const bool front = front_on(m, n_tok);
 
         ink_front_t fa;
+        const bool fuse_mix_norm = n_tok == 1 && !front && !p.messages && lay.attn_query && !m.has_dense && !g_trace && !skipped('m') && fused('n') && n % 128 == 0 && n <= 4096;
         const float *in[3] = {s.x, s.x, s.x};
         if (lay.attn_query)
         {
@@ -126,6 +154,18 @@ namespace
             }
             for (int j = 0; j < 3; ++j)
                 in[j] = s.mixed + (lay.swa ? 0 : j) * row;
+        }
+
+        if (p.messages)
+        {
+            const float *message[3] = {msg, msg + 2 * row, msg + 3 * row};
+            if (front)
+                fa.c = controls(lay, 0, 3, in, message, s.inp), fa.h = s.h_rank,
+                fa.rank = hp.rank;
+            else
+                control(hp, lay, s, 0, 3, in, message, s.inp, n_tok, stream);
+            for (int j = 0; j < 3; ++j)
+                in[j] = s.inp[j];
         }
         const float *normed[3];
 
@@ -182,10 +222,98 @@ namespace
 
         ink_residual res;
         const bool fold = fold_tails(n_tok);
+        if (fold)
+        {
+            res.a = s.a;
+            res.w = lay.attn_conv;
+            res.ring = v.hist_attn;
+            res.pos = s.pos_dev;
+            res.x = s.x;
+            res.keep = p.push ? s.blocks[p.n_blocks_in] : nullptr;
+        }
+        else if (p.push)
+        {
+            copy(s.blocks[p.n_blocks_in], s.x, row, stream);
+            copy(s.x, s.a, row, stream);
+        }
+        else
+        {
+            add_inplace(s.x, s.a, (i64)row, stream);
+        }
         trace("ffn_inp", slot, s.x, row, stream);
+
+        if (front && fused('r'))
+        {
+            ink_front_t ff;
+            ff.st = states(s.blocks, p.n_blocks_ffn, s.x);
+            ff.query = lay.ffn_query, ff.n_q = 1, ff.mix_out = s.f;
+            if (fold)
+                ff.res = res;
+            if (p.messages)
+            {
+                const float *cur = s.f, *message = msg + row;
+                ff.c = controls(lay, 3, 1, &cur, &message, &s.f), ff.h = s.h_rank,
+                ff.rank = hp.rank;
+            }
+            ff.norms.x[0] = s.f, ff.norms.gamma[0] = lay.ffn_norm,
+            ff.norms.q[0] = s.fq, ff.norms.count = 1;
+            ff.eps = hp.eps, ff.exact_sum = true;
+            ff.router_w = lay.router, ff.router16 = lay.router16,
+            ff.logits = s.route, ff.bias = lay.router_bias, ff.ids = s.ids_dev;
+            ff.weights = s.weights_dev, ff.n_expert = hp.n_expert,
+            ff.n_used = hp.n_used, ff.w_scale = hp.w_scale;
+            ff.done = s.done, ff.bar = s.front_bar;
+            ink_front(ff, n, stream);
+            stage("ffn mix, control, norm, router", stream);
+            if (readback)
+            {
+                const size_t picks = (size_t)n_tok * hp.n_used;
+                cuda_ok(cudaMemcpyAsync(s.ids, s.ids_dev, picks * sizeof(i32),
+                                        cudaMemcpyDeviceToHost, stream),
+                        "picks");
+                cuda_ok(cudaMemcpyAsync(s.weights, s.weights_dev,
+                                        picks * sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream),
+                        "picks");
+            }
+            return;
+        }
         const bool use_r8 = n_tok == 1 && lay.router8 && fused('r') && fused('R') && !g_trace && !g_check && !skipped('m') && n % 128 == 0 && n <= 4096;
+        if (use_r8 && !p.messages)
+        {
+            ink_norms fnrm;
+            fnrm.gamma[0] = lay.ffn_norm;
+            fnrm.out[0] = nullptr;
+            fnrm.q[0] = s.fq;
+            fnrm.count = 1;
+            ink_mix_norm_q8_1(states(s.blocks, p.n_blocks_ffn, s.x), lay.ffn_query,
+                              1, fnrm, n, hp.eps, true, stream,
+                              fold ? &res : nullptr);
+            stage("ffn mix, norm", stream);
+            ink_router8_q8(lay.router8, s.fq, s.route, lay.router_bias, s.ids_dev,
+                           s.weights_dev, n, hp.n_expert, hp.n_used, hp.w_scale,
+                           s.done, stream);
+            if (readback)
+            {
+                const size_t picks = (size_t)n_tok * hp.n_used;
+                cuda_ok(cudaMemcpyAsync(s.ids, s.ids_dev, picks * sizeof(i32),
+                                        cudaMemcpyDeviceToHost, stream),
+                        "picks");
+                cuda_ok(cudaMemcpyAsync(s.weights, s.weights_dev,
+                                        picks * sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream),
+                        "picks");
+            }
+            stage("router", stream);
+            return;
+        }
         mix(s.blocks, p.n_blocks_ffn, s.x, lay.ffn_query, 1, s.f, n, n_tok, stream,
             fold ? &res : nullptr);
+        if (p.messages)
+        {
+            const float *cur = s.f, *message = msg + row;
+            control(hp, lay, s, 3, 1, &cur, &message, &s.f, n_tok, stream);
+        }
         static const bool r8_msg = []
         {
             const char *v = std::getenv("LITOR_INK_R8_MSG");

@@ -40,6 +40,25 @@ namespace
         bool q8_as_nvfp4_gu = false, q8_as_nvfp4_d = false;
         u64 uploads = 0, picks = 0, cold = 0;
 
+        fn address(int e) const -> i64
+        {
+            if (slot_of[e] >= 0)
+                return (i64)(uintptr_t)(arena + (size_t)slot_of[e] * stride);
+            return staged_dev ? (i64)(uintptr_t)(staged_dev + (size_t)e * stride)
+                              : -1;
+        }
+
+        fn send_slots(cudaStream_t stream) -> void
+        {
+            turn = (turn + 1) % slot_turns;
+            i64 *table = slot_host + (size_t)turn * slot_of.size();
+            for (size_t e = 0; e < slot_of.size(); ++e)
+                table[e] = address((int)e);
+            cuda_ok(cudaMemcpyAsync(slot, table, slot_of.size() * sizeof(i64),
+                                    cudaMemcpyHostToDevice, stream),
+                    "slots");
+        }
+
         fn stage_from_vram() -> bool
         {
             void *host = nullptr, *seen = nullptr;

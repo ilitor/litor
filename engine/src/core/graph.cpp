@@ -10,6 +10,12 @@ namespace litor::core
     namespace
     {
 
+        bool fail(std::string &err, const char *what, cudaError_t e)
+        {
+            err = std::string(what) + ": " + cudaGetErrorString(e);
+            return false;
+        }
+
     }
 
     CapturedGraph &CapturedGraph::operator=(CapturedGraph &&o) noexcept
@@ -49,12 +55,27 @@ namespace litor::core
         nodes_ = 0;
     }
 
+    bool CapturedGraph::begin(void *stream, std::string &err)
+    {
+        if (graph_ || exec_)
+        {
+            err = "begin: this CapturedGraph is already recorded";
+            return false;
+        }
+        const cudaError_t e = cudaStreamBeginCapture((cudaStream_t)stream, cudaStreamCaptureModeThreadLocal);
+        if (e != cudaSuccess)
+            return fail(err, "cudaStreamBeginCapture", e);
+        return true;
+    }
+
     bool CapturedGraph::end(void *stream, std::string &err)
     {
         cudaError_t e = cudaStreamEndCapture((cudaStream_t)stream, &graph_);
 
         nodes_ = 0;
         e = cudaGraphGetNodes(graph_, nullptr, &nodes_);
+        if (e != cudaSuccess)
+            return fail(err, "cudaGraphGetNodes", e);
 
         if (nodes_ == 0)
         {
@@ -64,6 +85,8 @@ namespace litor::core
         }
 
         e = cudaGraphInstantiateWithFlags(&exec_, graph_, cudaGraphInstantiateFlagUseNodePriority);
+        if (e != cudaSuccess)
+            return fail(err, "cudaGraphInstantiate", e);
 
         e = cudaEventCreateWithFlags(&done_, cudaEventDisableTiming);
         return true;
@@ -77,7 +100,11 @@ namespace litor::core
             return false;
         }
         cudaError_t e = cudaGraphLaunch(exec_, (cudaStream_t)stream);
+        if (e != cudaSuccess)
+            return fail(err, "cudaGraphLaunch", e);
         e = cudaEventRecord(done_, (cudaStream_t)stream);
+        if (e != cudaSuccess)
+            return fail(err, "cudaEventRecord", e);
         return true;
     }
 
