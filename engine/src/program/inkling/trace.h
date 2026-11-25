@@ -66,6 +66,8 @@ namespace
 
         fn collect() -> void
         {
+            if (!events.empty())
+                cuda_ok(cudaEventSynchronize(events.back()), "stamps");
             for (size_t i = 1; i < events.size(); ++i)
             {
                 float ms = 0;

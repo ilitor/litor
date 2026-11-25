@@ -71,6 +71,11 @@ namespace litor::core
     bool CapturedGraph::end(void *stream, std::string &err)
     {
         cudaError_t e = cudaStreamEndCapture((cudaStream_t)stream, &graph_);
+        if (e != cudaSuccess)
+        {
+            graph_ = nullptr;
+            return fail(err, "cudaStreamEndCapture", e);
+        }
 
         nodes_ = 0;
         e = cudaGraphGetNodes(graph_, nullptr, &nodes_);
@@ -89,6 +94,8 @@ namespace litor::core
             return fail(err, "cudaGraphInstantiate", e);
 
         e = cudaEventCreateWithFlags(&done_, cudaEventDisableTiming);
+        if (e != cudaSuccess)
+            return fail(err, "cudaEventCreateWithFlags", e);
         return true;
     }
 
@@ -138,6 +145,14 @@ namespace litor::core
         body();
 
         const cudaError_t body_err = cudaGetLastError();
+        if (body_err != cudaSuccess)
+        {
+            cudaGraph_t junk = nullptr;
+            cudaStreamEndCapture((cudaStream_t)stream_, &junk);
+            if (junk)
+                cudaGraphDestroy(junk);
+            return fail(err, "the capture body left a CUDA error", body_err);
+        }
         if (!g.end(stream_, err))
             return false;
         ++captures_;
