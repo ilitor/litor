@@ -1,0 +1,74 @@
+from __future__ import annotations
+import sys
+if sys.platform == "win32":
+
+    sys.modules["_wmi"] = None
+
+import collections
+import base64
+import hashlib
+from pathlib import Path
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+from server import lifeline
+
+PROTOCOL = "2025-06-18"
+
+DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0, "image_results": None}
+
+def resolve_image_results(settings: dict, has_picture_reader: bool) -> bool:
+    value = settings.get("image_results")
+    return value if isinstance(value, bool) else bool(has_picture_reader)
+
+class McpError(RuntimeError):
+    pass
+
+class McpTimeout(McpError):
+    pass
+
+class McpCancelled(McpError):
+    pass
+
+class _Slot:
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.msg = None
+        self.error = None
+
+class McpSessionGone(McpError):
+    pass
+
+_SESSION_WORD = re.compile(r"\bsession", re.I)
+_GONE_WORD = re.compile(r"unknown|invalid|expired|not found|no valid|missing|terminated|reinitiali[sz]e", re.I)
+
+def _session_gone_text(body: str) -> bool:
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return False
+    for m in parsed if isinstance(parsed, list) else [parsed]:
+        if isinstance(m, dict) and isinstance(m.get("error"), dict) and _session_gone_error(m["error"]):
+            return True
+    return False
+
+def _clean(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(name)) or "x"
+
+if __name__ == "__main__":
+    hub = hub_from_config(json.load(open(sys.argv[1], encoding="utf-8-sig")) if len(sys.argv) > 1 else {},
+                          sys.argv[2] if len(sys.argv) > 2 else None)
+    if hub is None:
+        sys.exit("no MCP servers configured")
+    hub.start(wait=True)
+    print(json.dumps(hub.status(), indent=1))
+    hub.close()
