@@ -245,6 +245,17 @@ namespace
     fn replay(core::CapturedGraph &g, cudaStream_t stream, body_fn body) -> void
     {
         std::string err;
+        if (!g.valid())
+        {
+            if (!g.begin(stream, err))
+                throw std::runtime_error("graph capture: " + err);
+            g_stamps.mark("between graphs", stream);
+            body();
+            if (!g.end(stream, err))
+                throw std::runtime_error("graph capture: " + err);
+        }
+        if (!g.launch(stream, err))
+            throw std::runtime_error("graph launch: " + err);
     }
 
     fn forward_graphs(const model_t &m, state_t &s, graphs_t &gs, int n_tok,
@@ -283,6 +294,42 @@ namespace
             set.back.resize(hp.n_visit);
             forward(m, s, n_tok, expert_path::fast, false, stream, fed);
             return false;
+        }
+
+        if (n_tok == 1 && fed && logits && !g_timing.on && !g_stamps.on && !g_trace && !g_check && s.inject.empty())
+        {
+            bool all_graph = true;
+            for (int v = 0; v < hp.n_visit && all_graph; ++v)
+            {
+                const residents_t &r = s.residents[hp.layer_of(v)];
+                all_graph = r.full || (r.staged_dev && logged);
+            }
+            if (all_graph)
+            {
+                const bool do_pick = greedy_pick && m.head_proxy != nullptr;
+                core::CapturedGraph &g =
+                    do_pick ? set.whole_fed_greedy : set.whole_fed;
+                replay(g, stream,
+                       [&]
+                       {
+                           embed(m, s, 1, stream, true);
+                           cursor cc;
+                           for (int v = 0; v < hp.n_visit; ++v)
+                           {
+                               const plan p = plan_visit(hp, cc, v);
+                               s.ids_dev = s.ids_all + v * picks;
+                               visit_front(m, s, p, 1, false, stream);
+                               visit_back(m, s, p, 1, stream,
+                                          !s.residents[p.ip].full);
+                           }
+                           head(m, s, cc, 1, stream);
+                           if (do_pick)
+                               ink_head2_pick(s.head_aux, s.logits, s.pick_dev,
+                                              stream);
+                       });
+                log();
+                return do_pick;
+            }
         }
 
         if (g_stamps.on && n_tok == 1 && set.runs > 3)

@@ -244,6 +244,8 @@ namespace
                 throw std::runtime_error(
                     "the expert cache is smaller than one pass's picks");
             picks += picked.size();
+            for (float &h : heat)
+                h *= heat_decay;
             for (i32 e : picked)
             {
                 heat[e] += 1.0f;
