@@ -3,7 +3,13 @@ from __future__ import annotations
 import codecs
 import os
 import re
+from server.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, Event
+
 from server.server_parts.base import RATE_MIN_SPAN_S
+
+OPENAI_MAX_STOP = 4
+
+SPLIT_REFUSED_FEATURES = ("logprobs", "logit_bias")
 
 def top_logprobs(req: dict):
     lp = req.get("logprobs")
@@ -14,3 +20,122 @@ def top_logprobs(req: dict):
         return min(20, lp)
     return None
 
+def allowed_ids(req: dict) -> list:
+    ids = req.get("allowed_token_ids")
+    if not isinstance(ids, (list, tuple)):
+        return []
+    return [x for x in ids if isinstance(x, int) and not isinstance(x, bool) and x >= 0]
+
+def batch_slots_on(engine) -> bool:
+    return any(int(getattr(e, "batch", 0) or 0) for e in (getattr(engine, "engines", None) or [engine]))
+
+NO_LINE = object()
+
+class StopMatcher:
+
+    def __init__(self, stops: list[str]):
+        self.stops, self.held, self.hit = stops, "", None
+
+    def push(self, text: str) -> str:
+        if self.hit is not None:
+            return ""
+        buf = self.held + text
+        first = None
+        for s in self.stops:
+            i = buf.find(s)
+            if i >= 0 and (first is None or i < first[0]):
+                first = (i, s)
+        if first is not None:
+            self.held, self.hit = "", first[1]
+            return buf[:first[0]]
+        keep = 0
+        for s in self.stops:
+            for k in range(min(len(s) - 1, len(buf)), keep, -1):
+                if buf.endswith(s[:k]):
+                    keep = k
+                    break
+        self.held = buf[len(buf) - keep:] if keep else ""
+        return buf[:len(buf) - keep]
+
+    def flush(self) -> str:
+        held, self.held = self.held, ""
+        return held
+
+_WIN_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$", *(f"com{i}" for i in "123456789\u00b9\u00b2\u00b3"),
+                *(f"lpt{i}" for i in "123456789\u00b9\u00b2\u00b3")}
+
+def slot_filename_problem(name) -> str | None:
+    if not isinstance(name, str) or not name:
+        return "must be a non-empty string"
+    if len(name.encode("utf-8", "surrogatepass")) > 200:
+        return "is too long (at most 200 bytes)"
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return "must not contain control characters"
+    if any(c in name for c in '/\\:*?"<>|'):
+        return "must be a plain file name (no / \\ : * ? \" < > |)"
+    if name.startswith("."):
+        return "must not start with a dot"
+    if name.endswith((".", " ")):
+        return "must not end with a dot or a space"
+    if name.split(".")[0].rstrip(" ").lower() in _WIN_DEVICES:
+        return "names a Windows device"
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return "is not valid Unicode"
+    return None
+
+def closest_declared(name: str, declared: list[str]) -> str | None:
+    import difflib
+    if not name or not declared:
+        return None
+    norm = lambda s: re.sub(r"[_\-.\s]", "", s.lower())
+    n = norm(name)
+    inside = [d for d in declared if norm(d) and (norm(d) in n or n in norm(d))]
+    if len(inside) == 1:
+        return inside[0]
+    best = difflib.get_close_matches(name.lower(), [d.lower() for d in declared], n=1, cutoff=0.75)
+    if best:
+        return next(d for d in declared if d.lower() == best[0])
+    return None
+
+TOOL_RETRY_MIN_ROOM = 64
+
+_MARKUP_OPENER = re.compile(r"<tool_call>|<function=")
+
+def _line_start(s: str, i: int) -> bool:
+    head = s[:i].rstrip(" \t")
+    return not head or head.endswith("\n")
+
+def carry_leg(carry: dict, leg: dict) -> None:
+    for key in ("decode_ms", "generated"):
+        previous, value = carry.get(key, 0), leg.get(key)
+        carry[key] = previous + value if previous is not None and value is not None else None
+    carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
+    if leg.get("prompt_read") is not None:
+        carry.setdefault("prompt_read", int(leg["prompt_read"]))
+
+def add_carry(carry: dict, last: dict) -> dict:
+    out = {**last, "prompt_ms": max(float(last.get("prompt_ms") or 0.0), carry.get("prompt_ms", 0.0))}
+    for key in ("decode_ms", "generated"):
+        previous, value = carry.get(key, 0), last.get(key)
+        out[key] = previous + value if previous is not None and value is not None else None
+    if "prompt_read" in carry:
+        out["prompt_read"] = carry["prompt_read"]
+    return out
+
+def answer_speed(last: dict, generated: int, wall_s: float | None = None) -> float | None:
+    produced, decode_ms = last.get("generated"), last.get("decode_ms")
+    if produced and produced >= 2 and decode_ms and decode_ms > 0:
+        return round(produced / (decode_ms / 1000), 1)
+    if generated and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
+        return round(generated / wall_s, 1)
+    return None
+
+def prefill_leg_stats(earlier: list[dict], last: dict, prompt_tokens: int) -> dict:
+    legs = [*earlier, last]
+    total = request_stats(legs)
+    if all(leg.get("prompt_read") is not None for leg in legs):
+        fresh = max(0, prompt_tokens - int(total.get("reused") or 0))
+        total["prompt_read"] = min(fresh, sum(int(leg["prompt_read"]) for leg in legs))
+    return total

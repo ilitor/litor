@@ -5582,6 +5582,12 @@ namespace litor::kernels
         cx float hp_range = 128.0f;
 
         cx int hp_max = 0, hp_count = 1, hp_hist = 2, hp_cand = hp_hist + hp_bins;
+
+        __device__ __forceinline__ fn ordered(float f) -> int
+        {
+            const int i = __float_as_int(f);
+            return i >= 0 ? i : i ^ 0x7fffffff;
+        }
         __device__ __forceinline__ fn unordered(int i) -> float
         {
             return __int_as_float(i >= 0 ? i : i ^ 0x7fffffff);
@@ -5794,6 +5800,8 @@ namespace litor::kernels
                 }
             }
             best = block_fold(best, part, true);
+            if (threadIdx.x == 0)
+                atomicMax(aux + hp_max, ordered(best));
         }
 
         __global__ fn head_hist_kernel(const float *__restrict__ pl,

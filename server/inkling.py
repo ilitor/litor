@@ -8,6 +8,7 @@ import json
 import re
 import threading
 
+from server.frontend import CALL_END, CALL_START, THINK_END
 from server.server_parts.core import Detokenizer
 
 MODEL, THINKING, TEXT = "<|message_model|>", "<|content_thinking|>", "<|content_text|>"

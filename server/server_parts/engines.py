@@ -19,7 +19,256 @@ from litor_ctl import gpu_roles
 
 from server.server_parts.base import ENGINE_SILENCE_S
 
+class EngineDied(RuntimeError):
+    restarts = True
+
+class EngineClosing(EngineDied):
+    restarts = False
+
+def died_note(e: Exception) -> str:
+    return f"{e}; the next request restarts it" if getattr(e, "restarts", True) else str(e)
+
+class EngineStarting(RuntimeError):
+    pass
+
+class ClientGone(Exception):
+    pass
+
+class ServerStopping(RuntimeError):
+    pass
+
+class ModelBusy(RuntimeError):
+    pass
+
+class QueueWaitExpired(RuntimeError):
+    pass
+
+class QueueCancelled(RuntimeError):
+    pass
+
+class EngineSilent(EngineDied):
+    pass
+
+class EngineNonFinite(ValueError):
+    pass
+
+class EngineStuck(RuntimeError):
+    pass
+
+HOOK_REASON_MAX = 300
+
+def hook_echo(output, stream=None) -> None:
+    if not output:
+        return
+    lines = hook_text(output).splitlines()
+    if lines:
+        print("\n".join(lines), file=stream or sys.stdout, flush=True)
+
+class GpuBusy(RuntimeError):
+
+    def __init__(self, message="", retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+ENGINE_REQUEST = re.compile(
+
+    r"prompt (?P<prompt>\d+) tokens = (?P<reused>\d+) reused \+ \d+(?: of \d+)? read in (?P<read>[\d.]+) ms "
+    r"\((?P<pp>[\d.]+) tok/s\), "
+    r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)")
+
 _echoing: set[str] = set()
 
+DRAFT_HEAD_FAIL = "the draft head does not fit"
+
+def engine_crashed(rc: int | None) -> bool:
+    if rc is None:
+        return False
+    if rc < 0 and os.name != "nt":
+        return -rc in {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
+                       if hasattr(signal, n)}
+    return 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000
+
+TRANSIENT_START_MARKS = ("hsa_exception", "HSA_STATUS_ERROR", "hsaKmt")
+
+def experts_loading_words(args: list, size: str) -> str:
+    if "--resident-budget-gib" in args:
+        try:
+            n = f"up to {float(args[args.index('--resident-budget-gib') + 1]):g} GiB"
+        except (IndexError, ValueError):
+            n = "a RAM budget"
+        return (f"loading the most-used experts into RAM ({n}; the rest are read from the model files as needed) "
+                "and locking part of them for the GPU.")
+    if "--resident-experts" in args:
+        return (f"loading the experts the GPU does not hold into RAM (of {size}) and locking part of them for the "
+                "GPU.")
+    if "--mmap-experts" in args:
+        return (f"mapping the experts from the model files ({size}, --mmap-experts): they are not loaded into RAM - "
+                "the OS file cache reads them as the GPU's expert cache fills and as requests need them.")
+    return f"loading the experts into RAM ({size}) and locking part of them for the GPU."
+
+def conversation_slots(engine) -> int | None:
+    args = engine.spawn[1] if hasattr(engine, "spawn") else []
+    if "--conversation-cache-slots" in args[:-1]:
+        try:
+            return int(args[args.index("--conversation-cache-slots") + 1])
+        except ValueError:
+            pass
+    slots = (getattr(engine, "info", None) or {}).get("conversation_cache_slots")
+    return slots if isinstance(slots, int) else None
+
+def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
+    mib = info.get("conversation_cache_mib")
+    last = hist[-1] if hist else None
+    return {"enabled": isinstance(mib, int) and mib > 0, "budget_mib": mib if isinstance(mib, int) else None,
+            "slots": info.get("conversation_cache_slots"), **parked,
+            "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
+            "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
+            "last_reused": last.get("reused") if last else None,
+            "last_prompt": last.get("prompt_tokens") if last else None}
+
+_BTRACE = bool(os.environ.get("LITOR_BATCH_TRACE"))
+
+def btrace(*a):
+    if _BTRACE:
+        print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
+
+FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
+                  "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished",
+                  "ERR verify: the GPU stopped waiting")
+
+def visible_device_order(env: dict | None, backend: str | None) -> list[int]:
+    if backend not in (None, "cuda", "hip"):
+        return []
+    if backend != "hip" and (env or {}).get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
+        return []
+    name = "HIP_VISIBLE_DEVICES" if backend == "hip" else "CUDA_VISIBLE_DEVICES"
+    value = (env or {}).get(name)
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}(?:,[0-9]{1,5}){0,15}", value):
+        return []
+    devices = [int(part) for part in value.split(",")]
+    return devices if all(0 <= device <= 65535 for device in devices) and len(set(devices)) == len(devices) else []
+
+def monitored_gpu(cards: list[int], env: dict | None, backend: str | None) -> int:
+    if cards:
+        return cards[0]
+    order = visible_device_order(env, backend)
+    return order[0] if order else 0
+
+class _RequestOwned:
+
+    def __init__(self, default=None):
+        self.default = default
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def _store(self, obj):
+        d = obj.__dict__
+        if d.get("batch"):
+            return d.setdefault("_own_tl", threading.local()).__dict__
+        return d.setdefault("_own_plain", {})
+
+    def __get__(self, obj, owner=None):
+        if obj is None:
+            return self
+        return self._store(obj).get(self.name, self.default)
+
+    def __set__(self, obj, value):
+        self._store(obj)[self.name] = value
+
+def vision_log_size(log=None) -> int:
+    try:
+        name = getattr(log, "name", None)
+        return os.path.getsize(name) if name else 0
+    except (OSError, TypeError):
+        return 0
+
+_VISION_ARCH_SIGNS = ("device kernel image is invalid", "no kernel image is available", "im2col failed",
+                      "unsupported gpu architecture", "invalid device function", "unknown gpu architecture")
+
+class VisionNoRoom(RuntimeError):
+
+    def __init__(self, message: str, room):
+        super().__init__(message)
+        self.room = room
+
+def engine_binary(exe: str, cfg: dict | None = None) -> str:
+    p = Path(exe)
+    if p.name == "litor-sycl.sh":
+        rel = ((cfg or {}).get("env") or {}).get("LITOR_SYCL_BIN") or os.environ.get("LITOR_SYCL_BIN") \
+            or "build-sycl-aot/litor"
+        b = p.resolve().parents[2] / rel
+        if b.is_file():
+            return str(b)
+    return exe
+
+def layer_split_of(cfg: dict) -> bool:
+    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+
+PARALLEL_MAX = 16
+
+SPLIT_MAX_LANES = 8
+
+def parallel_flag_conflicts(cfg: dict) -> bool:
+    args = cfg.get("args", [])
+    return ("--batch" in args or "--slots" in args) and not cfg.get("split_engine_note")
+
+_POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
+
+def profile_shape(path: str) -> tuple[int, int] | None:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+            size = os.fstat(f.fileno()).st_size
+    except OSError:
+        return None
+    if len(head) < 24 or head[:4] != b"STRP":
+        return None
+    _, nl, ne, _, n = struct.unpack("<5I", head[4:])
+    return (nl, ne) if size >= 24 + 4 * n else None
+
+DRAFT_COSTS_DEFAULT_PLATFORMS = ("darwin",)
+
+def draft_costs_default(platform: str | None = None) -> bool:
+    return (platform or sys.platform) in DRAFT_COSTS_DEFAULT_PLATFORMS
+
 _engine_texts: dict = {}
+
+def engine_has_text(exe: str, needle: bytes) -> bool | None:
+    import mmap
+    try:
+        st = os.stat(exe)
+    except (OSError, ValueError):
+        return None
+    key = (str(exe), st.st_size, st.st_mtime_ns, needle)
+    if key not in _engine_texts:
+        try:
+            with open(exe, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                _engine_texts[key] = data.find(needle) >= 0
+        except (OSError, ValueError):
+            _engine_texts[key] = None
+    return _engine_texts[key]
+
+def igpu_cards(indices: list[int], archs: dict[int, str] | None) -> set[int]:
+    return {i for i in indices if archs and archs.get(i) in HIP_IGPU_ARCHS}
+
+HIP_IGPU_ARCHS = ("gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx90c")
+
+def parallel_slots(cfg: dict) -> int:
+    args = list(cfg.get("args") or [])
+    for k in ("--batch", "--slots"):
+        if k in args:
+            try:
+                return int(args[args.index(k) + 1])
+            except (IndexError, ValueError):
+                return 0
+    n = cfg.get("parallel")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 1 else 0
+
+def _dir_writable(p: str) -> bool:
+    try:
+        with tempfile.TemporaryFile(dir=p):
+            return True
+    except OSError:
+        return False
 

@@ -1,0 +1,36 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+MARKER_PREFIX = "last-run-"
+JOURNAL_WAIT_S = 5
+
+def wants(argv=None) -> bool:
+    args = list(sys.argv[1:] if argv is None else argv)
+    for i, a in enumerate(args):
+        if a == "--engine" and i + 1 < len(args):
+            return args[i + 1] == "litor"
+        if a == "--engine=litor":
+            return True
+    return False
+
+def _gone(marker: dict) -> bool:
+    pid = marker.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return True
+    token = _token(pid)
+    return token is None or token != marker.get("token")
+
+def end(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        marker = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(marker, dict) and marker.get("pid") == os.getpid():
+            Path(path).unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass

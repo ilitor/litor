@@ -219,6 +219,8 @@ namespace litor::core::nibble
     inline constexpr int kSkelS = 0, kSkelP = 1;
     LITOR_NIB_HD constexpr int gu_skeleton(int gu_type) { return gu_type == kIQ2_S ? kSkelP : kSkelS; }
 
+    int prepare(void *stream);
+
     int transcode(const LayerVram &L, const void *staging, int64_t n, const unsigned long long *slot_ptrs,
                   unsigned long long *bad, void *stream);
 

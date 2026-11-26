@@ -7,9 +7,25 @@ FORMS = (lambda w: w, lambda w: " " + w, lambda w: w[:1].upper() + w[1:], lambda
          str.upper, lambda w: " " + w.upper())
 MAX_PAIRS = 50
 
+def swap_file(engine) -> Path | None:
+    args = list(engine.spawn[1]) if hasattr(engine, "spawn") else []
+    return Path(args[args.index("--embed-swap") + 1]) if "--embed-swap" in args[:-1] else None
+
 def load(path: Path) -> dict:
     try:
         return json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"pairs": [], "report": [], "rows": 0}
 
+if __name__ == "__main__":
+    class Toy:
+        vocab = {"cannot": 1, " cannot": 2, "Cannot": 3, "can": 4, " can": 5, "Can": 6, "CAN": 7, "apple": 8}
+
+        def encode(self, s):
+            return [self.vocab[s]] if s in self.vocab else [90, 91]
+    rows, rep = token_pairs(Toy(), [{"from": "cannot", "to": "can"}, {"from": "apple", "to": "manzana"}])
+    assert rows == {1: 4, 2: 5, 3: 6}, rows
+    assert rep[0]["forms"] == ["cannot", " cannot", "Cannot"] and rep[0]["skipped"] == [" Cannot", "CANNOT", " CANNOT"], rep
+    assert rep[1]["forms"] == [] and "apple" in rep[1]["skipped"], rep
+    assert check_pairs([{"from": " a ", "to": "b"}, {"from": "", "to": "x"}]) == [{"from": "a", "to": "b"}]
+    print("ok")

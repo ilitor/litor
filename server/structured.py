@@ -1,6 +1,9 @@
 import json
 import threading
 
+class StructuredOutputError(RuntimeError):
+    pass
+
 class _ObjectOnly:
 
     def iter_errors(self, value):

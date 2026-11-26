@@ -63,6 +63,7 @@ namespace litor::core
     struct SpecResult
     {
         int32_t token;
+        int accepted;
     };
 
     inline int32_t spec_pick(const SpecP &P, const double *w, double sum, float u)

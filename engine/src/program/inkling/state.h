@@ -26,6 +26,7 @@ namespace
         std::vector<i32> slot_of;
         std::vector<i32> held;
         std::vector<u64> used;
+        std::vector<float> heat;
         std::vector<u8> seen;
         std::vector<int> scratch;
 
@@ -87,6 +88,33 @@ namespace
             if (keep < floor || (!staged_dev && !stage_from_vram()))
                 return 0;
             bool moved = false;
+            for (int at = keep; at < cap; ++at)
+            {
+                const int e = held[at];
+                if (e < 0)
+                    continue;
+                int dst = -1;
+                for (int k = 0; k < keep; ++k)
+                    if (held[k] < 0 || (heat[held[k]] < heat[e] && (dst < 0 || (held[dst] >= 0 && heat[held[k]] < heat[held[dst]]))))
+                        dst = k;
+                if (dst >= 0)
+                {
+                    if (held[dst] >= 0)
+                        slot_of[held[dst]] = -1;
+                    cuda_ok(cudaMemcpyAsync(arena + (size_t)dst * stride,
+                                            arena + (size_t)at * stride, stride,
+                                            cudaMemcpyDeviceToDevice, stream),
+                            "keep hot expert");
+                    held[dst] = e;
+                    slot_of[e] = dst;
+                    held[at] = -1;
+                    moved = true;
+                }
+                else
+                {
+                    slot_of[e] = -1;
+                }
+            }
             if (moved)
                 cuda_ok(cudaStreamSynchronize(stream), "keep hot expert");
             cap = keep;
@@ -145,6 +173,14 @@ namespace
             out.arena = (u64)(uintptr_t)arena;
             out.arena_bytes = (u64)cap * stride;
             out.allow[0] = out.allow[1] = out.allow[2] = out.allow[3] = 0;
+            if (count > 0)
+            {
+                const float min_h = warmth(scratch[0]);
+                const int ne = std::min(256, (int)heat.size());
+                for (int e = 0; e < ne; ++e)
+                    if (min_h < 0.0f || heat[e] > min_h + pull_margin)
+                        out.allow[e >> 6] |= 1ULL << (e & 63);
+            }
         }
 
         fn took(int turn, const i32 *pulls, int count) -> void
@@ -164,6 +200,18 @@ namespace
         {
             for (u8 &b : lent)
                 b &= (u8) ~(1 << turn);
+        }
+        fn warm(const i32 *ids, size_t n, int n_tok = 1) -> void
+        {
+            const float d =
+                n_tok > 1 ? std::pow(heat_decay, (float)n_tok) : heat_decay;
+            const float add =
+                n_tok > 1 ? (1.0f - d) / ((1.0f - heat_decay) * (float)n_tok)
+                          : 1.0f;
+            for (float &h : heat)
+                h *= d;
+            for (size_t i = 0; i < n; ++i)
+                heat[ids[i]] += add;
         }
 
         fn tally(const i32 *ids, size_t n) -> void
@@ -196,6 +244,12 @@ namespace
                 throw std::runtime_error(
                     "the expert cache is smaller than one pass's picks");
             picks += picked.size();
+            for (i32 e : picked)
+            {
+                heat[e] += 1.0f;
+                if (slot_of[e] >= 0)
+                    used[slot_of[e]] = clock;
+            }
             const u64 before = uploads;
             if (uploads != before)
                 send_slots(stream);

@@ -207,6 +207,7 @@ namespace litor::core::kfd_quiet
     struct TeardownResult
     {
         bool released = false;
+        bool drained = false;
         bool unregistered = false;
     };
 

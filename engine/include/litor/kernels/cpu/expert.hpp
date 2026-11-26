@@ -83,6 +83,7 @@ namespace litor::kernels::cpu
     {
         ActQ a2[MAXT];
         alignas(64) float ff[MAXT][FF];
+        ExpertScratch single;
     };
     void s2_expert_vnni_multi(const uint8_t *blob, const ActQ * const * a1, int n_tokens, float *const *out,
                               ExpertScratchMulti &ws);

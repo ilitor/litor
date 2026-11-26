@@ -16,6 +16,7 @@ namespace
             std::vector<core::CapturedGraph> run, front, back;
             int runs = 0;
         };
+        u64 epoch = 0;
         std::map<int, set_t> sets;
     };
 
@@ -28,6 +29,7 @@ namespace
             core::CapturedGraph g;
             int runs = 0;
         };
+        u64 epoch = 0;
         std::map<batch_key, entry_t> entries;
     };
 
@@ -239,6 +241,12 @@ namespace
                 "the spare slots");
     }
 
+    template <class body_fn>
+    fn replay(core::CapturedGraph &g, cudaStream_t stream, body_fn body) -> void
+    {
+        std::string err;
+    }
+
     fn forward_graphs(const model_t &m, state_t &s, graphs_t &gs, int n_tok,
                       bool logits, cudaStream_t stream, bool fed = false,
                       bool greedy_pick = false) -> bool
@@ -282,9 +290,23 @@ namespace
 
         g_stamps.armed = g_stamps.on && n_tok == 1 && set.runs == 2;
         g_timing.start(stream);
+        replay(fed ? set.embed_fed : set.embed, stream,
+               [&]
+               { embed(m, s, n_tok, stream, fed); });
         inject_rows(m, s, stream);
         g_timing.mark("embed", stream);
         cursor c;
+        if (!logits)
+        {
+            if (g_feat)
+                replay(set.final, stream,
+                       [&]
+                       { final_state(m, s, c, n_tok, stream); });
+            log();
+            return false;
+        }
+        replay(set.head, stream, [&]
+               { head(m, s, c, n_tok, stream); });
         log();
         g_timing.mark("head", stream);
         if (n_tok == 1 && set.runs == 2)

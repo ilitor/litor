@@ -108,6 +108,16 @@ namespace
             slots.resize(s.batch_slots);
         }
 
+        fn slot_held(int slot) -> std::vector<i32> &
+        {
+            return slot == s.active_slot ? held : slots[slot].held;
+        }
+
+        fn slot_held(int slot) const -> const std::vector<i32> &
+        {
+            return slot == s.active_slot ? held : slots[slot].held;
+        }
+
         fn slot_marks(int slot) -> std::vector<std::unique_ptr<checkpoint>> &
         {
             return slot == s.active_slot ? marks : slots[slot].marks;

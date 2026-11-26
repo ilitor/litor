@@ -51,6 +51,8 @@ namespace litor::core
         DeviceArena(const DeviceArena &) = delete;
         DeviceArena &operator=(const DeviceArena &) = delete;
 
+        void *alloc(uint64_t bytes, uint64_t align = 256);
+
         uint64_t capacity() const { return capacity_; }
         uint64_t used() const { return used_; }
         uint64_t peak() const { return used_; }

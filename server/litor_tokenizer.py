@@ -76,6 +76,9 @@ def _sequence_findall(patterns, text: str) -> list[str]:
         pieces = nxt
     return pieces
 
+class UnknownPreTokenizer(ValueError):
+    pass
+
 def common_prefix_len(a: str, b: str) -> int:
     n = min(len(a), len(b))
     lo, step = 0, 4096
@@ -104,6 +107,78 @@ def plain_agree_until(a, b, limit: int) -> int:
     if len(ca) != len(cb):
         return (ca if len(ca) > len(cb) else cb)[min(len(ca), len(cb))][0]
     return limit
+
+class PromptEncoder:
+
+    def __init__(self, tok, keep: int = 4):
+        self.tok, self.keep = tok, keep
+
+        self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
+        self.lock = threading.Lock()
+        self.last_reused = 0
+
+    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+        plain = tuple(sorted(plain))
+        with self.lock:
+            entries = self.entries
+        margin = self.tok.max_special_len - 1
+        src, cut_k = None, -1
+        for e in entries:
+            same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
+            k = bisect.bisect_right(e[3], same - margin) - 1
+            if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
+                src, cut_k = e, k
+        if src is None:
+            ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
+            ends, counts = [m[0] for m in marks], [m[1] for m in marks]
+            self.last_reused = 0
+        else:
+            c, n = src[3][cut_k], src[4][cut_k]
+            rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
+            tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
+            ids = src[2][:n] + tail
+            ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
+            counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
+            self.last_reused = c
+        if not store:
+            return ids
+
+        old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
+        with self.lock:
+            self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
+        return list(ids)
+
+    def forget(self, ids: list[int]) -> None:
+        with self.lock:
+            self.entries = [e for e in self.entries if e[2] != ids]
+
+def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--gguf", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--check", action="store_true", help="round-trip a corpus and report")
+    args = ap.parse_args()
+    cfg = extract(args.gguf, args.out)
+    print("tokenizer/: vocab %d, merges %d, pre %s, specials %s"
+          % (cfg["vocab_size"], cfg["n_merges"], cfg["pre"], cfg["special_ids"]))
+    if args.check:
+        tk = Tokenizer.from_gguf(args.gguf)
+        corpus = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb",
+                  "def f(x):\n\treturn x  # comment\n", "\u4f60\u597d\uff0c\u4e16\u754c", "\u0645\u0631\u062d\u0628\u0627",
+                  "\U0001f600\U0001f680\U0001f1fa\U0001f1f8", "e\u0301\u0301 combining", "\x00\x01\x7f control",
+                  "\u00a0non-breaking\u00a0space", "1234567890", "MixedCASE_and-dashes", "\r\n\r\n", "\u2028\u2029",
+                  "x" * 5000]
+        bad = 0
+        for s in corpus:
+            ids = tk.encode(s)
+            back = tk.decode(ids)
+            if back != s:
+                print("  *** ROUND TRIP FAILED *** %r -> %d ids -> %r" % (s[:40], len(ids), back[:40]))
+                bad += 1
+        print("round trip: %d strings, %d failed" % (len(corpus), bad))
+        return 0 if bad == 0 else 1
+    return 0
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -6,15 +6,134 @@ import re
 import sys
 from pathlib import Path
 
+PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")
+
 IM_END = "<|im_end|>"
 
 IMAGE_PAD = "<|image_pad|>"
 
+LEFTOVER_SETTLE_S = 120.0
+
+VISION_START = "<|vision_start|>"
+
+REPEAT_STOP_TOKENS = 256
+
+ANSWER_ROOM_MIN_CAP = 1024
+
+ANSWER_RESERVE_MIN = 512
+
+FIT_MIN_ROOM = 1024
+
+def fit_floor(ctx: int) -> int:
+    return max(1, min(FIT_MIN_ROOM, (ctx - CTX_SLACK) // 4))
+
 REASONING_CLOSE = "\n</think>\n\n"
 
+HOLD_KEY = "_litor_hold"
+
+HIGH_EFFORT = EFFORT_TEXT["xhigh"]
+
+LOW_EFFORT = EFFORT_TEXT["low"]
+
+LOOP_CHECK_EVERY = 128
+
+LOOP_COVERAGE = 0.25
+
+LOOP_HISTORY_WORDS = 30000
+
+LOOP_TAIL_CHARS = 2048
+
+LOOP_TAIL_PERIOD = 64
+
+CONTENT_LOOP_CHECK_EVERY = 256
+CONTENT_LOOP_COVERAGE = 0.55
+
+def content_repeat_coverage(text):
+    tail = text[-6144:].lower()
+    if len(tail) >= LOOP_TAIL_CHARS and any(tail[-LOOP_TAIL_CHARS + p:] == tail[-LOOP_TAIL_CHARS:-p]
+                                            for p in range(1, LOOP_TAIL_PERIOD + 1)):
+        return 1.0
+    if len(tail) >= 240:
+        anchor = tail[-32:]
+        pos = tail.rfind(anchor, 0, len(tail) - 32)
+        while pos >= 0:
+            p = len(tail) - 32 - pos
+            if p > 2048:
+                break
+            if p >= 32 and len(tail) >= 3 * p and tail[-p:] == tail[-2 * p:-p] == tail[-3 * p:-2 * p]:
+                return 1.0
+            pos = tail.rfind(anchor, 0, pos)
+    words = re.findall(r"\w+|[^\w\s]", text[-32768:].lower())[-8000:]
+    width, window = 16, 900
+    if len(words) < window:
+        return 0.0
+    grams = [tuple(words[i:i + width]) for i in range(len(words) - width + 1)]
+    counts = collections.Counter(grams)
+    start = max(0, len(words) - window)
+    covered = set()
+    for i in range(start, len(grams)):
+        if counts[grams[i]] >= 3:
+            covered.update(range(i, i + width))
+    return len(covered) / (len(words) - start)
+
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
+
+KEEPALIVE_S = 10.0
+
+V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens",
+                 "/v1/v1/embeddings": "/v1/embeddings"}
+
+CTX_SLACK = 8
+
+class ContextOverflow(ValueError):
+
+    def __init__(self, text, *, prompt, context, max_new=None, min_room=None):
+        super().__init__(text)
+        self.prompt, self.context, self.max_new, self.min_room = prompt, context, max_new, min_room
+
+    def anthropic_text(self) -> str:
+        if self.min_room:
+            return f"prompt is too long: {self.prompt} tokens > {self.context - CTX_SLACK - self.min_room} maximum; {self}"
+        if self.max_new is None or self.prompt > self.context - CTX_SLACK - 1:
+            return f"prompt is too long: {self.prompt} tokens > {self.context - CTX_SLACK - 1} maximum; {self}"
+        return f"input length and `max_tokens` exceed context limit: {self.prompt} + {self.max_new} > {self.context - CTX_SLACK}; {self}"
+
+RATE_WINDOW_S = 2.0
 
 RATE_MIN_SPAN_S = 0.25
 
 ENGINE_SILENCE_S = 300.0
 
+SESSION_WAIT_MAX_S = 3600
+
+PP_CHUNK_MAX = 32768
+
+PP_FLOOR_TOK_S = 50.0
+
+PP_SLACK = 3.0
+
+def _timeout_env(name: str, default: float) -> float | None:
+    try:
+        v = float(os.environ.get(name, default))
+    except ValueError:
+        v = default
+    return None if v <= 0 else v
+
+PAR_COUNTERS = os.environ.get("LITOR_PAR_COUNTERS") == "1"
+
+COALESCE_PREFILL = max(0, int(os.environ.get("LITOR_COALESCE_PREFILL") or 0))
+
+COALESCE_TOKENS = max(256, int(os.environ.get("LITOR_COALESCE_TOKENS") or 16384))
+
+COALESCE_WAIT_MS = max(0, int(os.environ.get("LITOR_COALESCE_WAIT_MS") or 0))
+
+COALESCE_MIN_REQS = max(2, int(os.environ.get("LITOR_COALESCE_MIN_REQS") or 3))
+
+COALESCE_BURST_MS = max(10, int(os.environ.get("LITOR_COALESCE_BURST_MS") or 250))
+
+STALL_CPU_EPS_S = 0.5
+
+STALL_IO_EPS_B = 1 << 20
+
+def engine_frozen(base: tuple[float, int], now: tuple[float, int]) -> bool:
+    return (now[0] - base[0]) <= STALL_CPU_EPS_S and (now[1] - base[1]) <= STALL_IO_EPS_B
