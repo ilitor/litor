@@ -14,6 +14,7 @@ namespace litor::core
         std::string name;
         int cc_major = 0, cc_minor = 0;
         uint64_t total_bytes = 0;
+        uint64_t free_bytes = 0;
         int multi_processor_count = 0;
         std::string arch;
     };

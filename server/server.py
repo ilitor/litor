@@ -369,9 +369,38 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
 
 IMAGE_URL_MAX = 32 << 20
 
+def card_free_mib(index: int | None, amd: bool = False) -> int | None:
+    try:
+        from server.telemetry import gpu_reader
+        g = gpu_reader(int(index or 0), amd=amd)
+        if not g.ok():
+            return None
+        r = g.read()
+        if r.get("mem_total") is None or r.get("mem_used") is None:
+            return None
+        return int((r["mem_total"] - r["mem_used"]) >> 20)
+    except Exception:
+        return None
+
 _CARD_CLASS: list = []
 
 DRAFT_COSTS_DEFAULT = draft_costs_default()
+
+def gpu_vram_mib(indices: list[int], hip: bool = False) -> dict[int, int] | None:
+    try:
+        from server.telemetry import gpu_reader
+    except ImportError:
+        return None
+    out = {}
+    for i in indices:
+        g = gpu_reader(i, amd=hip)
+        if not g.ok():
+            return None
+        total = g.read().get("mem_total")
+        if total is None:
+            return None
+        out[i] = int(total) >> 20
+    return out
 
 def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dict:
     dev = (cfg.get("vision") or {}).get("cuda_device")

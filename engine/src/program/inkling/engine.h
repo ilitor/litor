@@ -316,6 +316,18 @@ namespace
             while (!marks.empty() && marks.back()->len >= len)
                 marks.pop_back();
             marks.push_back(capture(len));
+            while ((int)marks.size() > max_marks)
+            {
+                size_t drop = 1;
+                int min_span = marks[2]->len - marks[0]->len;
+                for (size_t i = 2; i + 1 < marks.size(); ++i)
+                {
+                    const int span = marks[i + 1]->len - marks[i - 1]->len;
+                    if (span < min_span)
+                        min_span = span, drop = i;
+                }
+                marks.erase(marks.begin() + drop);
+            }
         }
 
         template <class each_fn>

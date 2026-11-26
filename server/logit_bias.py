@@ -6,8 +6,44 @@ from collections import OrderedDict
 
 _CACHE_MIN = 64
 _CACHE_MAX = 4
+_cache = OrderedDict()
 _last = None
 _lock = threading.Lock()
+
+def _entry(value, vocab_size):
+    global _last
+    if not isinstance(value, (dict, list)) or len(value) < _CACHE_MIN:
+        return [_normalize(value, vocab_size), None]
+    last = _last
+    if last is not None and last[0] is value and last[1] == len(value):
+        hit = last[2].get(vocab_size)
+        if hit is not None:
+            return hit
+    else:
+        last = None
+    try:
+        key = (vocab_size, json.dumps(value, separators=(",", ":")))
+    except (TypeError, ValueError):
+        key = None
+    entry = None
+    if key is not None:
+        with _lock:
+            entry = _cache.get(key)
+            if entry is not None:
+                _cache.move_to_end(key)
+    if entry is None:
+        entry = [_normalize(value, vocab_size), None]
+        if key is not None:
+            with _lock:
+                _cache[key] = entry
+                while len(_cache) > _CACHE_MAX:
+                    _cache.popitem(last=False)
+    if key is not None:
+        if last is None:
+            last = [value, len(value), {}]
+            _last = last
+        last[2][vocab_size] = entry
+    return entry
 
 def normalize(value, vocab_size=None):
     return dict(_entry(value, vocab_size)[0])

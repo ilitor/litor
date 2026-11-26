@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+PAUSE_BUDGET_S = 600.0
+PAUSE_MAX_S = 30.0
+RUN_MIN_S = 3.0
+STOP_FRACTION = 0.70
+RESUME_FRACTION = 0.30
+POLL_S = 0.5
+TRIM_FRACTION = 0.30
+TRIM_EVERY_S = 1.0
+STOP_CONFIRM_S = 2.0
+STOP_CONFIRM_POLL_S = 0.1
+SIGSTOP = getattr(signal, "SIGSTOP", 19)
+SIGCONT = getattr(signal, "SIGCONT", 18)
+OOMD_FULL_SCALE = 4294967295.0
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+_USER_MANAGER = re.compile(r"/user@(\d+)\.service(?=/|$)")
+
+def avg10(text: str) -> float | None:
+    m = re.match(r"\s*some\s+avg10=([0-9.]+)", text)
+    return float(m.group(1)) if m else None
+
+ROOM_MIN_CACHE = 1 << 30
+ROOM_FREE_FRACTION = 0.8
+ROOM_FREE_FRACTION_BOXED = 1.1
+ROOM_MIN_FREED = 256 << 20
+ROOM_MAX_FILES = 200000
+
+def size_words(nbytes: int) -> str:
+    return f"{nbytes / 1e9:.0f} GB" if nbytes >= 1e9 else f"{nbytes / 1e6:.0f} MB"
+_DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", None)
+
+def ple_table_file(args) -> Path | None:
+    items = [str(a) for a in args]
+    io = None
+    for i, a in enumerate(items):
+        if a == "--ple-io" and i + 1 < len(items):
+            io = items[i + 1]
+    if io == "direct":
+        return None
+    for i, a in enumerate(items):
+        if a == "--ple-gguf" and i + 1 < len(items) and os.path.isabs(items[i + 1]):
+            return Path(items[i + 1])
+    return None
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return a == b or os.path.samefile(a, b)
+    except OSError:
+        return False
+
+def _drop_cache(path: Path) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        os.posix_fadvise(fd, 0, 0, _DONTNEED)
+        return True
+    except (OSError, AttributeError):
+        return False
+    finally:
+        os.close(fd)
+
+def in_container(environ=None) -> bool:
+    environ = os.environ if environ is None else environ
+    return sys.platform.startswith("linux") and (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv") or bool(environ.get("container")))
+
+def trim_files(args) -> list[Path]:
+    items = [str(a) for a in args]
+    return [Path(items[i + 1]) for i, a in enumerate(items[:-1]) if a == "--native" and os.path.isabs(items[i + 1]) and Path(items[i + 1]).is_file()]
+
