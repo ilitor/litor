@@ -15,6 +15,8 @@ fn kernel_bench(const model_t &m, state_t &s, cudaStream_t stream) -> void
         { ink_rms_norm(s.x, nullptr, s.f, n, 1, n, n, hp.eps, stream); });
     run("add 2304", 1000, [&]
         { add_inplace(s.f, s.x, n, stream); });
+    run("copy 2304 (memcpy node)", 1000, [&]
+        { copy(s.f, s.x, n, stream); });
     run("router gemv 128x2304", 500,
         [&]
         {
