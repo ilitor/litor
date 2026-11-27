@@ -18,6 +18,13 @@ def wants(argv=None) -> bool:
             return True
     return False
 
+def _token(pid: int) -> str | None:
+    try:
+        from litor_ctl import procs
+        return procs.start_token(pid)
+    except Exception:
+        return None
+
 def _gone(marker: dict) -> bool:
     pid = marker.get("pid")
     if type(pid) is not int or pid <= 0:

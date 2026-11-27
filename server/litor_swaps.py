@@ -11,6 +11,12 @@ def swap_file(engine) -> Path | None:
     args = list(engine.spawn[1]) if hasattr(engine, "spawn") else []
     return Path(args[args.index("--embed-swap") + 1]) if "--embed-swap" in args[:-1] else None
 
+def save(path: Path, pairs: list[dict], rows: dict[int, int], report: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{a} {b}\n" for a, b in rows.items()), encoding="ascii")
+    path.with_suffix(".json").write_text(json.dumps({"pairs": pairs, "report": report, "rows": len(rows)},
+                                                    ensure_ascii=False, indent=1), encoding="utf-8")
+
 def load(path: Path) -> dict:
     try:
         return json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))

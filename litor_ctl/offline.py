@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Any, Mapping
+from urllib.parse import urlparse
+
+OFFLINE_ENV: dict[str, str] = {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "HF_HUB_DISABLE_TELEMETRY": "1",
+    "DO_NOT_TRACK": "1",
+    "PIP_NO_INDEX": "1",
+    "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    "NO_PROXY": "*",
+    "no_proxy": "*",
+    "HTTP_PROXY": "",
+    "HTTPS_PROXY": "",
+    "http_proxy": "",
+    "https_proxy": "",
+    "LITOR_OFFLINE": "1",
+}
+
+LOCAL_SCHEMES = ("file", "data", "blob")
+
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0")
+
+class OfflineViolation(RuntimeError):
+
+    def __init__(self, url: str, reason: str) -> None:
+        super().__init__(f"offline policy forbids fetching {url!r}: {reason}")
+        self.url = url
+        self.reason = reason
+
+def child_environment(*, offline: bool, base: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = dict(base if base is not None else os.environ)
+    if offline:
+        env.update(OFFLINE_ENV)
+    else:
+
+        for key in OFFLINE_ENV:
+            env.pop(key, None)
+    return env
+
+def ensure_strictly_offline(cfg: Mapping[str, Any]) -> list[str]:
+    return profile_requirements(cfg)
+
+def limits() -> list[str]:
+    return [
+        "a child that ignores the environment and opens a socket directly is not stopped; that needs "
+        "an OS sandbox, which this product does not have on all three platforms",
+        "a library already loaded with its own network stack is not intercepted",
+        "DNS resolution is not blocked, so a lookup may still occur before a connection fails",
+    ]
+
+def report(*, offline: bool, cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    requirements = profile_requirements(cfg or {})
+    return {
+        "strict_offline": bool(offline),
+        "runtime_only_no_download": True,
+        "child_environment": sorted(OFFLINE_ENV) if offline else [],
+        "profile_needs_network": requirements,
+        "enforced": (["our own fetches go through check_url",
+                      "every child is given the offline environment"] if offline else
+                     ["serving itself fetches nothing; downloads elsewhere are permitted"]),
+        "not_enforced": limits() if offline else [],
+    }

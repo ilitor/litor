@@ -12,6 +12,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+from litor_ctl.childenv import quiet_crash_env
+
 TURBO_SIGMAS = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"
 TURBO_STEPS = 8
 MODEL_NAME = "qwen-image-2.1-turbo"

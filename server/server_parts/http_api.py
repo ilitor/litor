@@ -87,6 +87,17 @@ def open_server_warning(port, public=False, tools=False) -> str:
         msg += " This address is on the public internet, so anyone who finds it can use it."
     return msg + " Add an API key to keep others out."
 
+def key_matches(given: str, key) -> bool:
+    raw = given.encode("latin-1", "replace")
+    ok = False
+    for k in key_list(key):
+        ok |= hmac.compare_digest(raw, k.encode())
+        try:
+            ok |= hmac.compare_digest(raw, k.encode("latin-1"))
+        except UnicodeEncodeError:
+            pass
+    return ok
+
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
                "experimental_speed_projection")
 

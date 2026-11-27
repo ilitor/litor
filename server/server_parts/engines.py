@@ -57,6 +57,15 @@ class EngineStuck(RuntimeError):
 
 HOOK_REASON_MAX = 300
 
+def hook_text(output) -> str:
+    if not isinstance(output, bytes):
+        return output or ""
+    try:
+        return output.decode("utf-8")
+    except UnicodeDecodeError:
+        import locale
+        return output.decode(locale.getpreferredencoding(False) or "utf-8", "replace")
+
 def hook_echo(output, stream=None) -> None:
     if not output:
         return
@@ -80,6 +89,32 @@ _echoing: set[str] = set()
 
 DRAFT_HEAD_FAIL = "the draft head does not fit"
 
+def start_log_text(log: str | None, offset: int, limit: int = 1 << 20) -> str:
+    if not log:
+        return ""
+    try:
+        with open(log, "rb") as f:
+            f.seek(max(0, offset))
+            return f.read(limit).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+
+def engine_exit_words(rc: int | None) -> str:
+    if rc is None:
+        return ""
+    if rc < 0 and os.name != "nt":
+        try:
+            sig = signal.Signals(-rc)
+            return f"killed by signal {-rc} ({sig.name}, {signal.strsignal(sig) or sig.name})"
+        except (ValueError, AttributeError):
+            return f"killed by signal {-rc}"
+    code = rc & 0xFFFFFFFF
+    if code in _WIN_CRASH:
+        return f"exit code 0x{code:08X}: {_WIN_CRASH[code]}"
+    if 0xC0000000 <= code < 0xD0000000:
+        return f"exit code 0x{code:08X} (a system error status)"
+    return f"exit code {rc}"
+
 def engine_crashed(rc: int | None) -> bool:
     if rc is None:
         return False
@@ -87,6 +122,17 @@ def engine_crashed(rc: int | None) -> bool:
         return -rc in {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
                        if hasattr(signal, n)}
     return 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000
+
+def start_log_marks(log: str | None, offset: int) -> list:
+    if not log:
+        return []
+    try:
+        with open(log, "rb") as f:
+            f.seek(offset)
+            text = f.read(64 * 1024).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return []
+    return [m for m in TRANSIENT_START_MARKS if m in text]
 
 TRANSIENT_START_MARKS = ("hsa_exception", "HSA_STATUS_ERROR", "hsaKmt")
 
@@ -176,12 +222,28 @@ class _RequestOwned:
     def __set__(self, obj, value):
         self._store(obj)[self.name] = value
 
+def network_path(path: str) -> bool:
+    p = path.replace("/", "\\")
+    return p.startswith("\\\\") or p.startswith("\\??\\")
+
 def vision_log_size(log=None) -> int:
     try:
         name = getattr(log, "name", None)
         return os.path.getsize(name) if name else 0
     except (OSError, TypeError):
         return 0
+
+def vision_log_tail(log=None, limit: int = 16384, since: int = 0) -> str:
+    try:
+        name = getattr(log, "name", None)
+        if name:
+            with open(name, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(since, f.tell() - limit))
+                return f.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        pass
+    return ""
 
 _VISION_ARCH_SIGNS = ("device kernel image is invalid", "no kernel image is available", "im2col failed",
                       "unsupported gpu architecture", "invalid device function", "unknown gpu architecture")
@@ -214,6 +276,24 @@ def parallel_flag_conflicts(cfg: dict) -> bool:
     return ("--batch" in args or "--slots" in args) and not cfg.get("split_engine_note")
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
+
+def pool_cores_args(cfg: dict, args: list[str]) -> list[str]:
+    value = cfg.get("pool_cores")
+    if value is None or value is False or value == "" or value == []:
+        return []
+    if "--pool-cores" in args:
+        return []
+    if isinstance(value, list) and value and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in value):
+        text = ",".join(str(v) for v in value)
+    elif isinstance(value, str):
+        text = value.replace(" ", "")
+    else:
+        text = ""
+    if not _POOL_CORES_OK.match(text):
+        print(f'[litor] "pool_cores" must be logical processor numbers like "0,2,4,6" or "2-14:2", not {value!r}: ignored '
+              "(the CPU workers keep their default placement)", flush=True)
+        return []
+    return ["--pool-cores", text]
 
 def profile_shape(path: str) -> tuple[int, int] | None:
     try:
@@ -272,3 +352,39 @@ def _dir_writable(p: str) -> bool:
     except OSError:
         return False
 
+class ByteTokenizer:
+    SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+
+    ALWAYS = ()
+
+    @property
+    def max_special_len(self):
+        return max(len(s) for s in self.SPECIALS)
+
+    @property
+    def control_tokens(self):
+        return [s for s in self.SPECIALS if s not in self.ALWAYS]
+
+    def encode(self, text, parse_special=False, plain=()):
+        return self.encode_marked(text, parse_special, plain)[0]
+
+    def encode_marked(self, text, parse_special=False, plain=()):
+        out, marks, i = [], [], 0
+        while i < len(text):
+            for k, s in enumerate(self.SPECIALS):
+                if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(
+                        a <= i < b for a, b in plain):
+                    out.append(256 + k)
+                    i += len(s)
+                    marks.append((i, len(out)))
+                    break
+            else:
+                out.extend(text[i].encode("utf-8"))
+                i += 1
+        return out, marks
+
+    def decode(self, ids, errors="replace"):
+        raw = bytearray()
+        for t in ids:
+            raw += self.SPECIALS[t - 256].encode() if t >= 256 else bytes([t])
+        return raw.decode("utf-8", errors=errors)

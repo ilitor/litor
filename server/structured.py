@@ -49,3 +49,20 @@ def repair_latex_escapes(text: str) -> str:
 _jsonschema = None
 _jsonschema_lock = threading.Lock()
 
+def jsonschema_modules():
+    global _jsonschema
+    with _jsonschema_lock:
+        if _jsonschema is None:
+            try:
+                from jsonschema import validators
+                from jsonschema.exceptions import SchemaError
+                from referencing import Registry
+                from referencing.exceptions import NoSuchResource
+                _jsonschema = (validators, SchemaError, Registry, NoSuchResource)
+            except ImportError:
+                _jsonschema = False
+                print('[litor] response_format json_schema: the Python package jsonschema is not installed, so '
+                      'answers are only checked to be one JSON object (python -m pip install "jsonschema>=4.23,<5")',
+                      flush=True)
+        return _jsonschema or None
+

@@ -29,6 +29,19 @@ def inkling_args(iq3: bool) -> list[str]:
     del iq3
     return []
 
+@dataclass
+class Model:
+    id: str
+    path: Path
+    size: int
+    arch: str = ""
+    kind: str = "chat"
+    mtp: bool = False
+    vocab: int = 0
+    embd: int = 0
+    why: str = ""
+    iq3: bool = False
+
 def lmstudio_dir() -> Path | None:
     home = Path.home() / ".lmstudio"
     try:

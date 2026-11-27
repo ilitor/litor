@@ -75,6 +75,14 @@ _children_lock = threading.Lock()
 
 atexit.register(end_children)
 
+def _after_exit(child: subprocess.Popen, token: str | None) -> None:
+    child.wait()
+    with _children_lock:
+        _children.discard(child)
+    release(child)
+    if token is not None:
+        procs.drop_record(child.pid, token)
+
 ISOLATED_ROLES = ("engine", "vision")
 
 def _own_group(then=None):

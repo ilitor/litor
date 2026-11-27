@@ -301,8 +301,10 @@ from server import lastrun
 from server.webfiles import subtree_file as web_subtree_file
 from litor_ctl import engine_component
 from litor_ctl import tls
+from litor_ctl.childenv import arena_env, limit_own_arenas, quiet_crash_env
 from litor_ctl import reader_room
 
+tls.install()
 from litor_ctl import hipblaslt_tuning
 from litor_ctl import speed_switches
 from litor_ctl import vision_reader
@@ -383,9 +385,49 @@ def card_free_mib(index: int | None, amd: bool = False) -> int | None:
     except Exception:
         return None
 
+def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
+    pos = cfg.get("effort_position", "start")
+    if pos not in ("start", "end"):
+        raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
+    if pos == "start":
+        return None
+    try:
+        with open(engine_binary(exe, cfg), "rb") as f:
+            known = b"--tail-role-token" in f.read()
+    except OSError:
+        known = False
+    role = tok.encode("system", parse_special=True)
+    if not known or len(role) != 1:
+        print("[litor] effort_position \"end\" needs engine 0.1.39 or newer (--tail-role-token): the reasoning "
+              "effort stays at the top of the prompt", flush=True)
+        return None
+    print("[litor] effort_position end: a request's non-default reasoning effort goes right before the answer, so "
+          "changing it keeps the cached conversation", flush=True)
+    return ["--tail-role-token", str(role[0])]
+
 _CARD_CLASS: list = []
 
 DRAFT_COSTS_DEFAULT = draft_costs_default()
+
+def draft_costs_args(cfg: dict, args: list[str], exe: str | None = None) -> list[str]:
+    explicit = "draft_costs" in cfg
+    want = cfg.get("draft_costs", DRAFT_COSTS_DEFAULT)
+    if want is not True or "--draft-costs" in args:
+        return args
+    knows = engine_has_text(exe, b"--draft-costs") if exe else None
+
+    if knows is False or (not explicit and knows is not True):
+        return args
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(cfg.get("model_name") or "model"))[:64]
+    digest = hashlib.sha256("\0".join(map(str, args)).encode("utf-8", "replace")).hexdigest()[:12]
+    out = args + ["--draft-costs", str(draft_costs_dir() / f"{name}-{digest}.costs")]
+    try:
+        size = os.path.getsize(exe) if exe else None
+    except OSError:
+        size = None
+    if size:
+        out += ["--draft-costs-key", f"engine file {size} bytes"]
+    return out
 
 def gpu_vram_mib(indices: list[int], hip: bool = False) -> dict[int, int] | None:
     try:
@@ -515,6 +557,19 @@ class _ToolLeakGuard:
         return res
 
 
+def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
+    if not os.environ.get("LITOR_DEBUG"):
+        return
+    last = messages[-1] if messages else {}
+    body = last.get("content")
+    if isinstance(body, list):
+        body = " ".join(p.get("text", "") for p in body if isinstance(p, dict))
+    preview = (str(body or "")[:80]).replace("\n", " ")
+    print(f"[litor] req {api}: msgs={len(messages)} tools={len(tools or [])} "
+          f"max_tokens_raw={req.get('max_tokens')!r}/{req.get('max_completion_tokens')!r} "
+          f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
+          f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
+
 CHUNKED_BODY_MAX = 256 << 20
 
 def body_limit() -> int:
@@ -523,6 +578,23 @@ def body_limit() -> int:
     except ValueError:
         mib = 0
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
+
+def lan_addresses() -> list[str]:
+    import socket
+    first, ips = None, set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            first = s.getsockname()[0]
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    ok = lambda ip: ip and not ip.startswith(("127.", "169.254.", "0."))
+    return ([first] if ok(first) else []) + sorted(ip for ip in ips if ok(ip) and ip != first)
 
 def host_names_for(bind_host: str, allowed_hosts=(), trusted_origins=()) -> set[str]:
     names = set(LOOPBACK_NAMES)

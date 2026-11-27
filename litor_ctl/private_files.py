@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+
+WINDOWS = os.name == "nt"
+
+_SE_FILE_OBJECT = 1
+_DACL = 0x4
+_PROTECTED_DACL = 0x80000000
+_TOKEN_QUERY = 0x8
+_TOKEN_ADJUST_PRIVILEGES = 0x20
+_TOKEN_ADJUST_DEFAULT = 0x80
+_TOKEN_OWNER = 4
+_TOKEN_DEFAULT_DACL = 6
+_OWNER = 0x1
+_TOKEN_USER = 1
+_SDDL_REVISION_1 = 1
+_sid_cache: str | None = None
+
+def _winerr(what: str, code: int | None = None) -> OSError:
+    return ctypes.WinError(code if code is not None else ctypes.get_last_error(), what)
+
+def current_user_sid() -> str:
+    global _sid_cache
+    if not WINDOWS:
+        raise OSError("SIDs exist on Windows only")
+    if _sid_cache:
+        return _sid_cache
+    token = wintypes.HANDLE()
+    if not _advapi.OpenProcessToken(_kernel.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token)):
+        raise _winerr("OpenProcessToken")
+    try:
+        needed = wintypes.DWORD()
+        _advapi.GetTokenInformation(token, _TOKEN_USER, None, 0, ctypes.byref(needed))
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not _advapi.GetTokenInformation(token, _TOKEN_USER, buffer, needed, ctypes.byref(needed)):
+            raise _winerr("GetTokenInformation")
+        psid = ctypes.c_void_p.from_buffer(buffer).value
+        text = wintypes.LPWSTR()
+        if not _advapi.ConvertSidToStringSidW(psid, ctypes.byref(text)):
+            raise _winerr("ConvertSidToStringSidW")
+        try:
+            _sid_cache = text.value
+        finally:
+            _kernel.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+    finally:
+        _kernel.CloseHandle(token)
+    assert _sid_cache
+    return _sid_cache
+
+def _same_sid(sddl_trustee: str, sid: str) -> bool:
+    if sddl_trustee == sid:
+        return True
+    if not WINDOWS:
+        return False
+    return _string_sid(sddl_trustee) == sid.upper()
+
+def restrict_to_current_user(path: str | os.PathLike, *, directory: bool | None = None) -> None:
+    path = os.fspath(path)
+    if directory is None:
+        directory = os.path.isdir(path)
+    if not WINDOWS:
+        os.chmod(path, 0o700 if directory else 0o600)
+        return
+    flags = "OICI" if directory else ""
+    sddl = f"D:PAI(A;{flags};FA;;;{current_user_sid()})"
+    descriptor = ctypes.c_void_p()
+    if not _advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, _SDDL_REVISION_1, ctypes.byref(descriptor), None):
+        raise _winerr("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+    try:
+        present, defaulted, dacl = wintypes.BOOL(), wintypes.BOOL(), ctypes.c_void_p()
+        if not _advapi.GetSecurityDescriptorDacl(descriptor, ctypes.byref(present), ctypes.byref(dacl),
+                                                 ctypes.byref(defaulted)) or not present.value:
+            raise _winerr("GetSecurityDescriptorDacl")
+
+        owner = _user_psid()
+        code = _advapi.SetNamedSecurityInfoW(path, _SE_FILE_OBJECT, _OWNER | _DACL | _PROTECTED_DACL,
+                                             owner, None, dacl, None) if owner else 1
+        if code:
+            code = _advapi.SetNamedSecurityInfoW(path, _SE_FILE_OBJECT, _DACL | _PROTECTED_DACL,
+                                                 None, None, dacl, None)
+        if code:
+            raise _winerr(f"SetNamedSecurityInfoW {path}", code)
+    finally:
+        _kernel.LocalFree(descriptor)
+
+def dacl_sddl(path: str | os.PathLike) -> str:
+    if not WINDOWS:
+        raise OSError("DACLs exist on Windows only")
+    descriptor = ctypes.c_void_p()
+    code = _advapi.GetNamedSecurityInfoW(os.fspath(path), _SE_FILE_OBJECT, _DACL, None, None, None, None,
+                                         ctypes.byref(descriptor))
+    if code:
+        raise _winerr(f"GetNamedSecurityInfoW {path}", code)
+    try:
+        text = wintypes.LPWSTR()
+        if not _advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor, _SDDL_REVISION_1, _DACL, ctypes.byref(text), None):
+            raise _winerr("ConvertSecurityDescriptorToStringSecurityDescriptorW")
+        try:
+            return text.value
+        finally:
+            _kernel.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+    finally:
+        _kernel.LocalFree(descriptor)
+
+_ACCOUNT_NAMES = {"WD": "Everyone", "BU": "Users", "AU": "Authenticated Users", "IU": "Interactive users",
+                  "NU": "Network users", "AN": "Anonymous", "DU": "Domain Users", "S-1-1-0": "Everyone",
+                  "S-1-5-32-545": "Users", "S-1-5-11": "Authenticated Users", "S-1-5-4": "Interactive users"}
+
+def _is_privileged_sid(sid: str) -> bool:
+    return sid in ("S-1-5-18", "S-1-5-32-544", "S-1-3-4", "S-1-3-0", "S-1-3-1") or \
+        re.fullmatch(r"S-1-5-21-[0-9-]+-500", sid) is not None
+
+def unshared_offenders(sddl: str) -> list[str]:
+    me = current_user_sid().upper()
+    out: list[str] = []
+    for entry in re.findall(r"\(([^()]*)\)", sddl):
+        fields = entry.split(";")
+        if len(fields) < 6 or fields[0] not in ("A", "OA") or "IO" in re.findall("..", fields[1].upper()):
+            continue
+        sid = _string_sid(fields[5])
+        if sid == me or _is_privileged_sid(sid) or fields[5].upper() in ("SY", "BA", "OW", "CO", "CG", "LA"):
+            continue
+        if fields[5] not in out:
+            out.append(fields[5])
+    return out
+
+_psid_cache = None
+_keep: list = []
+
+def adopt_user_defaults() -> bool:
+    if not WINDOWS:
+        return False
+    try:
+        sid = current_user_sid()
+        psid = _user_psid()
+        token = wintypes.HANDLE()
+        if not psid or not _advapi.OpenProcessToken(_kernel.GetCurrentProcess(), _TOKEN_QUERY | _TOKEN_ADJUST_DEFAULT,
+                                                    ctypes.byref(token)):
+            return False
+        try:
+            class _Owner(ctypes.Structure):
+                _fields_ = [("owner", ctypes.c_void_p)]
+
+            class _DefaultDacl(ctypes.Structure):
+                _fields_ = [("dacl", ctypes.c_void_p)]
+
+            ok_owner = bool(_advapi.SetTokenInformation(token, _TOKEN_OWNER, ctypes.byref(_Owner(psid)),
+                                                        ctypes.sizeof(_Owner)))
+            descriptor = ctypes.c_void_p()
+
+            if not _advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    f"D:(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)", _SDDL_REVISION_1, ctypes.byref(descriptor), None):
+                return False
+            present, defaulted, dacl = wintypes.BOOL(), wintypes.BOOL(), ctypes.c_void_p()
+            if not _advapi.GetSecurityDescriptorDacl(descriptor, ctypes.byref(present), ctypes.byref(dacl),
+                                                     ctypes.byref(defaulted)) or not present.value:
+                return False
+            _keep.append(descriptor)
+            ok_dacl = bool(_advapi.SetTokenInformation(token, _TOKEN_DEFAULT_DACL, ctypes.byref(_DefaultDacl(dacl.value)),
+                                                       ctypes.sizeof(_DefaultDacl)))
+            return ok_owner and ok_dacl
+        finally:
+            _kernel.CloseHandle(token)
+    except OSError:
+        return False
+
+def _enable_privilege(name: str) -> bool:
+    token = wintypes.HANDLE()
+    if not _advapi.OpenProcessToken(_kernel.GetCurrentProcess(), _TOKEN_QUERY | _TOKEN_ADJUST_PRIVILEGES,
+                                    ctypes.byref(token)):
+        return False
+    try:
+        class _Luid(ctypes.Structure):
+            _fields_ = [("low", wintypes.DWORD), ("high", ctypes.c_long)]
+
+        class _Privileges(ctypes.Structure):
+            _fields_ = [("count", wintypes.DWORD), ("luid", _Luid), ("attributes", wintypes.DWORD)]
+
+        luid = _Luid()
+        if not _advapi.LookupPrivilegeValueW(None, name, ctypes.byref(luid)):
+            return False
+        privileges = _Privileges(1, luid, 2)
+        ctypes.set_last_error(0)
+        _advapi.AdjustTokenPrivileges(token, False, ctypes.byref(privileges), ctypes.sizeof(privileges), None, None)
+        return ctypes.get_last_error() == 0
+    finally:
+        _kernel.CloseHandle(token)
+
+_SKIP_DIRS = {"models", "node_modules", "harness", "python", "host", "node", "control", "__pycache__", ".git"}
+_SKIP_SUFFIXES = (".gguf", ".part", ".bin", ".safetensors", ".zip", ".exe", ".dll")
+

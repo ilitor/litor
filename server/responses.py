@@ -14,6 +14,18 @@ HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use
 CLIENT_TOOL_SEARCH = "tool_search"
 CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
 
+class ResponsesError(ValueError):
+
+    def __init__(self, message, param=None, code=None, status=400, kind="invalid_request_error"):
+        super().__init__(message)
+        self.param, self.code, self.status, self.kind = param, code, status, kind
+
+    def body(self):
+        return error_body(str(self), self.kind, self.param, self.code)
+
+def error_body(message, kind="invalid_request_error", param=None, code=None) -> dict:
+    return {"error": {"message": message, "type": kind, "param": param, "code": code}}
+
 def _tool_output(item, param):
     out = item.get("output")
     if isinstance(out, dict):
@@ -75,6 +87,43 @@ def _codex_turn(req: dict):
         return None, None
     conversation = (turn.get("session_id"), turn.get("thread_id"))
     return turn.get("request_kind"), conversation if all(isinstance(x, str) and x for x in conversation) else None
+
+def prompt_tools(req: dict, tools):
+    kind, conversation = _codex_turn(req)
+    owner, kept = _kept_prompt_tools
+    if kind != "compaction" or conversation is None or owner != conversation or kept is None or req.get("tools"):
+        return tools
+    return json.loads(kept)
+
+def prompt_made(req: dict, tools):
+    global _kept_prompt_tools
+    if (_turn_body(req) or {}).get("thread_source") == "thread_title":
+        return
+    kind, conversation = _codex_turn(req)
+    if conversation is not None and kind != "compaction":
+        _kept_prompt_tools = (conversation, json.dumps(tools) if tools else None)
+
+def text_format(req: dict):
+    text = req.get("text")
+    if text is None:
+        return None
+    if not isinstance(text, dict):
+        raise ResponsesError("text must be an object", "text")
+    fmt = text.get("format")
+    if fmt is None:
+        return None
+    if not isinstance(fmt, dict):
+        raise ResponsesError("text.format must be an object", "text.format")
+    kind = fmt.get("type")
+    if kind in (None, "text"):
+        return None
+    extra = {"repair_latex_escapes": True} if fmt.get("repair_latex_escapes") is True else {}
+    if kind == "json_object":
+        return {"type": "json_object", **extra}
+    if kind == "json_schema":
+        spec = {k: fmt[k] for k in ("name", "schema", "strict", "description") if k in fmt}
+        return {"type": "json_schema", "json_schema": spec, **extra}
+    raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
 
 def template_kwargs(req: dict, shared: dict) -> dict:
     effort = (req.get("reasoning") or {}).get("effort")

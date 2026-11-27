@@ -24,6 +24,13 @@ OOMD_FULL_SCALE = 4294967295.0
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 _USER_MANAGER = re.compile(r"/user@(\d+)\.service(?=/|$)")
 
+def _run(args: list[str]) -> str | None:
+    try:
+        done = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=5, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
 def avg10(text: str) -> float | None:
     m = re.match(r"\s*some\s+avg10=([0-9.]+)", text)
     return float(m.group(1)) if m else None
@@ -73,6 +80,13 @@ def _drop_cache(path: Path) -> bool:
 def in_container(environ=None) -> bool:
     environ = os.environ if environ is None else environ
     return sys.platform.startswith("linux") and (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv") or bool(environ.get("container")))
+
+def process_state(pid: int) -> str | None:
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return text[text.rindex(")") + 2:].split()[0]
+    except (OSError, ValueError, IndexError):
+        return None
 
 def trim_files(args) -> list[Path]:
     items = [str(a) for a in args]

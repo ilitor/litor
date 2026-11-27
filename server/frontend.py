@@ -69,6 +69,11 @@ def literal_tags(controls) -> dict[str, str]:
                                                                                 if c not in LITERAL_TAGS)}}
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
+def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
+    for tag, mark in tags.items():
+        text = text.replace(tag, mark)
+    return text
+
 def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     if isinstance(v, str):
         return _mark(v, tags)
@@ -132,6 +137,9 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
 
 ENV_TO_USER = False
 _ENV_BLOCK = re.compile(r"(?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?", re.S)
+
+def _late_system_to_user(messages: list[dict]) -> list[dict]:
+    return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 def _object_list(value, name: str) -> list[dict]:
     if value is None:
@@ -209,6 +217,25 @@ def require_messages(messages: list) -> None:
 
 BILLING_HEADER = "x-anthropic-billing-header:"
 
+def pin_billing_stamp(system: str) -> str:
+    if not system.startswith(BILLING_HEADER):
+        return system
+    s = list(system)
+    cch = system.find("cch=", len(BILLING_HEADER))
+    if 0 <= cch <= 160:
+        v, end = cch + 4, system.find(";", cch + 4)
+        if end > v and end - v <= 16:
+            s[v:end] = "f" * (end - v)
+    cv = system.find("cc_version=")
+    if 0 <= cv <= 160:
+        v, end = cv + len("cc_version="), system.find(";", cv)
+        if v < end and end - v <= 64:
+            parts = system[v:end].split(".")
+            if len(parts) > 3:
+                tail = v + len(".".join(parts[:3])) + 1
+                s[tail:end] = "f" * (end - tail)
+    return "".join(s)
+
 def _anthropic_tool(t: dict) -> dict:
     return {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
 
@@ -234,6 +261,20 @@ def _tool_addition(block) -> dict | None:
             and isinstance(d.get("input_schema", {}), dict) and isinstance(d.get("description", ""), str)):
         return d
     return None
+
+def _tool_additions(req: dict) -> list[dict]:
+    out = []
+    messages = req.get("messages")
+    for m in messages if isinstance(messages, list) else []:
+        if not isinstance(m, dict) or m.get("role") != "system":
+            continue
+        content = m.get("content")
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_addition":
+                d = _tool_addition(block)
+                if d is not None:
+                    out.append(d)
+    return out
 
 def _tool_references(content, deferred: dict):
     if not isinstance(content, list):
@@ -446,6 +487,9 @@ def declared_type(prop, depth: int = 0):
     return None
 
 _SKIP = object()
+
+def _declares(declared, kind: str) -> bool:
+    return declared == kind or (isinstance(declared, list) and kind in declared)
 
 def unwrap_arguments(args: dict, props: dict) -> bool:
     return list(args) == ["arguments"] and isinstance(args["arguments"], dict) and "arguments" not in props
