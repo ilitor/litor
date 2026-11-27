@@ -445,6 +445,7 @@ namespace
     fn embed_swap(const model_t &m, const std::string &file) -> int
     {
         const size_t rb = m.embd_row_bytes;
+        m.embd_orig.clear();
         if (file.empty())
             return 0;
         if (!f)

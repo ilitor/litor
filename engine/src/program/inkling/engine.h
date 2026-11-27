@@ -171,6 +171,7 @@ namespace
         fn pass(const i32 *ids, int first, int n_tok, bool logits = true) -> void
         {
             fit_context(m, s, graphs, first + n_tok, stream);
+            s.inject.clear();
             s.img_rows = img;
             for (int t = 0; t < n_tok; ++t)
             {
@@ -377,6 +378,7 @@ namespace
             parked_t p;
             p.tokens = held;
             p.live = capture(len);
+            marks.clear();
             p.kv.resize(kv);
             size_t at = 0;
             full_kv(len,
@@ -486,6 +488,24 @@ namespace
             held.resize(c.len);
         }
 
+        fn reset() -> void
+        {
+            held.clear();
+            marks.clear();
+        }
+
+        fn reset_all() -> void
+        {
+            reset();
+            for (slot_meta &sm : slots)
+            {
+                sm.held.clear();
+                sm.marks.clear();
+                sm.active = false;
+                sm.reply.clear();
+            }
+        }
+
         fn resume(const std::vector<i32> &prompt) -> int
         {
             const int n = (int)prompt.size();
@@ -549,6 +569,7 @@ namespace
             for (int k = 0; k < s.batch_slots; ++k)
                 if (slots[k].active)
                     active[n_act++] = k;
+            s.inject.clear();
             forward_batch(m, s, batch_graphs, active, n_act, path, stream);
             const hparams &hp = m.hp;
             if (m.head_proxy)

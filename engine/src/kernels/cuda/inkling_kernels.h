@@ -1966,6 +1966,8 @@ namespace litor::kernels
 
         cx int d2_chunks = 256;
         cx int d2_blocks = d2_chunks / d2_warps;
+        static_assert(d2_blocks <= 32 && d2_blocks <= attn_chunks,
+                      "the merge takes a block a lane; the scratch ATTN_CHUNKS");
 
         __device__ __forceinline__ fn decode_out(const ink_attn &a, int h, int lane,
                                                  float m, float l, const float (&o)[4])
@@ -4557,7 +4559,14 @@ namespace litor::kernels
     fn control_mma(const ink_controls &c, const float *h, int n, int rank,
                    int n_tokens) -> bool
     {
-();
+        static const bool on = []
+        {
+            const char *v = std::getenv("LITOR_INK_CTRL_MMA");
+            int dev = 0, major = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            return major >= 8 && (!v || *v != '0');
+        }();
         if (!on || n_tokens < cm_min || rank != cm_rank || n % cm_k != 0 || (uintptr_t)h % 8 != 0)
             return false;
         for (int m = 0; m < c.n; ++m)
@@ -4821,6 +4830,12 @@ namespace litor::kernels
                     int head_dim, int ring_rows, float clip, float eps,
                     void *stream) -> void
     {
+        bool clear = head_dim <= attn_block && head_dim % 16 == 0;
+        for (int d = std::max(1, n_tokens - 2); d <= n_tokens + 2; ++d)
+            clear = clear && d % ink_conv_ring != 0;
+        if (!clear)
+            throw std::runtime_error("ink_kv_store: heads of at most 128, a window "
+                                     "that clears the ring");
         kv_store_kernel<<<n_tokens * n_head_kv, attn_block, 0,
         (cudaStream_t)stream>>>(a, pos, n_head_kv, head_dim,
                                   ring_rows, clip, eps, n_tokens);
@@ -4874,6 +4889,16 @@ namespace litor::kernels
         const size_t smem = (size_t)(group + 1) * chunk * sizeof(float);
 
         static size_t smem_set = 40 * 1024;
+        if (a.done)
+        {
+            if (n_tokens != 1 || a.head_dim != attn_block)
+                throw std::runtime_error("ink_attention: the merge in the chunk "
+                                         "kernel takes one token and heads of 128");
+            attn_chunk_kernel<<<a.n_head_kv * n_chunks, attn_block, smem,
+            (cudaStream_t)stream>>>(a, pos, chunk, n_chunks);
+            check("ink_attention");
+            return;
+        }
         attn_chunk_kernel<<<n_tokens * a.n_head_kv * n_chunks, attn_block, smem,
         (cudaStream_t)stream>>>(a, pos, chunk, n_chunks);
         attn_merge_kernel<<<n_tokens * a.n_head, attn_block, 0,
@@ -4884,7 +4909,17 @@ namespace litor::kernels
     fn ink_attention_prefill(const ink_attn &a, const i32 *pos, int n_tokens,
                              void *stream) -> bool
     {
-();
+        static const int min_tokens = []
+        {
+
+            const char *v = std::getenv("LITOR_INK_PF_ATTN");
+            int dev = 0, major = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            if (major < 8)
+                return 0;
+            return v ? std::atoi(v) : 8;
+        }();
         const int group = a.n_head_kv > 0 ? a.n_head / a.n_head_kv : 0;
         if (min_tokens <= 0 || n_tokens < min_tokens || a.head_dim != pf_hd || group < 1 || group > attn_group || a.n_head % a.n_head_kv != 0 || a.n_rel > pf_rel || a.store || a.out_q)
             return false;
@@ -6053,6 +6088,9 @@ namespace litor::kernels
                  int n_in, int n_valid, int n_padded, float cap, void *stream,
                  int bits, int select) -> void
     {
+        if (!ink_head2_ok(head_type, n_in))
+            throw std::runtime_error(
+                "ink_head2: a Q4_K or Q5_K head of at most 3072 inputs");
         const cudaStream_t st = (cudaStream_t)stream;
         cudaMemsetAsync(aux, 0, (size_t)hp_cand * sizeof(int), st);
 

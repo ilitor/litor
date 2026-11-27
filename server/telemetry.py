@@ -312,6 +312,35 @@ _DX_ADAPTERS = r"SOFTWARE\Microsoft\DirectX"
 def _norm_card(name) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
+def _dx_amd_absent() -> set:
+    if os.name != "nt":
+        return set()
+    try:
+        import winreg
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DX_ADAPTERS)
+    except OSError:
+        return set()
+    live, gone = set(), set()
+    i = 0
+    while True:
+        try:
+            sub = winreg.EnumKey(root, i)
+        except OSError:
+            break
+        i += 1
+        try:
+            k = winreg.OpenKey(root, sub)
+            desc = str(winreg.QueryValueEx(k, "Description")[0] or "")
+            vid = int(winreg.QueryValueEx(k, "VendorId")[0])
+            luid = winreg.QueryValueEx(k, "AdapterLuid")[0]
+        except (OSError, TypeError, ValueError):
+            continue
+        if isinstance(luid, (bytes, bytearray)):
+            luid = int.from_bytes(bytes(luid[:8]), "little")
+        if vid == 0x1002:
+            (live if luid else gone).add(_norm_card(desc))
+    return gone - live
+
 def windows_amd_cards(adapters=None) -> list:
     cards = windows_display_adapters("amd") if adapters is None else adapters
     gone = _dx_amd_absent()

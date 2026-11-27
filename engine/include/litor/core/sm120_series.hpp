@@ -18,6 +18,25 @@ namespace litor
         return on;
     }
 
+    inline bool is_sm120(int major, int minor) { return cc_major_of(major) == 12 && cc_minor_of(minor) == 0; }
+
+    inline bool ple_batch_default(int cudart_version, bool hip, int major, int minor)
+    {
+        const bool cuda_12_8 = !hip && cudart_version >= 12080 && cudart_version < 12090;
+        return !(cuda_12_8 && is_sm120(major, minor));
+    }
+
+    inline bool ple_batch_resolve(const char *env, int cudart_version, bool hip, int major, int minor)
+    {
+        if (env != nullptr)
+            return std::atoi(env) != 0;
+        return ple_batch_default(cudart_version, hip, major, minor);
+    }
+
+    inline bool sm120_default(int major, int minor) { return is_sm120(major, minor) && sm120_series(); }
+
+    inline bool is_sm121(int major, int minor) { return cc_major_of(major) == 12 && cc_minor_of(minor) == 1; }
+
     inline bool sm121_series()
     {
         static const bool on = []
@@ -27,6 +46,12 @@ namespace litor
         }();
         return on;
     }
+
+    inline bool sm12x_default_v(int major, int minor, bool gb10_measured, bool v026)
+    {
+        return sm120_default(major, minor) || (gb10_measured && is_sm121(major, minor) && sm121_series() && !v026);
+    }
+    inline bool sm12x_default(int major, int minor, bool gb10_measured) { return sm12x_default_v(major, minor, gb10_measured, qwen_defaults_026()); }
 
     constexpr bool kGb10GuSwiglu = false;
     constexpr bool kGb10AttnDaily = true;
@@ -58,6 +83,11 @@ namespace litor
         return !(prior > 0.0f);
     }
 
+    inline bool gr_v3_default(bool hip, int major, int minor, bool integrated, double total_bytes, bool v026 = false)
+    {
+        return !v026 && !hip && ((!integrated && sm120_default(major, minor) && total_bytes / 1073741824.0 > kSmallCardGiB) || (kGb10GrV3 && is_sm121(major, minor) && sm121_series()));
+    }
+
     inline bool prompt_attn_imma_default(bool hip, int cc, bool v026 = false) { return !v026 && !hip && cc >= 80; }
 
     inline bool mmvq_il_89_default(bool hip, int cc, bool v026 = false) { return !v026 && !hip && cc == 89; }
@@ -79,6 +109,8 @@ namespace litor
             return false;
         return mmvq_il_89_default(hip, cc, v026);
     }
+
+    inline bool gr_up_wide_default(bool hip, int major, int minor, bool v026 = false) { return !v026 && !hip && sm12x_default_v(major, minor, kGb10GrUpWide, v026); }
 
     inline bool prefill_layer_major_default(bool, int, bool = false) { return false; }
 

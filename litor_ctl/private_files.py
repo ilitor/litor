@@ -107,6 +107,26 @@ def dacl_sddl(path: str | os.PathLike) -> str:
     finally:
         _kernel.LocalFree(descriptor)
 
+def is_private(path: str | os.PathLike) -> bool:
+    if not WINDOWS:
+        return not (os.lstat(path).st_mode & 0o077)
+    if not volume_has_acls(path):
+        return True
+    sddl = dacl_sddl(path)
+    head = sddl.split("(", 1)[0]
+    entries = re.findall(r"\(([^()]*)\)", sddl)
+    if not head.startswith("D:") or "P" not in head[2:] or len(entries) != 1:
+        return False
+    fields = entries[0].split(";")
+    return len(fields) >= 6 and fields[0] == "A" and _same_sid(fields[5], current_user_sid())
+
+def is_unshared(path: str | os.PathLike) -> bool:
+    if not WINDOWS:
+        return is_private(path)
+    if not volume_has_acls(path):
+        return True
+    return not unshared_offenders(dacl_sddl(path))
+
 _ACCOUNT_NAMES = {"WD": "Everyone", "BU": "Users", "AU": "Authenticated Users", "IU": "Interactive users",
                   "NU": "Network users", "AN": "Anonymous", "DU": "Domain Users", "S-1-1-0": "Everyone",
                   "S-1-5-32-545": "Users", "S-1-5-11": "Authenticated Users", "S-1-5-4": "Interactive users"}
@@ -128,6 +148,11 @@ def unshared_offenders(sddl: str) -> list[str]:
         if fields[5] not in out:
             out.append(fields[5])
     return out
+
+def who_can_reach(path: str | os.PathLike) -> list[str]:
+    if not WINDOWS:
+        return []
+    return [account_name(t) for t in unshared_offenders(dacl_sddl(path))]
 
 _psid_cache = None
 _keep: list = []
@@ -191,6 +216,41 @@ def _enable_privilege(name: str) -> bool:
     finally:
         _kernel.CloseHandle(token)
 
+def user_roots() -> list[Path]:
+    roots: list[Path] = []
+    for key in ("APPDATA", "LOCALAPPDATA", "LITOR_HOME", "LITOR_PROFILE_DIR", "LITOR_INSTALL_DIR", "LITOR_RUNTIME_DIR",
+                "LITOR_STATE_DIR"):
+        value = os.environ.get(key)
+        if value:
+            roots.append(Path(value))
+    roots.append(Path.home())
+    result = []
+    for root in roots:
+        try:
+            result.append(root.resolve())
+        except OSError:
+            continue
+    return result
+
 _SKIP_DIRS = {"models", "node_modules", "harness", "python", "host", "node", "control", "__pycache__", ".git"}
 _SKIP_SUFFIXES = (".gguf", ".part", ".bin", ".safetensors", ".zip", ".exe", ".dll")
+
+def known_roots() -> list[Path]:
+    roots: list[Path] = []
+    for key, sub in (("APPDATA", "Litor"), ("LOCALAPPDATA", "Litor")):
+        value = os.environ.get(key)
+        if value:
+            roots.append(Path(value) / sub)
+    roots.append(Path.home() / ".litor")
+    for key in ("LITOR_HOME", "LITOR_PROFILE_DIR", "LITOR_RUNTIME_DIR", "LITOR_STATE_DIR", "LITOR_INSTALL_DIR"):
+        value = os.environ.get(key)
+        if value:
+            roots.append(Path(value))
+    seen, result = set(), []
+    for root in roots:
+        key = str(root).lower()
+        if key not in seen and root.exists():
+            seen.add(key)
+            result.append(root)
+    return result
 

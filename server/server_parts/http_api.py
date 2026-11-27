@@ -26,6 +26,22 @@ def anthropic_error_type(code: int, current) -> str:
              413: "request_too_large", 429: "rate_limit_error", 500: "api_error"}.get(code)
     return known or ("invalid_request_error" if code < 500 else current or "api_error")
 
+def warn_tight_ram(arena_mib) -> None:
+    if not isinstance(arena_mib, int) or arena_mib <= 0:
+        return
+    try:
+        import psutil
+        total = psutil.virtual_memory().total
+    except Exception:
+        return
+    left = total / 2**30 - arena_mib / 1024
+    if left < 6:
+        print(f"[litor] WARNING: RAM is tight - the model's experts take {arena_mib / 1024:.1f} GB of this PC's "
+              f"{total / 2**30:.0f} GB, leaving {left:.1f} GB for everything else. "
+              + ("Linux may stop the engine in the middle of an answer. " if os.name != "nt" else
+                 "Windows will slow down (paging to disk). ")
+              + "Close other programs, or run START-HERE --setup and pick a smaller size (Q2_0 / IQ2_XS).", flush=True)
+
 def warn_budget_over_ram(args) -> str | None:
     try:
         budget = float(args[list(args).index("--resident-budget-gib") + 1])

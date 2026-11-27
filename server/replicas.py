@@ -75,6 +75,12 @@ def remove_arena(path: str | None) -> None:
     except OSError:
         pass
 
+def _suffixed(path, i: int):
+    if not isinstance(path, str) or not path:
+        return path
+    root, ext = os.path.splitext(path)
+    return f"{root}.r{i}{ext}"
+
 def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
     c = copy.deepcopy(cfg)
     spec = cfg.get("replicas")

@@ -7,6 +7,27 @@ from server.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, Event
 
 from server.server_parts.base import RATE_MIN_SPAN_S
 
+class Detokenizer:
+
+    def __init__(self, tok):
+        self.tok, self.ids, self.sent = tok, [], 0
+        self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
+
+    def pending(self) -> bool:
+        if self.inc is not None:
+            return bool(self.inc.getstate()[0])
+        return self.tok.decode(self.ids).endswith("\ufffd")
+
+    def push(self, t: int) -> str:
+        if self.inc is not None:
+            return self.inc.decode(self.tok.token_bytes(t))
+        self.ids.append(t)
+        text = self.tok.decode(self.ids)
+        if text.endswith("�"):
+            return ""
+        delta, self.sent = text[self.sent:], len(text)
+        return delta
+
 OPENAI_MAX_STOP = 4
 
 SPLIT_REFUSED_FEATURES = ("logprobs", "logit_bias")
@@ -30,6 +51,23 @@ def batch_slots_on(engine) -> bool:
     return any(int(getattr(e, "batch", 0) or 0) for e in (getattr(engine, "engines", None) or [engine]))
 
 NO_LINE = object()
+
+def stop_strings(req: dict) -> list[str]:
+    req = req or {}
+    if req.get("stop") is not None:
+        stop = req["stop"]
+        stop = [stop] if isinstance(stop, str) else stop
+        if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):
+            raise ValueError("stop must be a string or a list of strings")
+        if len(stop) > OPENAI_MAX_STOP:
+            raise ValueError(f"stop takes at most {OPENAI_MAX_STOP} strings")
+    elif req.get("stop_sequences") is not None:
+        stop = req["stop_sequences"]
+        if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):
+            raise ValueError("stop_sequences must be a list of strings")
+    else:
+        return []
+    return [x for x in stop if x]
 
 class StopMatcher:
 

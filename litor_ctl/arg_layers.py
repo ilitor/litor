@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+from litor_ctl import tune_knobs, user_args
+
+CALIBRATED_KEY = "calibrated"
+EXPLICIT_KEY = "launch_set"
+DERIVED_KEY = "args_derived"
+
+def _max_context(args: list[str]) -> str | None:
+    for i, a in enumerate(args):
+        if a == "--max-context" and i + 1 < len(args):
+            return str(args[i + 1])
+    return None
+
+def calibration_record(settings: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict:
+    args = [str(a) for a in cfg.get("args") or []]
+    return {"settings": {str(k): str(v) for k, v in settings.items()}, "model_name": cfg.get("model_name"),
+            "max_context": _max_context(args), "images": "--vision" in args}
+
+def _calibration_fits(rec: Any, cfg: Mapping[str, Any]) -> bool:
+    if not isinstance(rec, dict) or not isinstance(rec.get("settings"), dict):
+        return False
+    args = [str(a) for a in cfg.get("args") or []]
+    return (rec.get("model_name") == cfg.get("model_name") and rec.get("max_context") == _max_context(args)
+            and bool(rec.get("images")) == ("--vision" in args))
+
+def _hand_edits(prev: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(prev, Mapping) or not isinstance(prev.get(DERIVED_KEY), list):
+        return []
+    mine = user_args.capture({"args": prev.get("args"), user_args.USER_KEY: prev.get(user_args.USER_KEY),
+                              user_args.WRITTEN_KEY: prev.get(user_args.WRITTEN_KEY)})
+    given = {str(f) for f in prev.get(EXPLICIT_KEY) or []}
+    return user_args.flat([g for g in user_args.groups(mine) if user_args.flag_of(g) not in given])
+
+def _put(mine: list[str], flag: str, value: Any, bool_flags: frozenset[str]) -> list[str]:
+    if value is None or value is False:
+        return user_args.set_flag(mine, flag, None)
+    rest = [g for g in user_args.groups(mine) if user_args.flag_of(g) != flag]
+    rest.append([flag] if value is True or flag in bool_flags else [flag, *user_args.value_tokens(flag, value)])
+    return user_args.flat(rest)
+
+SOURCE_LAUNCH, SOURCE_YOURS, SOURCE_CALIBRATED, SOURCE_TUNED = "launch", "yours", "calibrated", "tuned"
+
+def sources(cfg: Mapping[str, Any], tuned_flags: Any = ()) -> dict[str, str]:
+    flags = [user_args.flag_of(g) for g in user_args.groups(cfg.get("args"))]
+    explicit = {str(f) for f in cfg.get(EXPLICIT_KEY) or []}
+    mine = {user_args.flag_of(g) for g in user_args.groups(cfg.get(user_args.USER_KEY))}
+    rec = cfg.get(CALIBRATED_KEY)
+    calibrated = {str(k) for k in (rec.get("settings") or {})} if isinstance(rec, dict) and _calibration_fits(rec, cfg) else set()
+    tuned = {str(f) for f in tuned_flags}
+    out: dict[str, str] = {}
+    for flag in flags:
+        if not flag or flag in out:
+            continue
+        for key, held in ((SOURCE_LAUNCH, explicit), (SOURCE_YOURS, mine), (SOURCE_CALIBRATED, calibrated), (SOURCE_TUNED, tuned)):
+            if flag in held:
+                out[flag] = key
+                break
+    return out
+
+def stamp(cfg: dict) -> None:
+    written = [str(a) for a in cfg.get("args") or []]
+    cfg[DERIVED_KEY] = list(written)
+    cfg[user_args.WRITTEN_KEY] = list(written)
+

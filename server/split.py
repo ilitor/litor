@@ -17,6 +17,12 @@ HEAL_COOLDOWN_S = 60.0
 class SplitConfigError(ValueError):
     pass
 
+def _suffixed(path, tag: str):
+    if not isinstance(path, str) or not path:
+        return path
+    root, ext = os.path.splitext(path)
+    return f"{root}.{tag}{ext}"
+
 def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     import copy
     c = copy.deepcopy(cfg)

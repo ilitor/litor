@@ -31,6 +31,13 @@ def version() -> str:
         return "" if info is None else f"{info[0]}.{info[1]}.{info[2]}"
     return platform.version()
 
+def _windows_version() -> tuple[int, int, int] | None:
+    try:
+        info = sys.getwindowsversion()
+        return int(info.major), int(info.minor), int(info.build)
+    except Exception:
+        return None
+
 def node() -> str:
     if is_windows():
         try:

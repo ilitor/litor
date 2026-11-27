@@ -131,6 +131,7 @@ namespace litor::core::nibble
 
         inline bool parse_list(const char *s, std::vector<int64_t> &out)
         {
+            out.clear();
             while (s != nullptr && *s != '\0')
             {
                 char *end = nullptr;

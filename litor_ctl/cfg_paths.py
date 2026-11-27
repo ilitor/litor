@@ -39,6 +39,23 @@ def _components() -> Path:
     from litor_ctl import engine_component as ec
     return ec.components_dir()
 
+def resolve_path(value: str) -> tuple[str, bool] | None:
+    if not isinstance(value, str) or len(value) < 8 or "\n" in value:
+        return None
+    m = _COMPONENT.match(value)
+    if not m:
+        return None
+    old = Path(m["head"] + m["kind"] + os.sep + m["ver"])
+    if old.exists() or not _VERSION.match(m["ver"]):
+        return None
+    root = _components() / m["kind"]
+    current = _active_control(root) if m["kind"] == "control" else _newest(root, _kind_of(m["ver"]))
+    rest = m["rest"].lstrip("\\/")
+    if current is None:
+        return value, False
+    new = current / rest if rest else current
+    return (str(new), True) if new.exists() else (value, False)
+
 def _walk(obj, found: list, lost: list, key: str = ""):
     if isinstance(obj, str):
         if key in SKIP_KEYS:
@@ -57,4 +74,20 @@ def _walk(obj, found: list, lost: list, key: str = ""):
     if isinstance(obj, dict):
         return {k: _walk(v, found, lost, str(k)) for k, v in obj.items()}
     return obj
+
+def resolve_config(cfg: dict) -> tuple[dict, list, list]:
+    found: list = []
+    lost: list = []
+    return _walk(cfg, found, lost), found, [(old, "") for old, _ in lost]
+
+def saved_configs() -> list[Path]:
+    from litor_ctl import profiles
+    out = []
+    try:
+        for p in profiles.list_profiles():
+            if isinstance(p.get("source_config"), str):
+                out.append(Path(p["source_config"]))
+    except Exception:
+        pass
+    return out
 

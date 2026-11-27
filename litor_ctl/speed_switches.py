@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping
+
+@dataclass(frozen=True)
+class Switch:
+    id: str
+    label: str
+    effect: str
+    env: tuple[tuple[str, str], ...]
+    only: str
+    default: str = "on"
+    legacy: tuple[tuple[str, str], ...] = ()
+    terminal_only: bool = False
+    group: str = "Speed"
+    words: tuple[tuple[str, str], ...] = ()
+    terminal_default: str = ""
+
+    choices: tuple[tuple[str, str], ...] = ()
+    choice_note: str = ""
+    choice_sets: str = ""
+
+SWITCHES: tuple[Switch, ...] = (
+    Switch("faster_long_prompts", "Faster long prompts",
+           "Reads very long prompts faster by approximating part of the work. Off by default: answers about long documents can miss or mix up details.",
+           (("LITOR_KVA", "1"),), "qwen-gpu", default="off"),
+    Switch("faster_12gb_nvidia", "Faster answers on 12 GB NVIDIA cards",
+           "Prefers the parts of the model already on the graphics card, which makes answers faster on 12 GB cards. Off by default: in long agent sessions it can repeat itself and give weaker results. Turn on if you mostly chat and want the speed.",
+           (("LITOR_ROUTE_PRIOR", "1.5"),), "qwen-cuda-12gb", default="off"),
+    Switch("faster_radeon_9000", "Faster answers on Radeon RX 9000 / AI PRO R9700",
+           "Shares the work between the graphics card and the processor in a way that makes answers faster on these cards. "
+           "Turn off to go back to the previous setting, which is slower.",
+           (("LITOR_PCIE_FRAC_DEFAULT", "old"),), "qwen-radeon-9000"),
+
+    Switch("route_tail_skip", "Skip rarely used parts of the model",
+           "Faster answers: parts of the model that matter least for a word are skipped when they are not on the graphics card yet. "
+           "Answers can change slightly. Off by default.",
+           (("LITOR_ROUTE_TAIL_SKIP", "7"),), "tail-skip", default="off",
+           words=(("on", "On"), ("off", "Off (default)")),
+           choices=(("7", "On"),) + tuple((str(r), str(r)) for r in (1, 2, 3, 4, 5, 6, 8, 9)),
+           choice_note="Lower numbers skip more parts and are faster; answers can change more. Only 7 has been measured.",
+           choice_sets="set 7 to turn it on, or 1 to 9 to choose how much is skipped"),
+
+    Switch("qwen_defaults_026", "Qwen: 0.2.6 behaviour",
+           "Starts every Qwen speed setting new in 0.2.7 the way 0.2.6 did, for troubleshooting. Use it if something that worked before no longer does.",
+           (("LITOR_DEFAULTS", "026"),), "qwen-any", default="off", terminal_only=True),
+)
+
+BY_ID = {s.id: s for s in SWITCHES}
+
+_GFX12 = re.compile(r"^gfx120[01]$", re.IGNORECASE)
+_RADEON_9000 = re.compile(r"\b(?:RX\s*9\d{3}|AI\s*PRO\s*R97\d{2}|R97\d{2})\b", re.IGNORECASE)
+
+def applicable(cfg: Mapping[str, Any] | None, gpus: Iterable[Mapping[str, Any]] | None, backend: str | None = None) -> list[Switch]:
+    gpus = list(gpus or [])
+    return [s for s in SWITCHES if applies(s, cfg, gpus, backend)]
+
+def app_switches() -> list[Switch]:
+    return [s for s in SWITCHES if not s.terminal_only]
+
+def is_set(env: Mapping[str, Any] | None, switch: Switch | str) -> bool:
+    sw = BY_ID[switch] if isinstance(switch, str) else switch
+    have = lambda entries: bool(entries) and all((env or {}).get(name) == value for name, value in entries)
+    return have(sw.env) or have(sw.legacy)
+
+def is_on(env: Mapping[str, Any] | None, switch: Switch | str) -> bool:
+    sw = BY_ID[switch] if isinstance(switch, str) else switch
+    return is_set(env, sw) != (sw.default == "on")
+
+ENGINE_START_DEFAULTS: dict[str, str] = {"LITOR_ROUTE_TAIL_SKIP": "0"}
+
+def engine_env_defaults(env: dict[str, Any]) -> dict[str, Any]:
+    for name, value in ENGINE_START_DEFAULTS.items():
+        if name not in env:
+            env[name] = value
+    return env
+
+def env_names() -> dict[str, Switch]:
+    return {name: sw for sw in SWITCHES for name, _ in sw.env}
+

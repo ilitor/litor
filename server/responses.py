@@ -35,6 +35,26 @@ def _tool_output(item, param):
 _FOREIGN_CIPHERTEXT = re.compile(r"gAAAAA[A-Za-z0-9_\-]{60,}={0,2}")
 _UNREADABLE_PAYLOAD = "[this part was encrypted by another server and cannot be read here]"
 
+def _declare(tool, param, tools, names, namespace=None, ns_description=""):
+    kind = tool.get("type")
+    name = CLIENT_TOOL_SEARCH if kind == "tool_search" else tool.get("name")
+    if not isinstance(name, str) or not name:
+        raise ResponsesError("a tool needs a name", param + ".name")
+    flat = f"{namespace}.{name}" if namespace else name
+    description = tool.get("description") or ""
+    if ns_description:
+        description = ns_description + ("\n\n" + description if description else "")
+    if kind in ("function", "tool_search"):
+        params = tool.get("parameters") or {"type": "object", "properties": {}}
+    else:
+        fmt = tool.get("format") or {}
+        if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
+            description += f"\n\nThe input must follow this {fmt.get('syntax', '')} grammar:\n{fmt['definition']}"
+        params = {"type": "object", "properties": {"input": {"type": "string", "description": "the raw input"}},
+                  "required": ["input"]}
+    tools.append({"name": flat, "description": description, "parameters": params})
+    names[flat] = (namespace, name, kind)
+
 def request_tools(req: dict):
     tools, names, skipped = [], {}, []
     given = req.get("tools") or []

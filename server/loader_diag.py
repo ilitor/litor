@@ -54,6 +54,32 @@ def pe_imports(path: Path) -> list[str]:
             o += 32
     return names
 
+def missing_files(exe, system_dirs=None) -> list[str]:
+    try:
+        exe = Path(exe)
+        folder = exe.parent
+        here = {p.name.lower() for p in folder.iterdir() if p.is_file()}
+        if system_dirs is None:
+            root = os.environ.get("SystemRoot") or r"C:\Windows"
+            system_dirs = [Path(root) / "System32", Path(root)]
+        files = [exe] + [p for p in sorted(folder.glob("*.dll"))]
+        missing: set[str] = set()
+        for f in files:
+            try:
+                names = pe_imports(f)
+            except (ValueError, OSError, struct.error):
+                continue
+            for name in names:
+                low = name.lower()
+                if low in here or low.startswith(("api-ms-win-", "ext-ms-win-")):
+                    continue
+                if any((d / name).exists() for d in system_dirs):
+                    continue
+                missing.add(name)
+        return sorted(missing, key=str.lower)
+    except OSError:
+        return []
+
 def missing_note(rc, exe) -> str:
     if rc is None or (rc & 0xFFFFFFFF) not in LOADER_FAILURE_CODES or not exe:
         return ""

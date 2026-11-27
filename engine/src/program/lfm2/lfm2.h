@@ -529,6 +529,12 @@ namespace lfm2
             }
         }
 
+        fn reset() -> void
+        {
+            held.clear();
+            marks.clear();
+        }
+
         fn park() -> void
         {
             const int len = (int)held.size();
@@ -549,6 +555,7 @@ namespace lfm2
             parked_t p;
             p.tokens = held;
             p.live = capture(len);
+            marks.clear();
             p.kv.resize(kv);
             size_t at = 0;
             each_kv(len,
@@ -752,6 +759,7 @@ namespace lfm2
         std::mutex mu;
         std::condition_variable cv;
         std::deque<std::string> lines;
+        std::atomic<bool> stop{false}, eof{false};
         reader.detach();
 
         size_t free_b = 0, total_b = 0;
@@ -761,6 +769,7 @@ namespace lfm2
                     "conversation_cache_mib=%zu conversation_cache_slots=%d\n",
                     n_ctx, free_b >> 20, e.park_budget >> 20,
                     e.park_budget ? e.park_slots : 0);
+        std::printf("READY %d stop\n", n_ctx);
         std::fflush(stdout);
     }
 

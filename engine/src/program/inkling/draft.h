@@ -314,6 +314,7 @@ namespace
                  int pos, int n, cudaStream_t stream, next_fn next) -> void
     {
         const hparams &hp = m.hp;
+        s.inject.clear();
         static const int k_most = []
         {
             const char *v = std::getenv("LITOR_INK_DRAFT_K");
@@ -327,6 +328,7 @@ namespace
                int n, const sampling &sp, cudaStream_t stream, next_fn next,
                drafter *draft = nullptr) -> void
     {
+        s.inject.clear();
         if (n > 0)
             launch(0);
         for (int i = 0; i < n; ++i)

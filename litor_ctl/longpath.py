@@ -9,6 +9,18 @@ PLAIN_LIMIT = 259
 _PREFIX = "\\\\?\\"
 _UNC_PREFIX = "\\\\?\\UNC\\"
 
+def long_path(path) -> Path:
+    p = Path(path)
+    if os.name != "nt":
+        return p
+    text = str(p)
+    if text.startswith(_PREFIX):
+        return p
+    text = os.path.normpath(os.path.abspath(text))
+    if text.startswith("\\\\"):
+        return Path(_UNC_PREFIX + text[2:])
+    return Path(_PREFIX + text)
+
 def plain(path) -> str:
     text = str(path)
     if text.startswith(_UNC_PREFIX):

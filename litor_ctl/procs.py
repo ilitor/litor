@@ -19,6 +19,20 @@ try:
 except ImportError:
     psutil = None
 
+def parent_of(pid: int) -> int | None:
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            return int(raw[raw.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    if psutil is not None:
+        try:
+            return psutil.Process(pid).ppid()
+        except (psutil.Error, OSError):
+            return None
+    return None
+
 def exe_path(pid: int) -> str | None:
     if sys.platform.startswith("linux"):
         try:

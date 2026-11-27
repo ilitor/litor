@@ -10,6 +10,7 @@ namespace
         std::mutex mu;
         std::condition_variable cv;
         std::deque<std::string> lines;
+        std::atomic<bool> stop{false}, eof{false};
         std::atomic<bool> slot_stop[logit_rows];
         for (int k = 0; k < logit_rows; ++k)
             slot_stop[k] = false;
@@ -30,6 +31,7 @@ namespace
                     e.park_budget >> 20, e.park_budget ? e.park_slots : 0);
         if (e.s.batch_slots > 1)
             std::printf(" batch_slots=%d slot_cache=1", e.s.batch_slots);
+        std::printf("\nREADY %d stop\n", n_ctx);
         std::fflush(stdout);
     }
 }

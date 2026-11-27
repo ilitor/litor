@@ -107,6 +107,14 @@ namespace
             s.residents[l].send_slots(stream);
             s.in_place = true;
         }
+
+        if (recapture)
+        {
+            ++s.graph_epoch;
+            ++s.batch_graph_epoch;
+            gs.sets.clear();
+            gs.epoch = s.graph_epoch;
+        }
         if (freed < bytes)
             throw std::runtime_error("the context does not fit: VRAM is full with "
                                      "the expert caches at their floor");
@@ -143,6 +151,11 @@ namespace
         const int prev_kv = s.kv_rows;
         if (!kv_map(m, s, rows))
             throw std::runtime_error("no VRAM for the context");
+        if ((prev_kv <= 262144) != (s.kv_rows <= 262144))
+        {
+            gs.sets.clear();
+            ++s.batch_graph_epoch;
+        }
     }
 
     fn grow_experts(const model_t &m, state_t &s, size_t keep) -> void
@@ -262,6 +275,11 @@ namespace
                       bool logits, cudaStream_t stream, bool fed = false,
                       bool greedy_pick = false) -> bool
     {
+        if (gs.epoch != s.graph_epoch)
+        {
+            gs.sets.clear();
+            gs.epoch = s.graph_epoch;
+        }
         const hparams &hp = m.hp;
         if (n_tok > logit_rows)
         {
@@ -392,6 +410,48 @@ namespace
             all_graph = r.full || (r.staged_dev && logged);
         }
         s.batch_ids = slots;
+        try
+        {
+            if (all_graph)
+            {
+                if (bg.epoch != s.batch_graph_epoch)
+                {
+                    bg.entries.clear();
+                    bg.epoch = s.batch_graph_epoch;
+                }
+                batch_key key = {};
+                key[0] = (u8)n_tok;
+                for (int b = 0; b < n_tok; ++b)
+                    key[1 + b] = (u8)slots[b];
+                if (bg.entries.size() >= 16 && bg.entries.find(key) == bg.entries.end())
+                    bg.entries.clear();
+                batch_graphs_t::entry_t &ent = bg.entries[key];
+                if (ent.runs++ == 0)
+                    body();
+                else
+                    replay(ent.g, stream, body);
+            }
+            else
+            {
+                body();
+            }
+            if (logged)
+            {
+                const int turn = s.log_turn;
+                cuda_ok(cudaMemcpyAsync(s.log_host[turn], s.pull_log,
+                                        (size_t)hp.n_visit * (pull_row + picks) * sizeof(i32),
+                                        cudaMemcpyDeviceToHost, stream),
+                        "a pass's picks");
+                cuda_ok(cudaEventRecord(s.logged[turn], stream), "a pass's picks");
+                s.log_n_tok[turn] = n_tok;
+                s.log_turn ^= 1;
+            }
+        }
+        catch (...)
+        {
+            s.batch_ids = nullptr;
+            throw;
+        }
         s.batch_ids = nullptr;
     }
 

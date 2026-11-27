@@ -38,7 +38,14 @@ def _text_of(content) -> str:
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 
+EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+          "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+
 _EFFORT_QWEN = dict(EFFORT)
+
+def use_family(family: str | None) -> None:
+    EFFORT.clear()
+    EFFORT.update(_EFFORT_QWEN)
 
 def budget_effort(tokens) -> dict:
     try:
@@ -433,6 +440,58 @@ _COLON_OPENER = re.compile(r"<parameter=([^<>\s:=]+):[ \t]*([^\n<>]*)\n")
 _BARE_OPENER = re.compile(r"<(?:/|=)?([^<>\s=/]+)>")
 
 _NAMED_OPENER = re.compile(r'<parameter\s+name\s*=\s*"?([^"<>\s]+)"?\s*>')
+
+def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> int:
+    seen = set()
+    s = text.lstrip()
+    pos = len(text) - len(s)
+    if not s.startswith("<function="):
+        return text.find(CALL_END) if not "<function=".startswith(s) else -1
+    gt = text.find(">", pos)
+    if gt < 0:
+        return -1
+    pos = gt + 1
+    while True:
+        rest = text[pos:]
+        s = rest.lstrip()
+        pos += len(rest) - len(s)
+
+        got = opener_at(s, set(names) - seen, final) if names and not s.startswith(FUNC_END) else None
+        if got == "pending":
+            return -1
+        if got is not None and got[2] is not None:
+            seen.add(got[0])
+            pos += got[1]
+        elif s.startswith("<parameter=") and got is None:
+            gt = text.find(">", pos)
+            if gt < 0:
+                return -1
+            pname = param_name(text[pos:gt].split("=", 1)[1])
+            end = param_end(text[gt + 1:], final, pname, hold, allow_reopen=True,
+                            names=(set(names) - seen - {pname}) if names else None)
+            if end < 0:
+                return -1
+            seen.add(pname)
+            pos = gt + 1 + end + close_len(text[gt + 1:], end)
+        elif got is not None:
+            pname, length, _ = got
+            closer = "</%s>" % pname if pname and s.startswith("<%s>" % pname) else None
+            end = param_end(text[pos + length:], final, pname, hold, allow_reopen=True,
+                            names=set(names) - seen - {pname}, closer=closer)
+            if end < 0:
+                return -1
+            seen.add(pname)
+            pos = pos + length + end + close_len(text[pos + length:], end, closer)
+        elif s.startswith(FUNC_END):
+            rest = text[pos + len(FUNC_END):]
+            s = rest.lstrip()
+            if s.startswith(CALL_END):
+                return pos + len(FUNC_END) + len(rest) - len(s)
+            return -1 if CALL_END.startswith(s) else text.find(CALL_END, pos)
+        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s):
+            return -1
+        else:
+            return text.find(CALL_END, pos)
 
 PARAM_START = "<parameter="
 

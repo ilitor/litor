@@ -8,6 +8,31 @@ from pathlib import Path
 POSIX = os.name == "posix"
 _NOTED: set[str] = set()
 
+def owner_only_wrong(path: str | os.PathLike, details: os.stat_result) -> bool:
+    if not POSIX:
+        return False
+    if details.st_uid != os.getuid():
+        return True
+    if not stat.S_IMODE(details.st_mode) & 0o077:
+        return False
+    if stat.S_ISLNK(details.st_mode):
+        return True
+    want = 0o700 if stat.S_ISDIR(details.st_mode) else 0o600
+    try:
+        os.chmod(path, want)
+        after = os.lstat(path)
+    except (OSError, NotImplementedError):
+        after = None
+    if after is not None and after.st_uid == os.getuid() and not stat.S_IMODE(after.st_mode) & 0o077:
+        return False
+
+    folder = str(path if stat.S_ISDIR(details.st_mode) else Path(path).parent)
+    if folder not in _NOTED:
+        _NOTED.add(folder)
+        print(f"litor: {folder} is on a drive that cannot keep files private to your account (a Windows drive seen from Linux, "
+              "a USB stick or a network share). Litor goes on; keep your data on the Linux disk to make it private.", file=sys.stderr)
+    return False
+
 def _owner_name(uid: int) -> str:
     try:
         import pwd

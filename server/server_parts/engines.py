@@ -254,6 +254,20 @@ class VisionNoRoom(RuntimeError):
         super().__init__(message)
         self.room = room
 
+def gpu_list(cfg: dict) -> list[int]:
+    roles, _ = gpu_roles.saved_roles(cfg)
+    if roles is not None:
+        legacy = _gpu_numbers(cfg.get("gpu"))
+        return legacy if legacy else gpu_roles.engine_order(roles)
+    return _gpu_numbers(cfg.get("gpu"))
+
+def gpu_roles_active(cfg: dict) -> bool:
+    return gpu_roles.saved_roles(cfg)[0] is not None
+
+def gpu_all_off(cfg: dict) -> bool:
+    roles, _ = gpu_roles.saved_roles(cfg)
+    return roles is not None and not any(r != "off" for r in roles.values())
+
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
     p = Path(exe)
     if p.name == "litor-sycl.sh":
@@ -266,6 +280,17 @@ def engine_binary(exe: str, cfg: dict | None = None) -> str:
 
 def layer_split_of(cfg: dict) -> bool:
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+
+def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> str | None:
+    try:
+        from litor_ctl import own_path_fit
+        fit = own_path_fit.from_model_name(cfg.get("model_name"))
+        if not fit or not vram_mib or "--max-context" not in args:
+            return None
+        ctx = int(args[args.index("--max-context") + 1])
+        return own_path_fit.warning(fit, float(vram_mib) / 1024, ctx, own_path_fit.MENU)
+    except Exception:
+        return None
 
 PARALLEL_MAX = 16
 
@@ -328,6 +353,13 @@ def engine_has_text(exe: str, needle: bytes) -> bool | None:
         except (OSError, ValueError):
             _engine_texts[key] = None
     return _engine_texts[key]
+
+def draft_costs_dir() -> Path:
+    explicit = os.environ.get("LITOR_DRAFT_COSTS_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    from litor_ctl import profiles
+    return profiles.profile_dir().parent / "draft-costs"
 
 def igpu_cards(indices: list[int], archs: dict[int, str] | None) -> set[int]:
     return {i for i in indices if archs and archs.get(i) in HIP_IGPU_ARCHS}

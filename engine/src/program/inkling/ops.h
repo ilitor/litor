@@ -658,6 +658,8 @@ namespace
         ensure_ref_buffers(m, s);
         const hparams &hp = m.hp;
         const int n = hp.n_embd;
+        cuda_ok(cudaMemsetAsync(out, 0, (size_t)n_tok * n * sizeof(float), stream),
+                "clear the expert sum");
     }
 
     fn experts_fast(const model_t &m, residents_t &r, state_t &s, const float *f,
@@ -770,6 +772,48 @@ namespace
         if (n_tok > 1)
             ink_quantize_q8_1(s.f, s.fq, hp.n_embd, n_tok, stream);
         std::vector<i32> order(pairs), lead(pairs), set;
+        for (int a = 0, b; a < pairs; a = b)
+        {
+            set.clear();
+            for (b = a; b < pairs && (b > a && by[b].first == by[b - 1].first
+                                          ? true
+                                          : (int)set.size() < r.cap);
+                 ++b)
+                if (b == a || by[b].first != by[b - 1].first)
+                    set.push_back(by[b].first);
+            std::fill(lead.begin(), lead.end(), 0);
+
+            for (int i = a, start = a; i < b; ++i)
+            {
+                if (by[i].first != by[start].first)
+                    start = i;
+                int same = start;
+                while (same < b && by[same].first == by[start].first)
+                    ++same;
+                order[i - a] = by[i].second;
+                if ((i - start) % ink_group == 0)
+                    lead[i - a] = std::min(ink_group, same - i);
+            }
+
+            if (a > 0)
+                cuda_ok(cudaStreamSynchronize(stream), "a set of experts");
+            r.ensure(set, ++s.clock, stream);
+
+            const size_t bytes = (size_t)(b - a) * sizeof(i32);
+            cuda_ok(cudaMemcpyAsync(s.order, order.data(), bytes,
+                                    cudaMemcpyHostToDevice, stream),
+                    "the pairs' order");
+            cuda_ok(cudaMemcpyAsync(s.lead, lead.data(), bytes,
+                                    cudaMemcpyHostToDevice, stream),
+                    "the pairs' order");
+            ink_expert_rows(r.dev, false, s.ids_dev, s.order, s.lead, s.fq,
+                            s.gu_all, b - a, hp.n_used, s.miss, stream);
+
+            ink_expert_situ(r.dev, s.ids_dev, s.gu_all, s.actq, pairs, hp.situ_beta,
+                            hp.situ_lb, stream);
+            ink_expert_rows(r.dev, true, s.ids_dev, s.order, s.lead, s.actq,
+                            s.gu_all, b - a, hp.n_used, s.miss, stream);
+        }
         ink_expert_sum(r.dev, s.ids_dev, s.weights_dev, s.gu_all, s.moe, n_tok,
                        hp.n_used, stream);
     }

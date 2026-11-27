@@ -13,6 +13,7 @@ namespace litor::core::geometry_checks
     static_assert(g.head_dim == 256, "geometry: attention.key_length must be 256 (attention kernels: thread per dim, 4 warps x 64)");
     static_assert(g.n_rot == 64, "geometry: rope.dimension_count must be 64");
     static_assert(g.qsa_interval == 4, "geometry: full_attention_interval must be 4");
+    static_assert(g.hc == 4, "geometry: hyper_connection.count must be 4 (register and shared arrays hold 4 streams)");
     static_assert(g.idx_q_heads == 4 && g.idx_key_dim == 128,
                   "geometry: the indexer must be 4 heads x 128 (one float4 per lane, one warp per head)");
     static_assert(g.idx_block == 4, "geometry: the indexer pooling block must be 4 cells");

@@ -3444,7 +3444,14 @@ namespace litor::kernels
                       int n_expert, int n_pairs, void *scratch, void *stream)
         -> bool
     {
-();
+        static const bool on = []
+        {
+            const char *v = std::getenv("LITOR_INK_MMQ");
+            int dev = 0, major = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            return major >= 8 && (!v || *v != '0');
+        }();
         const int type = down ? e.type_d : e.type_gu,
                   n_in = down ? e.n_ff : e.n_embd,
                   n_out = down ? e.n_embd : 2 * e.n_ff;
@@ -3506,7 +3513,14 @@ namespace litor::kernels
                      const void *xq, float *y, int n_tok, void *scratch,
                      void *stream) -> bool
     {
-();
+        static const bool on = []
+        {
+            const char *v = std::getenv("LITOR_INK_DMMQ");
+            int dev = 0, major = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            return major >= 8 && v && *v == '1';
+        }();
         if (!on || ggml_type != 8 || n_tok <= 0 || n_in % mq_k != 0 || n_out % mq_m != 0)
             return false;
         cudaStream_t s = (cudaStream_t)stream;
@@ -3521,7 +3535,13 @@ namespace litor::kernels
                       const i32 *bounds, const void *x16, int x_div, float *y,
                       int n_expert, int max_rows, void *stream) -> bool
     {
-();
+        static const bool tensor_cores = []
+        {
+            int dev = 0, major = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            return major >= 7;
+        }();
         const int type = down ? e.type_d : e.type_gu,
                   n_in = down ? e.n_ff : e.n_embd,
                   n_out = down ? e.n_embd : 2 * e.n_ff;

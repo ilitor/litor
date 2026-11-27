@@ -407,6 +407,17 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
 
 _CARD_CLASS: list = []
 
+def drafting_vram_mib(cfg: dict, backend: str | None, archs) -> float | None:
+    try:
+        gl = gpu_list(cfg)
+        arch = str((list(archs or [""]) or [""])[0]).lower()
+        if len(gl) > 1 or arch in HIP_IGPU_ARCHS or arch == "sm_121":
+            return None
+        got = gpu_vram_mib(gl or [0], hip=(backend == "hip"))
+        return float(next(iter(got.values()))) if got else None
+    except Exception:
+        return None
+
 DRAFT_COSTS_DEFAULT = draft_costs_default()
 
 def draft_costs_args(cfg: dict, args: list[str], exe: str | None = None) -> list[str]:

@@ -151,6 +151,7 @@ namespace
                 const char *v = std::getenv("LITOR_INK_PULL_MARGIN");
                 return v ? (float)std::atof(v) : 0.5f;
             }();
+            scratch.clear();
             for (int i = 0; i < cap; ++i)
                 if (!lent[i])
                     scratch.push_back(i);
