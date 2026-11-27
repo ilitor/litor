@@ -19,9 +19,17 @@ TURBO_STEPS = 8
 MODEL_NAME = "qwen-image-2.1-turbo"
 NOISES = ("sdcpp", "litor")
 
+NOISE_MISSING = ("Image generation is set to use Litor's own noise (\"noise\": \"litor\" in the images settings), but "
+                 "the image program here was built without it. Run setup again with: --images qwen-image --image-noise on")
 VAE_DECODERS = ("sdcpp", "litor")
 VAE_DECODER_BACKENDS = ("cuda", "hip")
 
+VAE_MISSING = ("Image generation is set to use Litor's own picture decoder (\"vae_decoder\": \"litor\" in the images "
+               "settings), but the image program here was built without it. Run setup again with: --images qwen-image "
+               "--image-vae on")
+VAE_BACKEND = ("Image generation is set to use Litor's own picture decoder (\"vae_decoder\": \"litor\" in the images "
+               "settings), which needs the CUDA (NVIDIA) or ROCm (AMD) build of the image program; this one was built "
+               "for {backend}. Set \"vae_decoder\" to \"sdcpp\" in the images settings.")
 SIZE_STEP = 32
 MIN_SIDE = 256
 FILE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")

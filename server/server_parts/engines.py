@@ -99,6 +99,12 @@ def start_log_text(log: str | None, offset: int, limit: int = 1 << 20) -> str:
     except (OSError, ValueError):
         return ""
 
+_WIN_CRASH = {0xC000001D: "illegal instruction (the CPU lacks an instruction the program uses)",
+              0xC0000005: "access violation", 0xC0000409: "stack buffer overrun / fast-fail",
+              0xC0000135: "a DLL the program needs was not found", 0xC0000139: "entry point not found in a DLL",
+              0xC0000142: "a DLL failed to initialize", 0xC000007B: "bad image (32-bit / 64-bit mix-up)",
+              0xC00000FD: "stack overflow", 0xC0000094: "integer division by zero", 0xC0000096: "privileged instruction"}
+
 def engine_exit_words(rc: int | None) -> str:
     if rc is None:
         return ""
@@ -267,6 +273,22 @@ def gpu_roles_active(cfg: dict) -> bool:
 def gpu_all_off(cfg: dict) -> bool:
     roles, _ = gpu_roles.saved_roles(cfg)
     return roles is not None and not any(r != "off" for r in roles.values())
+
+def card_roles_lines(cfg: dict) -> list[str]:
+    roles, problem = gpu_roles.saved_roles(cfg)
+    out = [f"[litor] {problem}"] if problem else []
+    if roles is None:
+        return out
+    if gpu_all_off(cfg):
+        if cfg.get("backend") in ("cpu", "metal") or sys.platform == "darwin":
+            out.append("[litor] every graphics card is Off: " + gpu_roles.CPU_ONLY_LINE)
+            return out
+        raise SystemExit("[litor] every graphics card is set to Off, and this engine cannot start without one. Turn a card on "
+                         "(Main or Helper) in the app or with litor launch --gpu-roles.")
+    word = {"main": "Main", "helper": "Helper", "off": "Off"}
+    out.append("[litor] card roles: " + ", ".join(f"{word[r]} GPU {i}" for r in ("main", "helper", "off")
+                                                    for i in sorted(roles) if roles[i] == r) + " (numbers as nvidia-smi gives them)")
+    return out
 
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
     p = Path(exe)

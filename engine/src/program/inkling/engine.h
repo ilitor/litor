@@ -70,6 +70,7 @@ namespace
         fn images(const std::string &file, std::vector<i32> &ids) -> std::string
         {
             const size_t n = m.hp.n_embd;
+            FILE *f = std::fopen(file.c_str(), "rb");
             if (!f)
                 return "the embeddings file " + file + " cannot be read";
 
@@ -378,6 +379,8 @@ namespace
             parked_t p;
             p.tokens = held;
             p.live = capture(len);
+            for (size_t idx : keep)
+                p.marks.push_back(std::move(marks[idx]));
             marks.clear();
             p.kv.resize(kv);
             size_t at = 0;
@@ -392,6 +395,7 @@ namespace
             p.bytes = need;
             p.used = ++park_clock;
             park_bytes += need;
+            parked.push_back(std::move(p));
             std::fprintf(stderr,
                          "litor serve: conversation cache: parked %d tokens (%zu "
                          "MiB, %zu marks); parked=%zu bytes=%zu "
@@ -444,7 +448,9 @@ namespace
                                 "unpark");
                         at += b;
                     });
+            held = std::move(p.tokens);
             restore(mark_i < 0 ? *p.live : *p.marks[mark_i]);
+            marks = std::move(p.marks);
             while (!marks.empty() && marks.back()->len > (int)held.size())
                 marks.pop_back();
             std::fprintf(stderr,
@@ -454,6 +460,17 @@ namespace
                          mark_i < 0 ? "its state" : "a mark", parked.size(),
                          park_bytes);
             return best_len;
+        }
+
+        fn unpark(const std::vector<i32> &prompt) -> int
+        {
+            const park_match best = find_parked(prompt);
+            if (best.idx < 0)
+                return 0;
+            parked_t p = std::move(parked[best.idx]);
+            parked.erase(parked.begin() + best.idx);
+            park_bytes -= p.bytes;
+            return restore_parked(std::move(p), best.len, best.mark_i);
         }
 
         fn capture(int len) const -> std::unique_ptr<checkpoint>

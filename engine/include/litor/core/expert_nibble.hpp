@@ -209,12 +209,28 @@ namespace litor::core::nibble
         }
     }
 
+    inline void set_layers(std::vector<LayerVram> v) { detail::table() = std::move(v); }
+
     inline bool any_on()
     {
         for (const LayerVram &v : detail::table())
             if (v.on)
                 return true;
         return false;
+    }
+
+    [[noreturn]] inline void fatal(int64_t l, const char *where, const char *why)
+    {
+        std::fprintf(stderr, "litor: LITOR_EXPERT_NIBBLE: layer %lld (%s, 4-bit slots) reached %s: %s - stopping\n",
+                     (long long)l, fmt_name(layer(l).gu_type), where != nullptr ? where : "?", why != nullptr ? why : "");
+        std::fflush(stderr);
+        std::abort();
+    }
+
+    inline void guard_raw(int64_t l, const char *where)
+    {
+        if (layer(l).on)
+            fatal(l, where, "a raw slot copy at the GGUF size");
     }
 
     inline constexpr int kSkelS = 0, kSkelP = 1;

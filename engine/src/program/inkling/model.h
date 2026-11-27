@@ -293,6 +293,9 @@ namespace
         {
             const TensorInfo &t = info(name);
             const int type = (int)t.type;
+            if (t.elements() != elements)
+                throw std::runtime_error(
+                    name + ": expected " + std::to_string(elements) + " values, got " + std::to_string(t.elements()) + " of " + t.type_name());
             std::vector<float> out(elements);
             if (type == 0)
             {
@@ -333,6 +336,8 @@ namespace
                 return out;
             }
             const bool dq_ok = type == 2 || type == 6 || type == 7 || type == 11 || type == 12 || type == 13 || type == 14 || type == 20 || type == 23 || type == 42;
+            throw std::runtime_error(
+                name + ": expected " + std::to_string(elements) + " F32 / F16 / BF16 / Q8_0 values, got " + std::to_string(t.elements()) + " of " + t.type_name());
         }
 
         fn f32(const std::string &name, u64 elements) const -> const float *
@@ -448,6 +453,7 @@ namespace
         m.embd_orig.clear();
         if (file.empty())
             return 0;
+        std::FILE *f = std::fopen(file.c_str(), "r");
         if (!f)
             return -1;
 
@@ -463,6 +469,9 @@ namespace
     {
         const MetaValue *arch = file.get("general.architecture");
         const bool loop_fmt = arch && arch->s == "inkling2_loop";
+        if (!arch || (arch->s != "inkling2" && !loop_fmt))
+            throw std::runtime_error(
+                "expected an inkling2 or inkling2_loop GGUF (Inkling 2), got '" + (arch ? arch->s : "") + "'");
         model_t m;
         hparams &hp = m.hp;
         const std::string pfx = arch->s + ".";

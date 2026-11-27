@@ -91,3 +91,34 @@ def saved_configs() -> list[Path]:
         pass
     return out
 
+def repair(configs) -> tuple[list[str], list[str]]:
+    notes: list[str] = []
+    problems: list[str] = []
+    seen = set()
+    for c in configs:
+        c = Path(c)
+        if c in seen:
+            continue
+        seen.add(c)
+        try:
+            cfg = json.loads(c.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        from litor_ctl import retired
+        if retired.config_reason(cfg) or retired.config_file_reason(c):
+            continue
+        new, found, lost = resolve_config(cfg)
+        for old, _ in lost:
+            problems.append(f"{c.name}: {old} was removed by an update and no file of that name is in the current version; run setup again for this model")
+        if not found:
+            continue
+        try:
+            from litor_ctl import profiles
+            profiles._atomic(c, json.dumps(new, indent=2).encode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        notes.append(f"{c.name}: {len(found)} path{'s' if len(found) != 1 else ''} named folders of an earlier Litor version that an update removed ("
+                     + ", ".join(sorted({Path(o).name or o for o, _ in found})[:3]) + "); they now name the current version.")
+    return notes, problems

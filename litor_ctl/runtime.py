@@ -59,6 +59,45 @@ def _unlock_file(descriptor: int) -> None:
     if WINDOWS:
         winproc.unlock(descriptor)
 
+def _supported() -> None:
+    if os.name == "nt" or (os.name == "posix" and hasattr(socket, "AF_UNIX")):
+        return
+    raise ProfileError("managed runtime has no qualified local control transport on this platform", 5)
+
+def _name(value: str) -> str:
+    if not profiles.PROFILE_ID.fullmatch(value):
+        raise ProfileError("runtime commands require a saved profile name")
+    return value
+
+def runtime_dir() -> Path:
+    _supported()
+    override = os.environ.get("LITOR_RUNTIME_DIR")
+    if override:
+        base = Path(override).expanduser()
+    else:
+        base = paths.state_base() / "runtime"
+    if not base.is_absolute():
+        raise ProfileError("LITOR_RUNTIME_DIR must be absolute")
+    existed = base.exists()
+    _private_mkdir(base, parents=True, exist_ok=True)
+    details = base.lstat()
+    if WINDOWS and stat.S_ISDIR(details.st_mode):
+        if not private_files.volume_has_acls(base):
+            _warn_no_acls(base)
+            return base
+        if not existed:
+            _make_private(base)
+        if not _is_private(details, base):
+
+            _make_private(base)
+            try:
+                details = base.lstat()
+            except OSError:
+                pass
+    if not stat.S_ISDIR(details.st_mode) or not _is_private(details, base):
+        raise ProfileError(_not_private_message(base), 5)
+    return base
+
 def _make_private(base: Path) -> None:
     try:
         private_files.restrict_to_current_user(base, directory=True)
@@ -79,6 +118,22 @@ def _warn_no_acls(base: Path) -> None:
         print(f"[litor] {base} is on a drive that has no file permissions (FAT or exFAT), so other accounts on this PC could "
               f"read what Litor keeps there. Use a drive formatted as NTFS if that matters.", file=sys.stderr, flush=True)
 
+def _not_private_message(base: Path) -> str:
+    if WINDOWS:
+        try:
+            names = private_files.who_can_reach(base) if base.is_dir() else []
+            readable = True
+        except OSError:
+            names, readable = [], False
+        if not readable:
+            return (f"Litor cannot read the permissions of {base}, the folder where it keeps its running state. Run Litor once as "
+                    f"yourself (not as administrator), or delete that folder: Litor makes a private one again.")
+        who = ", ".join(names) if names else "other accounts"
+        return (f"Litor keeps its running state in {base}, and {who} can open that folder. Litor could not change that. "
+                f"Right-click the folder, choose Properties > Security, and remove those accounts (or delete the folder: Litor "
+                f"makes a private one again).")
+    return "runtime directory must be owner-only (mode 0700)"
+
 def acquire_activity_lease(*, shared: bool) -> int:
     directory = runtime_dir()
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
@@ -94,6 +149,18 @@ def acquire_activity_lease(*, shared: bool) -> int:
         if "descriptor" in locals():
             os.close(descriptor)
         raise
+
+def active_managed_instances() -> list[dict]:
+    directory = runtime_dir()
+    names = [path.stem for path in directory.glob("*.json") if profiles.PROFILE_ID.fullmatch(path.stem)]
+    if len(names) > 64:
+        raise ProfileError("too many managed runtime records to verify exclusive access", 6)
+    active = []
+    for name in names:
+        current = status(name)
+        if current.get("state") != "stopped":
+            active.append({"profile": name, "state": current.get("state", "unknown")})
+    return active
 
 def _paths(name: str) -> tuple[Path, Path, Path]:
     directory = runtime_dir()
@@ -185,6 +252,21 @@ def status(name: str) -> dict:
                 "next_action": "runtime start will recover after the owned child exits", "exit_code": 6}
     return _rpc(name, "status")
 
+def _engine_preflight(plan: dict) -> None:
+    try:
+        cfg = json.loads(Path(plan["source_config"]).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if not isinstance(cfg, dict):
+        return
+    from litor_ctl import engine_component
+    if not engine_component.is_reference(cfg.get("exe")):
+        return
+    try:
+        engine_component.expand(cfg["exe"], cfg)
+    except engine_component.EngineMissing as exc:
+        raise ProfileError(str(exc), exc.exit_code) from None
+
 def _ready_pid_is_child(ready_pid, child_pid: int) -> bool:
     if type(ready_pid) is not int or ready_pid <= 0:
         return False
@@ -202,12 +284,23 @@ def _ready_pid_is_child(ready_pid, child_pid: int) -> bool:
         current = parent
     return False
 
+def _check_start_candidate(name: str, expected_profile_revision: str | None,
+                           expected_source_sha256: str | None) -> tuple[dict, str]:
+    plan, digest = _start_candidate(name)
+    if expected_profile_revision is not None and plan["profile_revision"] != expected_profile_revision:
+        raise ProfileError("profile_changed_after_start_plan", 6)
+    if expected_source_sha256 is not None and digest != expected_source_sha256:
+        raise ProfileError("source_changed_after_start_plan", 6)
+    return plan, digest
+
 CHILD_EXIT_GRACE = 10.0
 DIE_WITH_MISSES = 3
 STATUS_RPC_TIMEOUT = 10.0
 VERIFY_BUDGET = 180.0
 STOP_KILL_GRACE = 8.0
 STOP_REAP_WAIT = 10.0
+MAX_START_WAIT = 1800
+
 def _progress(on_status, first: dict):
     if on_status is not None:
         try:
@@ -223,6 +316,45 @@ def _owner_alive(name: str) -> bool:
         return _host_lease_active(name)
     except (ProfileError, OSError):
         return False
+
+def plan_stop(name: str) -> dict:
+    current = status(_name(name))
+    if current.get("state") not in ("ready", "starting", "failed") or not current.get("owner_id"):
+        return {"ok": False, "profile": name, "state": current.get("state", "unknown"),
+                "error": "runtime_not_owned", "exit_code": 6}
+    return {"ok": True, "plan": {"profile": name, "state": current["state"],
+                                 "owner_id": current["owner_id"],
+                                 "instance_id": current.get("instance_id"),
+                                 "profile_revision": current.get("profile_revision"),
+                                 "would_drain": False, "would_stop": False}}
+
+def stop(name: str, *, timeout: float = 330,
+         expected_owner_id: str | None = None,
+         expected_instance_id: str | None = None) -> dict:
+    if not 1 <= timeout <= 600:
+        raise ProfileError("stop wait must be 1..600 seconds")
+    name = _name(name)
+    if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or
+            not re.fullmatch(r"[0-9a-f]{32}", expected_owner_id)):
+        raise ProfileError("expected owner ID must be 32 lowercase hex characters")
+    if expected_instance_id is not None and (not isinstance(expected_instance_id, str) or
+            not re.fullmatch(r"[0-9a-f]{32}", expected_instance_id)):
+        raise ProfileError("expected instance ID must be 32 lowercase hex characters")
+    params = {"expected_owner_id": expected_owner_id,
+              "expected_instance_id": expected_instance_id}
+    lost = _stop_lost(name)
+    if lost is not None:
+        return lost
+    result = _rpc(name, "stop", timeout=timeout, params=params)
+    if not result["ok"]:
+        return result
+    owned = _STARTED_HOSTS.pop(name, None)
+    if owned is not None:
+        try:
+            owned.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _STARTED_HOSTS[name] = owned
+    return result
 
 def _stop_lost(name: str) -> dict | None:
     try:
@@ -246,6 +378,37 @@ def _stop_lost(name: str) -> dict | None:
             "ended": outcome["ended"], "leftover_unverified": outcome["unverifiable"],
             "exit_code": 6 if stuck else 0,
             **({"error": "leftover_process_not_ended"} if stuck else {})}
+
+def recover_lost(name: str) -> dict | None:
+    return _stop_lost(_name(name))
+
+def cleanup(profile: str | None = None) -> dict:
+    if profile is not None:
+        profile = _name(profile)
+    outcome = procs.end_leftovers(profile=profile)
+    if profile is not None:
+        try:
+            if _read_state(profile) is not None and not _host_lease_active(profile):
+                outcome["recovered"] = _recover_stale(profile, wait=20)
+        except (ProfileError, FileNotFoundError):
+            pass
+    stuck = bool(outcome["stuck"] or outcome["unverifiable"])
+    return {"ok": not stuck, "state": "cleaned" if not stuck else "failed", **outcome,
+            "exit_code": 6 if stuck else 0}
+
+def verify(name: str, *, timeout: float = 300, load: bool = False,
+           expected_owner_id: str | None = None,
+           expected_instance_id: str | None = None) -> dict:
+    if not 1 <= timeout <= 600 or type(load) is not bool:
+        raise ProfileError("verify wait must be 1..600 seconds and load must be true or false")
+    for label, identity in (("owner", expected_owner_id), ("instance", expected_instance_id)):
+        if identity is not None and (not isinstance(identity, str) or
+                                     not re.fullmatch(r"[0-9a-f]{32}", identity)):
+            raise ProfileError(f"expected {label} ID must be 32 lowercase hex characters")
+    return _rpc(_name(name), "verify", timeout=timeout + 5,
+                params={"wait": timeout, "load": load,
+                        "expected_owner_id": expected_owner_id,
+                        "expected_instance_id": expected_instance_id})
 
 if __name__ == "__main__":
     raise SystemExit(main())

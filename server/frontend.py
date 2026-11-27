@@ -60,6 +60,30 @@ def _has_image(content) -> bool:
 ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking",
                                                "tool_addition")
 
+def _check_parts(content, path: str, kinds):
+    if content is None or isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise ValueError(f"{path} must be a string or an array of content parts")
+    out = content
+    for j, part in enumerate(content):
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind in TEXT_PARTS and "text" in part and not isinstance(part["text"], str):
+            raise ValueError(f"{path}[{j}].text must be a string")
+        if kind == "refusal":
+            if out is content:
+                out = list(content)
+            refusal = part.get("refusal") or ""
+            if not isinstance(refusal, str):
+                raise ValueError(f"{path}[{j}].refusal must be a string")
+            out[j] = {"type": "text", "text": refusal}
+        elif kind not in kinds:
+            LOGGER.debug("%s[%d].type: content part of type %r is not read by this server; left out of the prompt",
+                         path, j, kind)
+    return out
+
 THINK_TAGS = {"<think>": "\U000F0E01", "</think>": "\U000F0E02"}
 
 VISION_TAGS = {"<|vision_start|>": "\U000F0E03", "<|image_pad|>": "\U000F0E04", "<|vision_end|>": "\U000F0E05",
@@ -291,6 +315,12 @@ def _tool_references(content, deferred: dict):
             and p["tool_name"] in deferred else p
             for p in content]
 
+@dataclass
+class Event:
+    kind: str
+    text: str = ""
+    call: ToolCall | None = None
+
 THINK_END = "</think>"
 CALL_START = "<tool_call>"
 CALL_END = "</tool_call>"
@@ -310,6 +340,9 @@ _PREFIX_SPACED = re.compile(r"(<function=\s*(?:tools|functions|default_api)[ \t]
 _PREFIX_PART = re.compile(r"<function=\s*(?:tools|functions|default_api)[ \t]+[^<>\s]{0,80}\s*$")
 _PREFIX_BARE = re.compile(r"(<tool_call>\s*)<function=\s*(tools|functions|default_api)\s*>(.*?)</function>", re.S)
 _PREFIX_BARE_OPEN = re.compile(r"<tool_call>\s*<function=\s*(tools|functions|default_api)\s*>(?!.*</function>)", re.S)
+
+_MISSPELT_OPEN = re.compile(r"<tool-?call>(\s*)<function=(\s*[^<>\s]+\s*)>")
+_MISSPELT_PART = re.compile(r"<tool-?call>\s*<function=[^<>]{0,80}$|<tool-?call>\s*(?:<(?:f(?:u(?:n(?:c(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?)?)?$")
 
 _INVOKE_OPEN = re.compile(r'<invoke\s+name="([^"<>\n]+)"\s*>')
 _INVOKE_PART = re.compile(r'<(?:i(?:n(?:v(?:o(?:k(?:e(?:\s+(?:n(?:a(?:m(?:e(?:=(?:"[^"<>\n]*"?)?)?)?)?)?)?)?)?)?)?)?)?)?\s*$')

@@ -32,3 +32,10 @@ def repoint_value(value: Any, here: Path | None = None) -> Any:
     candidate = here.joinpath(*re.split(r"[/\\]", rest)) if rest else here
     return str(candidate) if candidate.exists() else value
 
+def repoint(cfg: dict, here: Path | None = None) -> dict:
+    out = dict(cfg)
+    if "cwd" in out:
+        out["cwd"] = repoint_value(out["cwd"], here)
+    if isinstance(out.get("args"), list):
+        out["args"] = [repoint_value(a, here) for a in out["args"]]
+    return out

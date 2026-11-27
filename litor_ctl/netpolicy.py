@@ -17,6 +17,8 @@ from typing import Callable, Iterable
 FIRST_CONNECT_S = 12.0
 RETRY_CONNECT_S = 30.0
 CONNECT_LIMITS = (FIRST_CONNECT_S, RETRY_CONNECT_S)
+RETRY_GAP_S = 2.0
+STALL_S = 60.0
 GIVE_UP_S = 300.0
 WAIT_LINE_AFTER_S = 5.0
 WAIT_LINE_EVERY_S = 10.0
@@ -24,6 +26,22 @@ HOST_MEMORY_S = 600.0
 REFUSED_NOTE_S = 6 * 3600.0
 REFUSED_NOTE_NAME = "refused-hosts.json"
 RETRY_HTTP = (408, 429, 500, 502, 503, 504)
+
+WORDS = {
+    "waiting": "Waiting for {host} to answer ({seconds} s so far)",
+    "no_answer": "{host} did not answer within {seconds} seconds, so {what} could not be downloaded.",
+    "offline": "This computer could not connect to {host} (it looks offline), so {what} could not be downloaded.",
+    "again": "{host} did not answer a moment ago either, so {what} could not be downloaded.",
+    "next": ("Check that this computer can open https://{host}, then run the same command again: what is already downloaded is kept. "
+             "Models that are already on this computer still start without the internet."),
+    "stalled": "No data arrived for {minutes} minutes, so the download of {what} stopped at {percent}%.",
+    "stalled_next": "Run the same command again: it continues where it stopped.",
+    "update_no_answer": ("{host} did not answer within {seconds} seconds, so the update check could not run. Check that this computer can open "
+                         "https://{host}, then try again. Litor keeps working with what is installed."),
+
+    "update_offline": "this computer could not connect to {host} (it looks offline), so the update check could not run. Litor keeps working with what is installed.",
+    "update_again": "{host} did not answer a moment ago, so the update check was not tried again. Litor keeps working with what is installed.",
+}
 
 WAITING_RE = re.compile(r"^\s*Waiting for (?P<host>\S+) to answer \((?P<seconds>\d+) s so far\)")
 
@@ -73,6 +91,23 @@ def kind(exc: BaseException | None) -> str:
         return "retry"
     return "other"
 
+class NetFailure(OSError):
+
+    def __init__(self, host: str, kind_: str, cause: BaseException | None = None, seconds: float = 0.0):
+        self.host, self.kind, self.cause, self.seconds = host, kind_, cause, seconds
+        super().__init__(self.headline("the download"))
+
+    def headline(self, what: str) -> str:
+        key = {"offline": "offline", "again": "again"}.get(self.kind, "no_answer")
+        return WORDS[key].format(host=self.host, what=what, seconds=max(1, int(round(self.seconds))))
+
+    def next_step(self) -> str:
+        return WORDS["next"].format(host=self.host)
+
+    def detail(self) -> str:
+        c = self.cause
+        return f"{type(c).__name__}: {getattr(c, 'reason', c)}" if c is not None else ""
+
 HOSTS = HostMemory()
 
 def refused(exc: BaseException | None) -> bool:
@@ -96,6 +131,10 @@ class BoundedHTTPSConnection(_Bounded, http.client.HTTPSConnection):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self._bounded_init()
+
+def build_opener(*handlers, stall: float | None = None) -> urllib.request.OpenerDirector:
+    http_h, https_h = _handlers(STALL_S if stall is None else stall)
+    return urllib.request.build_opener(http_h, https_h, *handlers)
 
 _OPENER: urllib.request.OpenerDirector | None = None
 _OPENER_LOCK = threading.Lock()

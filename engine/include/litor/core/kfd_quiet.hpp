@@ -190,6 +190,22 @@ namespace litor::core::kfd_quiet
         DIR *d = opendir(topo.c_str());
         if (d == nullptr)
             return out;
+        while (const dirent *e = readdir(d))
+        {
+            if (e->d_name[0] < '0' || e->d_name[0] > '9')
+                continue;
+            const std::string path = topo + "/" + e->d_name + "/properties";
+            std::FILE *f = std::fopen(path.c_str(), "r");
+            if (f == nullptr)
+                continue;
+            std::string text;
+            char buf[4096];
+            size_t got = 0;
+            while ((got = std::fread(buf, 1, sizeof buf, f)) > 0)
+                text.append(buf, got);
+            std::fclose(f);
+            out.push_back(parse_node_properties(text));
+        }
         closedir(d);
         return out;
     }
@@ -210,6 +226,22 @@ namespace litor::core::kfd_quiet
         bool drained = false;
         bool unregistered = false;
     };
+
+    template <class Stop, class Release, class Drain, class Unregister, class Now>
+    TeardownResult teardown(Stop stop, Release release, Drain drain, Unregister unregister, Now now, double bound_s)
+    {
+        TeardownResult r;
+        const double t0 = now();
+        stop();
+        r.released = release(left_ms());
+        r.drained = drain(left_ms());
+        if (r.drained)
+        {
+            unregister();
+            r.unregistered = true;
+        }
+        return r;
+    }
 
     enum class OnSignal
     {

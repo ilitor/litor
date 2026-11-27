@@ -8,6 +8,26 @@ MIN_MACOS = (15, 0)
 
 METAL_Q5_0_DOWN = True
 _NO_Q5_0 = {} if METAL_Q5_0_DOWN else {"missing": "the Q5_0 expert kernels"}
+MAC_MODELS = {
+    "Q2_0": {"shard1_gb": 37.6, "tested": True},
+    "IQ3_XXS": {"shard1_gb": 47.0, "tested": True},
+    "IQ3_S": {"shard1_gb": 54.8, "tested": True},
+
+    "UD-IQ1_M": {"shard1_gb": 39.2, "tested": False, "family": "unsloth", "shards": 3},
+    "UD-Q2_0": {"shard1_gb": 41.7, "tested": False, "family": "unsloth", "shards": 3},
+    "UD-IQ2_XS": {"shard1_gb": 47.0, "tested": False, "family": "unsloth", "shards": 3, **_NO_Q5_0},
+    "UD-Q2_K_XL": {"shard1_gb": 50.8, "tested": False, "family": "unsloth", "shards": 4, **_NO_Q5_0},
+    "UD-IQ3_XXS": {"shard1_gb": 54.8, "tested": False, "family": "unsloth", "shards": 4},
+    "UD-Q3_K_XL": {"shard1_gb": 60.7, "tested": False, "family": "unsloth", "shards": 4, **_NO_Q5_0},
+    "UD-IQ4_XS-v31": {"shard1_gb": 64.9, "tested": False, "family": "unsloth", "shards": 4, **_NO_Q5_0},
+    "UD-Q4_K_XL": {"shard1_gb": 82.6, "tested": True, "family": "unsloth", "shards": 4},
+    "UD-Q5_K_XL": {"shard1_gb": 103.9, "tested": True, "family": "unsloth", "shards": 6},
+    "UD-Q6_K_XL": {"shard1_gb": 114.8, "tested": True, "family": "unsloth", "shards": 6},
+
+    "Gyro-S": {"shard1_gb": 29.7, "tested": True, "family": "gyro", "shards": 1, "file_gb": 58.5},
+    "Gyro-M": {"shard1_gb": 63.2, "tested": False, "family": "gyro", "shards": 1, "file_gb": 92.0},
+}
+
 RECOMMENDED = ("IQ3_S", "UD-Q4_K_XL")
 
 STREAM_MEASURED = {"Q2_0": "~14 tok/s", "IQ3_XXS": "~10 tok/s"}
@@ -64,8 +84,18 @@ def all_families() -> tuple:
 
 REPACK_WORK_GB = 6.0
 
+def app_sizes(family: str) -> list[str]:
+    return [m for m, d in MAC_MODELS.items() if d.get("family", "qwen") == family and not d.get("missing")]
+
+def repacked_gb(model: str) -> float:
+    d = MAC_MODELS.get(model, {})
+    return float(d["shard1_gb"]) if d.get("family") == "unsloth" and int(d.get("shards", 2)) > 2 else 0.0
+
 def install_disk_gb(model: str, download_left_gb: float) -> float:
     return float(download_left_gb) + repacked_gb(model) + REPACK_WORK_GB
+
+def model_need_gb(model: str) -> float:
+    return MAC_MODELS[model]["shard1_gb"] + OVERHEAD_GB
 
 def stream_mtp(stream: bool, ram_gb: float) -> bool:
     return (not stream) or ram_gb >= STREAM_MTP_FROM_GB

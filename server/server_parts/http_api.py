@@ -167,6 +167,27 @@ def asks_greedy(*layers) -> bool:
 def default_model_name(cfg: dict) -> str:
     return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
 
+def with_current_reader(cfg: dict, package: Path) -> dict:
+    vision = cfg.get("vision")
+    if not isinstance(vision, dict):
+        return cfg
+    fixed = dict(vision)
+    for key in ("exe", "cpu_exe"):
+        old = fixed.get(key)
+        if isinstance(old, str) and old and not engine_component.is_reference(old) and os.path.isabs(old):
+            new = package / old.replace("\\", "/").rsplit("/", 1)[-1]
+            gone = not os.path.exists(old)
+
+            older = (not gone and Path(old).parent != package and Path(old).parent.parent == package.parent
+                     and package.parent.name.lower() == "engine")
+            if (gone or older) and new.is_file():
+                print(f"[litor] the picture reader {old} " + ("is not there any more" if gone else "belongs to an older engine")
+                      + f"; using {new} from the engine package in use", flush=True)
+                fixed[key] = str(new)
+    if fixed == vision:
+        return cfg
+    return {**cfg, "vision": fixed}
+
 READER_NEEDS_MIB = reader_room.READER_NEEDS_MIB
 
 VISION_ON_DEMAND_BY_DEFAULT = True
@@ -199,6 +220,21 @@ def with_history_tools(tools, req) -> list:
         return [*tools, *extra] if extra else tools
     except Exception:
         return tools
+
+def _component_exe(reference: str, cfg: dict) -> str:
+    try:
+        return engine_component.expand(reference, cfg)
+    except engine_component.EngineMissing as e:
+        print(f"[litor] {e}", file=sys.stderr, flush=True)
+        raise SystemExit(e.exit_code) from None
+
+def undeclared_tool_calls_setting(cfg: dict) -> str:
+    mode = cfg.get("undeclared_tool_calls")
+    if mode is None:
+        mode = os.environ.get("LITOR_UNDECLARED_TOOL_CALLS") or "text"
+    if mode not in ("text", "call"):
+        raise SystemExit(f"[litor] config \"undeclared_tool_calls\" must be \"text\" or \"call\", not {mode!r}")
+    return mode
 
 def tool_call_recovery_setting(cfg: dict) -> bool:
     recovery = cfg.get("tool_call_recovery", True)

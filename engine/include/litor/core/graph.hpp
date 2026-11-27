@@ -26,6 +26,7 @@ namespace litor::core
         ~CapturedGraph() { reset(); }
         CapturedGraph(const CapturedGraph &) = delete;
         CapturedGraph &operator=(const CapturedGraph &) = delete;
+        CapturedGraph(CapturedGraph &&o) noexcept { *this = std::move(o); }
         CapturedGraph &operator=(CapturedGraph &&o) noexcept;
 
         bool begin(void *stream, std::string &err);

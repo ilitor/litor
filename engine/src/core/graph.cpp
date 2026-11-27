@@ -155,6 +155,8 @@ namespace litor::core
         }
         if (!g.end(stream_, err))
             return false;
+
+        graphs_.emplace(k, std::move(g));
         ++captures_;
         return true;
     }

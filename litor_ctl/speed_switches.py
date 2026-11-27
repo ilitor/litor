@@ -53,6 +53,27 @@ BY_ID = {s.id: s for s in SWITCHES}
 _GFX12 = re.compile(r"^gfx120[01]$", re.IGNORECASE)
 _RADEON_9000 = re.compile(r"\b(?:RX\s*9\d{3}|AI\s*PRO\s*R97\d{2}|R97\d{2})\b", re.IGNORECASE)
 
+def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[Mapping[str, Any]] | None, backend: str | None = None) -> bool:
+    sw = BY_ID[switch] if isinstance(switch, str) else switch
+    from litor_ctl import retired
+    if retired.config_reason(cfg):
+        return False
+    if sw.only == "qwen-any":
+        return True
+    backend = (cfg or {}).get("backend") or backend
+    if sw.only == "qwen-gpu":
+
+        return not (cfg or {}).get("arch") and backend in ("cuda", "hip")
+    if sw.only == "qwen-cuda-12gb":
+
+        return not (cfg or {}).get("arch") and backend == "cuda" and _small_nvidia(gpus)
+    if sw.only == "qwen-radeon-9000":
+        return backend == "hip" and _radeon_9000(gpus)
+    if sw.only == "tail-skip":
+
+        return backend == "cuda" or (backend == "hip" and _radeon_9000(gpus))
+    return False
+
 def applicable(cfg: Mapping[str, Any] | None, gpus: Iterable[Mapping[str, Any]] | None, backend: str | None = None) -> list[Switch]:
     gpus = list(gpus or [])
     return [s for s in SWITCHES if applies(s, cfg, gpus, backend)]

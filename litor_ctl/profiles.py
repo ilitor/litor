@@ -15,6 +15,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 PROFILE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
+OVERRIDE_KEYS = frozenset({"host", "port", "parallel", "batch_groups", "max_queue", "queue_timeout", "offline",
+                           "batch_telemetry"})
+
 class ProfileError(ValueError):
 
     def __init__(self, message: str, exit_code: int = 2):
@@ -43,6 +46,45 @@ def _bytes(profile: dict) -> bytes:
 
 def _revision(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
+
+def read_run_config(path: Path) -> dict:
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ProfileError(f"cannot read run config ({type(exc).__name__})", 5) from None
+    if isinstance(cfg, dict):
+        from litor_ctl import cfg_paths
+        cfg = cfg_paths.resolve_config(cfg)[0]
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("args"), list) or not all(
+        isinstance(arg, str) for arg in cfg["args"]
+    ):
+        raise ProfileError("run config needs an args array of strings")
+    for key in ("exe", "tokenizer"):
+        if not isinstance(cfg.get(key), str) or not cfg[key]:
+            raise ProfileError(f"run config needs a nonempty {key} path")
+    return cfg
+
+def load(name: str) -> tuple[dict, str]:
+    path = _path(name)
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ProfileError("profile must be a regular file", 5)
+        from litor_ctl import private_files
+        data = private_files.read_bytes_repairing(path)
+        if len(data) > 1024 * 1024:
+            raise ProfileError("profile is larger than 1 MiB", 5)
+        value = json.loads(data.decode("utf-8-sig"))
+    except FileNotFoundError:
+        preset = _launch_preset_of(name)
+        if preset:
+            raise ProfileError(f"profile {name!r} is not saved. A `litor launch` preset is the profile {preset}; "
+                               "or make one with litor profile create.", 5) from None
+        raise ProfileError(f"profile {name!r} is not saved; use litor profile create", 5) from None
+    except (OSError, ValueError, UnicodeError) as exc:
+        if isinstance(exc, ProfileError):
+            raise
+        raise ProfileError(f"cannot read profile ({type(exc).__name__})", 5) from None
+    return validate_profile(value, expected_name=name), _revision(data)
 
 def _launch_preset_of(name: str) -> str | None:
     if name.startswith("launch-"):

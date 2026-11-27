@@ -2,6 +2,8 @@
 
 #include <cuda_runtime.h>
 
+#include "litor/core/dispatch_stats.hpp"
+
 #include <utility>
 
 namespace litor::kernels
@@ -61,6 +63,25 @@ namespace litor::kernels
                            Args &&...args)
     {
 #if !defined(__HIPCC__)
+
+        if (pdl_scope() && pdl_launch_ok((const void *)kernel, stream))
+        {
+            litor::dispatch::note("pdl: launch with a programmatic edge");
+            cudaLaunchConfig_t cfg = {};
+            cfg.gridDim = grid;
+            cfg.blockDim = block;
+            cfg.dynamicSmemBytes = smem;
+            cfg.stream = stream;
+            cudaLaunchAttribute attr[1];
+            attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr[0].val.programmaticStreamSerializationAllowed = 1;
+            cfg.attrs = attr;
+            cfg.numAttrs = 1;
+            (void)cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+            return;
+        }
+        if (pdl_scope())
+            litor::dispatch::note("pdl: ordinary launch inside a PDL window (kernel not sm_90 code, or a predecessor is not a kernel)");
 #endif
         kernel << < grid, block, smem, stream >>> (std::forward<Args>(args)...);
     }

@@ -70,6 +70,8 @@ namespace
 
         i32 *tok = nullptr, *picks = nullptr;
 
+        i32 *tok_host = nullptr, *guess = nullptr, *own = nullptr;
+
         double plain_ms = 0, win_ms[draft_max + 1] = {}, acc[draft_max] = {};
         double step_ms[draft_max + 1] = {};
 
@@ -145,6 +147,8 @@ namespace
         take(&d.corr, n);
         d.tok = device_zeros<i32>(1);
         d.picks = device_zeros<i32>(logit_rows);
+        d.tok_host = pinned<i32>(1), d.guess = pinned<i32>(logit_rows),
+        d.own = pinned<i32>(logit_rows);
 
         if (!g_feat)
             g_feat = device_zeros<float>((size_t)4 * max_window * n);
@@ -277,6 +281,9 @@ namespace
                           sampler(sampling{}, n_past + j), d.picks + (j - 1),
                           stream);
         }
+        cuda_ok(cudaMemcpyAsync(d.guess, d.picks, width * sizeof(i32),
+                                cudaMemcpyDeviceToHost, stream),
+                "guesses");
     }
 
     fn draft_width(drafter &d, int most) -> int

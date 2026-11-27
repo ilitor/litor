@@ -341,6 +341,67 @@ namespace litor
             throw std::runtime_error("GGUF: array nesting too deep");
         MetaValue v;
         v.type = t;
+        switch (t)
+        {
+        case MetaType::U8:
+            v.u = c.read<uint8_t>();
+            break;
+        case MetaType::I8:
+            v.u = (uint64_t)(int64_t)c.read<int8_t>();
+            break;
+        case MetaType::U16:
+            v.u = c.read<uint16_t>();
+            break;
+        case MetaType::I16:
+            v.u = (uint64_t)(int64_t)c.read<int16_t>();
+            break;
+        case MetaType::U32:
+            v.u = c.read<uint32_t>();
+            break;
+        case MetaType::I32:
+            v.u = (uint64_t)(int64_t)c.read<int32_t>();
+            break;
+        case MetaType::F32:
+        {
+            float x = c.read<float>();
+            v.f = x;
+            v.u = 0;
+            break;
+        }
+        case MetaType::BOOL:
+            v.u = c.read<uint8_t>() ? 1 : 0;
+            break;
+        case MetaType::STRING:
+            v.s = c.str();
+            break;
+        case MetaType::U64:
+            v.u = c.read<uint64_t>();
+            break;
+        case MetaType::I64:
+            v.u = (uint64_t)c.read<int64_t>();
+            break;
+        case MetaType::F64:
+            v.f = c.read<double>();
+            break;
+        case MetaType::ARRAY:
+        {
+            v.elem = (MetaType)c.read<uint32_t>();
+            v.count = c.read<uint64_t>();
+            if (v.count > (1u << 24))
+                throw std::runtime_error("GGUF: implausible array length");
+            const uint64_t cap = keep_all ? v.count : std::min<uint64_t>(v.count, 64);
+            v.items.reserve((size_t)cap);
+            for (uint64_t i = 0; i < v.count; ++i)
+            {
+                MetaValue e = read_value(c, v.elem, depth + 1, keep_all);
+                if (i < cap)
+                    v.items.push_back(std::move(e));
+            }
+            break;
+        }
+        default:
+            throw std::runtime_error("GGUF: unknown metadata value type");
+        }
         return v;
     }
 
@@ -446,9 +507,33 @@ namespace litor
                 throw std::runtime_error("GGUF: excessive metadata key count");
             if (n_tensors > (1ull << 20) || n_tensors > size_ / 24ull)
                 throw std::runtime_error("GGUF: excessive tensor count");
+
+            for (uint64_t i = 0; i < n_kv; ++i)
+            {
+                std::string key = c.str();
+                MetaType t = (MetaType)c.read<uint32_t>();
+                const bool keep_all = key.rfind("prism.", 0) == 0 || key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.token_type";
+                meta_.emplace(std::move(key), read_value(c, t, 0, keep_all));
+            }
             tensors_.reserve((size_t)n_tensors);
 
             std::set<std::string> names;
+            for (uint64_t i = 0; i < n_tensors; ++i)
+            {
+                TensorInfo t;
+                t.name = c.str();
+                if (!names.insert(t.name).second)
+                    throw std::runtime_error("GGUF: duplicate tensor name '" + t.name + "' in " + path_);
+                const uint32_t nd = c.read<uint32_t>();
+                if (nd == 0 || nd > 4)
+                    throw std::runtime_error("GGUF: bad n_dims for " + t.name);
+                t.shape.resize(nd);
+                for (uint32_t d = 0; d < nd; ++d)
+                    t.shape[d] = c.read<uint64_t>();
+                t.type = c.read<uint32_t>();
+                t.offset = c.read<uint64_t>();
+                tensors_.push_back(std::move(t));
+            }
             uint64_t align = 32;
             if (const MetaValue *a = get("general.alignment"))
                 if (a->u)

@@ -555,6 +555,8 @@ namespace lfm2
             parked_t p;
             p.tokens = held;
             p.live = capture(len);
+            for (size_t idx : keep)
+                p.marks.push_back(std::move(marks[idx]));
             marks.clear();
             p.kv.resize(kv);
             size_t at = 0;
@@ -569,6 +571,7 @@ namespace lfm2
             p.bytes = need;
             p.used = ++park_clock;
             park_bytes += need;
+            parked.push_back(std::move(p));
             std::fprintf(stderr,
                          "litor serve: conversation cache: parked %d tokens (%zu "
                          "MiB, %zu marks); parked=%zu bytes=%zu\n",
@@ -627,7 +630,9 @@ namespace lfm2
                         "lfm2 unpark");
                 at += full_b;
             }
+            held = std::move(p.tokens);
             restore(mark_i < 0 ? *p.live : *p.marks[mark_i]);
+            marks = std::move(p.marks);
             while (!marks.empty() && marks.back()->len > (int)held.size())
                 marks.pop_back();
             return best_len;
@@ -796,6 +801,7 @@ namespace lfm2
                 "cudaStreamCreate");
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        FILE *info_out = o.serve ? stderr : stdout;
         std::fflush(info_out);
 
         engine e{m, s, stream};

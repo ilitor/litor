@@ -85,6 +85,7 @@ namespace litor::core
         inline uint64_t meminfo_bytes(const char *key)
         {
 #if defined(__linux__)
+            std::FILE *f = std::fopen("/proc/meminfo", "r");
             if (f == nullptr)
                 return 0;
             const size_t n = std::strlen(key);
@@ -139,6 +140,10 @@ namespace litor::core
             if (o.advised_behind == 0 && after_call == 0)
                 return std::string();
             char buf[512];
+            std::snprintf(buf, sizeof buf,
+                          "the model files' cached pages were given back after the expert load: %.1f GiB asked back during the read, %.1f GiB "
+                          "by the call after it (%.0f ms); the file cache is %.1f GiB now (LITOR_NO_ARENA_CACHE_DROP=1 keeps it)",
+                          (double)o.advised_behind / gib, (double)after_call / gib, o.ms, (double)o.cached_after / gib);
             return std::string(buf);
         }
 

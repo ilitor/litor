@@ -32,6 +32,25 @@ class OfflineViolation(RuntimeError):
         self.url = url
         self.reason = reason
 
+def check_url(url: str, *, offline: bool) -> Decision:
+    if not offline:
+        return Decision(True, "not offline")
+    if not url:
+        return Decision(False, "no URL")
+    parsed = urlparse(str(url))
+    scheme = (parsed.scheme or "").lower()
+    if scheme in LOCAL_SCHEMES:
+        return Decision(True, f"the {scheme} scheme is local")
+    if scheme in ("", "http", "https"):
+        host = (parsed.hostname or "").lower()
+        if scheme == "" and not host:
+
+            return Decision(True, "a local path, not a URL")
+        if host in LOCAL_HOSTS:
+            return Decision(True, f"{host} is this machine")
+        return Decision(False, f"{scheme or 'http'} to {host or 'an unnamed host'} would leave this machine")
+    return Decision(False, f"the {scheme} scheme is not local")
+
 def child_environment(*, offline: bool, base: Mapping[str, str] | None = None) -> dict[str, str]:
     env = dict(base if base is not None else os.environ)
     if offline:

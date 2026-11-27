@@ -29,6 +29,17 @@ namespace litor
         if (n < 1 || no < 1 || no > n)
             return {any};
         std::vector<std::string> out;
+        for (int i = 1; i <= n; ++i)
+        {
+            char num[8];
+            std::snprintf(num, sizeof num, "%05d", i);
+            std::string p = any;
+            p.replace(at - 5, 5, num);
+            if (!std::ifstream(p, std::ios::binary))
+                throw std::runtime_error("missing model shard " + p + " (shard " + std::to_string(i) + " of " +
+                                         std::to_string(n) + "; is the download complete?)");
+            out.push_back(std::move(p));
+        }
         return out;
     }
 

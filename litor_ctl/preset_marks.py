@@ -16,6 +16,10 @@ IDENTITY_KEYS = ("version", "build_id", "manifest_sha256", "backend", "platform"
 def marks_path(base: Path | None = None) -> Path:
     return (base or paths.state_base()) / "tuning" / "recheck.json"
 
+def identity_of(component, manifest_sha256: str) -> dict:
+    return {"version": component.version, "build_id": component.build_id, "manifest_sha256": manifest_sha256,
+            "backend": component.backend, "platform": component.platform, "variant": component.variant}
+
 def _read(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))

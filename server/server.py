@@ -326,6 +326,19 @@ from server.frontend import JsonOutputParser
 from server.responses import ResponsesError, error_body as responses_error_body
 from server import images as images_api
 
+def popen(what: str, args: list, role: str = "engine", **kw):
+    if os.name == "nt":
+        kw.setdefault("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        return lifeline.popen(args, role, **kw)
+    except OSError as e:
+        if getattr(e, "winerror", None) in (4551, 1260):
+            raise OSError(f"Windows blocked {what} ({args[0]}): Smart App Control, or an application-control policy, does "
+                          "not let a program that is not signed run. Turn Smart App Control off (Windows Security > App "
+                          "& browser control > Smart App Control settings), or - for the image encoder only - run setup "
+                          "with --vision no (see docs/TROUBLESHOOTING.md)") from e
+        raise
+
 ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
 
 def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
@@ -406,6 +419,17 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     return ["--tail-role-token", str(role[0])]
 
 _CARD_CLASS: list = []
+
+def drafting_card_class() -> str:
+    if not _CARD_CLASS:
+        archs: list[str] = []
+        try:
+            from litor_ctl import engine_component
+            archs = list(engine_component.cuda_archs_present()) + list(engine_component.hip_archs_present())
+        except Exception:
+            pass
+        _CARD_CLASS.append(drafting.card_class(archs))
+    return _CARD_CLASS[0]
 
 def drafting_vram_mib(cfg: dict, backend: str | None, archs) -> float | None:
     try:
@@ -491,6 +515,25 @@ def _last_user_text(messages: list[dict]) -> str:
     return got[0] if got else ""
 
 
+_TOOL_TAG_PREFIXES = (
+    ("<tool_call", ("</tool_call>",)),
+    ("<tool-call", ("</tool-call>", "</tool_call>")),
+    ("<toolcall", ("</toolcall>", "</tool_call>")),
+    ("<function_calls", ("</function_calls>",)),
+    ("<function=", ("</function>", "</tool_call>")),
+    ("<invoke ", ("</invoke>", "</function_calls>")),
+)
+_TOOL_BLOCK_RE = re.compile(
+    r"<tool[_-]?call\b[^>]*>[\s\S]*?(?:</tool[_-]?call>|$)"
+    r"|<function_calls\b[^>]*>[\s\S]*?(?:</function_calls>|$)"
+    r"|<function\s*=[\s\S]*?(?:</function>|$)",
+    re.I,
+)
+_TOOL_XML_CALL_RE = re.compile(
+    r"<tool[_-]?call\b[^>]*>([\s\S]*?)(?:</tool[_-]?call>|$)"
+    r"|(<function\s*=\s*[A-Za-z0-9_.-]+\s*>[\s\S]*?(?:</function>|$))",
+    re.I,
+)
 _TOOL_OPEN_NAME_RE = re.compile(r"<\s*(?:function|parameter)\s*=\s*([A-Za-z0-9_.-]+)\s*>", re.I)
 _TOOL_PARAM_RE = re.compile(
     r"<\s*parameter(?:\s*=\s*([A-Za-z0-9_.-]+)|\s+name\s*=\s*\"([^\"]+)\")\s*>([\s\S]*?)</\s*parameter\s*>",
@@ -626,6 +669,25 @@ def host_names_for(bind_host: str, allowed_hosts=(), trusted_origins=()) -> set[
 VISION_ON_DEMAND_AMD_BY_DEFAULT = False
 
 VISION_NO_RESERVE_BY_DEFAULT = True
+
+def vision_on_demand_by_default(cfg: dict) -> bool:
+    vis = cfg.get("vision")
+    if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
+        return False
+    if vis.get("cuda_device") is not None or sys.platform == "darwin":
+        return False
+    backend = cfg.get("backend")
+    if backend not in (None, "cuda", "hip"):
+        return False
+    args = [str(a) for a in (cfg.get("args") or [])]
+    if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
+        return False
+    name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()
+    if backend == "hip":
+        return VISION_ON_DEMAND_AMD_BY_DEFAULT and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe") and bool(vis.get("cpu_exe"))
+    if vision_reader.shared_memory_nvidia_host():
+        return False
+    return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
 
 if __name__ == "__main__":
     sys.exit(main())

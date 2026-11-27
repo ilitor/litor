@@ -35,6 +35,63 @@ def template_kwargs(kwargs: dict) -> dict:
 def stop_ids(tok) -> set[int]:
     return {tok.ids[EOS]}
 
+class InklingDetokenizer:
+
+    def __init__(self, tok, thinking: bool):
+        self.text = Detokenizer(tok)
+        self.marks = {tok.ids[name]: name for name in (MODEL, THINKING, TEXT, INVOKE, END) if name in tok.ids}
+        self.control = set(tok.special_tokens.values())
+        self.thinking = thinking
+        self.state = "idle"
+        self.held = ""
+        self.answered = False
+
+    def pending(self) -> bool:
+        return self.text.pending()
+
+    def _close(self) -> str:
+        if not self.thinking:
+            return ""
+        self.thinking = False
+        return THINK_END
+
+    def _call(self) -> str:
+        try:
+            call = json.loads(self.held)
+            body = json.dumps({"name": call["name"], "arguments": call.get("args", call.get("arguments", {}))},
+                              ensure_ascii=False)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            body = self.held
+        return f"{CALL_START}\n{body}\n{CALL_END}"
+
+    def push(self, t: int) -> str:
+        mark = self.marks.get(t)
+        if mark is None:
+            if t in self.control:
+                return ""
+            piece = self.text.push(t)
+            if self.state == "invoke":
+                self.held += piece
+                return ""
+            return piece if self.state in ("thinking", "text", "idle") else ""
+        if mark == MODEL:
+            self.state = "header"
+            return ""
+        if mark == THINKING:
+            self.state = "thinking" if self.thinking else "skip"
+            return ""
+        if mark == TEXT:
+            self.state = "text"
+            lead, self.answered = ("\n\n" if self.answered else ""), True
+            return self._close() + lead
+        if mark == INVOKE:
+            self.state, self.held = "invoke", ""
+            return self._close()
+        state, self.state = self.state, "idle"
+        if state == "thinking":
+            return self._close()
+        return self._call() if state == "invoke" else ""
+
 def canonical_prefix_hash(ids: list[int] | tuple[int, ...], image_pad_id: int | None = None) -> bytes:
     if image_pad_id is not None and image_pad_id in ids:
         collapsed = []

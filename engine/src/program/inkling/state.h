@@ -9,6 +9,7 @@ namespace
     {
         ink_expert_layer dev;
         const experts_t *gu = nullptr, *down = nullptr;
+        u8 *arena = nullptr, *staged = nullptr;
 
         const u8 *staged_dev = nullptr;
 
@@ -75,6 +76,12 @@ namespace
                 cudaFreeHost(host);
                 return false;
             }
+            staged = static_cast<u8 *>(host);
+            for (size_t e = 0; e < n_expert; ++e)
+                cuda_ok(cudaMemcpy(staged + e * stride,
+                                   arena + (size_t)slot_of[e] * stride, stride,
+                                   cudaMemcpyDeviceToHost),
+                        "stage an expert");
             staged_dev = static_cast<const u8 *>(seen);
             return true;
         }
@@ -234,6 +241,30 @@ namespace
             warm(ids, n, n_tok);
             const u64 before = uploads;
             seen.assign(slot_of.size(), 0);
+            for (size_t i = 0; i < n; ++i)
+            {
+                const i32 e = ids[i];
+                if (slot_of[e] >= 0 || seen[e])
+                    continue;
+                seen[e] = 1;
+                int at = 0;
+                for (int k = 1; k < cap && held[at] >= 0; ++k)
+                    if (held[k] < 0 || heat[held[k]] < heat[held[at]])
+                        at = k;
+                if (held[at] >= 0)
+                {
+                    if (heat[e] < heat[held[at]] + margin)
+                        continue;
+                    slot_of[held[at]] = -1;
+                }
+                cuda_ok(cudaMemcpyAsync(arena + (size_t)at * stride,
+                                        staged + (size_t)e * stride, stride,
+                                        cudaMemcpyHostToDevice, stream),
+                        "upload an expert");
+                held[at] = e;
+                slot_of[e] = at;
+                ++uploads;
+            }
             if (uploads != before)
                 send_slots(stream);
         }
@@ -754,6 +785,138 @@ namespace
         spread(false);
         cudaStream_t stage_s = nullptr;
         cuda_ok(cudaStreamCreate(&stage_s), "stage stream");
+        for (int l = 0; l < hp.n_layer; ++l)
+        {
+            const layer_t &lay = m.layers[l];
+            residents_t &r = s.residents[l];
+            const bool in_core =
+                hp.n_core() && l >= hp.core_start && l < hp.core_end;
+            const int lay_floor = in_core ? core_floor : outer_floor;
+
+            if (s.elastic)
+            {
+                r.map.reserve(r.stride * (size_t)hp.n_expert, arena_chunk);
+                const size_t bytes = r.stride * (size_t)r.cap,
+                             floor_bytes = r.stride * (size_t)lay_floor;
+                if (!r.map.resize(r.cap == hp.n_expert
+                                      ? bytes
+                                      : std::max(bytes / r.map.chunk * r.map.chunk,
+                                                 floor_bytes)))
+                    throw std::runtime_error("no VRAM for the expert cache");
+                r.cap =
+                    (int)std::min<size_t>(hp.n_expert, r.map.mapped / r.stride);
+                r.arena = r.map.base;
+            }
+            else
+            {
+                void *arena = nullptr;
+                cuda_ok(cudaMalloc(&arena, r.stride * (size_t)r.cap),
+                        "cudaMalloc the expert cache");
+                r.arena = static_cast<u8 *>(arena);
+            }
+
+            if (!s.expert_raw)
+            {
+                size_t most = 0;
+                for (const residents_t &o : s.residents)
+                    most = std::max(most, o.raw_stride);
+                cuda_ok(cudaMalloc(&s.expert_raw, most),
+                        "cudaMalloc the expert upload buffer");
+            }
+            r.raw = s.expert_raw;
+            r.gu = &lay.gate_up;
+            r.down = &lay.down;
+            r.slot = device_zeros<i64>(hp.n_expert);
+            r.slot_host = pinned<i64>((size_t)slot_turns * hp.n_expert);
+            void *host = nullptr;
+            const size_t staged_bytes = r.stride * (size_t)hp.n_expert;
+            const bool partial = r.cap < hp.n_expert;
+
+            if (partial && g_in_place && cudaHostAlloc(&host, staged_bytes, cudaHostAllocMapped) == cudaSuccess)
+            {
+                void *seen = nullptr;
+                if (cudaHostGetDevicePointer(&seen, host, 0) == cudaSuccess)
+                    r.staged_dev = static_cast<const u8 *>(seen);
+            }
+            if (!r.staged_dev)
+                cudaGetLastError();
+            if (partial && (host || cudaHostAlloc(&host, staged_bytes, cudaHostAllocDefault) == cudaSuccess))
+            {
+                r.staged = static_cast<u8 *>(host);
+                for (size_t e = 0; e < (size_t)hp.n_expert; ++e)
+                {
+                    u8 *slot_dst = r.arena + (e % (size_t)r.cap) * r.stride;
+                    cuda_ok(cudaMemcpyAsync(r.raw,
+                                            lay.gate_up.data + e * lay.gate_up.bytes,
+                                            lay.gate_up.bytes,
+                                            cudaMemcpyHostToDevice, stage_s),
+                            "stage an expert");
+                    cuda_ok(cudaMemcpyAsync(r.raw + r.raw_down_at,
+                                            lay.down.data + e * lay.down.bytes,
+                                            lay.down.bytes,
+                                            cudaMemcpyHostToDevice, stage_s),
+                            "stage an expert");
+                    if (r.q8_as_nvfp4_gu)
+                        ink_expert_repack_q8_nvfp4(r.raw, slot_dst,
+                                                   lay.gate_up.n_in,
+                                                   lay.gate_up.n_out, true, 256.0f,
+                                                   stage_s);
+                    else
+                        ink_expert_repack(lay.gate_up.type, r.raw, slot_dst,
+                                          lay.gate_up.n_in, lay.gate_up.n_out, true,
+                                          stage_s);
+                    if (r.q8_as_nvfp4_d)
+                        ink_expert_repack_q8_nvfp4(r.raw + r.raw_down_at,
+                                                   slot_dst + r.dev.down_at,
+                                                   lay.down.n_in, lay.down.n_out,
+                                                   false, 256.0f, stage_s);
+                    else
+                        ink_expert_repack(lay.down.type, r.raw + r.raw_down_at,
+                                          slot_dst + r.dev.down_at, lay.down.n_in,
+                                          lay.down.n_out, false, stage_s);
+                    cuda_ok(cudaMemcpyAsync(r.staged + e * r.stride, slot_dst,
+                                            r.stride, cudaMemcpyDeviceToHost,
+                                            stage_s),
+                            "stage an expert");
+                }
+                cuda_ok(cudaStreamSynchronize(stage_s), "stage layer");
+            }
+            else
+            {
+                cudaGetLastError();
+            }
+            std::vector<float> s_gu = lay.gate_up.scale, s_d = lay.down.scale;
+            if (r.q8_as_nvfp4_gu)
+                for (float &v : s_gu)
+                    v *= (1.0f / 256.0f);
+            if (r.q8_as_nvfp4_d)
+                for (float &v : s_d)
+                    v *= (1.0f / 256.0f);
+            float *scales = device_zeros<float>(2 * (size_t)hp.n_expert);
+            cuda_ok(cudaMemcpy(scales, s_gu.data(), hp.n_expert * sizeof(float),
+                               cudaMemcpyHostToDevice),
+                    "scales");
+            cuda_ok(cudaMemcpy(scales + hp.n_expert, s_d.data(),
+                               hp.n_expert * sizeof(float), cudaMemcpyHostToDevice),
+                    "scales");
+            r.dev.type_gu = r.q8_as_nvfp4_gu ? 40 : lay.gate_up.type;
+            r.dev.type_d = r.q8_as_nvfp4_d ? 40 : lay.down.type;
+            r.dev.n_embd = hp.n_embd;
+            r.dev.n_ff = hp.n_ff;
+
+            r.dev.arena = nullptr;
+            r.dev.slot = r.slot;
+            r.dev.scale_gu = scales;
+            r.dev.scale_d = scales + hp.n_expert;
+            r.slot_of.assign(hp.n_expert, -1);
+            r.heat.assign(hp.n_expert, 0.0f);
+            r.held.assign(r.cap, -1);
+            r.used.assign(r.cap, 0);
+            r.lent.assign(r.cap, 0);
+            r.spares = s.spares_dev + l;
+            r.send_slots(nullptr);
+            s.in_place = s.in_place || r.staged_dev;
+        }
         cudaStreamDestroy(stage_s);
         cuda_ok(cudaDeviceSynchronize(), "the slot tables");
         size_t actual_spent = 0;
@@ -786,6 +949,55 @@ namespace
                 cudaEventCreateWithFlags(&done[b], cudaEventDisableTiming);
         std::vector<i32> all(m.hp.n_expert);
         std::iota(all.begin(), all.end(), 0);
+        for (residents_t &r : s.residents)
+        {
+            if (r.cap < m.hp.n_expert || r.full)
+                continue;
+            if (fast_pin && !r.staged)
+            {
+                for (int e = 0; e < m.hp.n_expert; ++e)
+                {
+                    const int b = e & 1;
+                    if (e >= 2)
+                        cudaEventSynchronize(done[b]);
+                    std::memcpy(pin_raw[b], r.gu->data + (size_t)e * r.gu->bytes,
+                                r.gu->bytes);
+                    std::memcpy(pin_raw[b] + r.raw_down_at,
+                                r.down->data + (size_t)e * r.down->bytes,
+                                r.down->bytes);
+                    cuda_ok(cudaMemcpyAsync(dev_raw[b], pin_raw[b], r.raw_stride,
+                                            cudaMemcpyHostToDevice, stream),
+                            "preload an expert");
+                    u8 *dst = r.arena + (size_t)e * r.stride;
+                    if (r.q8_as_nvfp4_gu)
+                        ink_expert_repack_q8_nvfp4(dev_raw[b], dst, r.gu->n_in,
+                                                   r.gu->n_out, true, 256.0f,
+                                                   stream);
+                    else
+                        ink_expert_repack(r.gu->type, dev_raw[b], dst, r.gu->n_in,
+                                          r.gu->n_out, true, stream);
+                    if (r.q8_as_nvfp4_d)
+                        ink_expert_repack_q8_nvfp4(dev_raw[b] + r.raw_down_at,
+                                                   dst + r.dev.down_at,
+                                                   r.down->n_in, r.down->n_out,
+                                                   false, 256.0f, stream);
+                    else
+                        ink_expert_repack(r.down->type, dev_raw[b] + r.raw_down_at,
+                                          dst + r.dev.down_at, r.down->n_in,
+                                          r.down->n_out, false, stream);
+                    cudaEventRecord(done[b], stream);
+                    r.held[e] = e;
+                    r.slot_of[e] = e;
+                }
+                r.send_slots(stream);
+            }
+            else
+            {
+                r.ensure(all, ++s.clock, stream);
+            }
+            r.uploads = r.picks = r.cold = 0;
+            r.full = true;
+        }
         cuda_ok(cudaStreamSynchronize(stream), "preload the experts");
         for (int b = 0; b < 2; ++b)
         {

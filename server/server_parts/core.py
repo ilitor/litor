@@ -145,6 +145,17 @@ def _line_start(s: str, i: int) -> bool:
     head = s[:i].rstrip(" \t")
     return not head or head.endswith("\n")
 
+def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None) -> str:
+    what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
+            "cut_off": "it was cut off before its end",
+            "unreadable": "it is not in a form that can be read"}[reason]
+    listed = ", ".join(declared[:40]) + (f" and {len(declared) - 40} more" if len(declared) > 40 else "")
+    hint = f" Did you mean `{near}`?" if near else ""
+    return (f"[Litor server] Your last reply ended with a tool call that was not run: {what}.{hint} The tools you can "
+            f"call are: {listed}. Write the call again in this form, with a tool from that list:\n"
+            f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
+            "or answer in plain text if no tool is needed.")
+
 def carry_leg(carry: dict, leg: dict) -> None:
     for key in ("decode_ms", "generated"):
         previous, value = carry.get(key, 0), leg.get(key)

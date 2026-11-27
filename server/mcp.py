@@ -87,6 +87,32 @@ def result_text(result: dict) -> str:
 def _clean(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", str(name)) or "x"
 
+def servers_from(block, where: str) -> dict[str, dict]:
+    if block is None:
+        return {}
+    if not isinstance(block, dict):
+        raise SystemExit(f"[litor] {where}: the MCP servers must be an object {{\"name\": {{...}}}}")
+    return {str(n): _check_server(n, c, where) for n, c in block.items()
+            if not (isinstance(c, dict) and c.get("disabled") is True)}
+
+def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | None:
+    servers = {}
+    servers.update(servers_from(cfg.get("mcp_servers"), "config mcp_servers"))
+    servers.update(servers_from(cfg.get("mcpServers"), "config mcpServers"))
+    if mcp_config_path:
+        try:
+            with open(mcp_config_path, encoding="utf-8-sig") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"[litor] --mcp-config {mcp_config_path}: {e}") from None
+        block = data.get("mcpServers", data.get("mcp_servers")) if isinstance(data, dict) else None
+        if block is None:
+            raise SystemExit(f"[litor] --mcp-config {mcp_config_path}: expected {{\"mcpServers\": {{...}}}}")
+        servers.update(servers_from(block, f"--mcp-config {mcp_config_path}"))
+    if not servers:
+        return None
+    return McpHub(servers, settings_from(cfg))
+
 if __name__ == "__main__":
     hub = hub_from_config(json.load(open(sys.argv[1], encoding="utf-8-sig")) if len(sys.argv) > 1 else {},
                           sys.argv[2] if len(sys.argv) > 2 else None)

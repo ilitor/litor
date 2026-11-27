@@ -78,6 +78,28 @@ def terminate() -> bool:
 
 CREATE_SUSPENDED = 0x00000004
 
+def start_contained(args, **kw):
+    if os.name != "nt":
+        return subprocess.Popen(args, **kw)
+
+    kw["creationflags"] = kw.get("creationflags", 0) | CREATE_SUSPENDED
+    proc = subprocess.Popen(args, **kw)
+    real = isinstance(proc, _REAL_POPEN)
+    try:
+        contain(proc)
+    except BaseException:
+        if real:
+            _end(proc)
+        raise
+    pid = getattr(proc, "pid", None)
+    resumed = isinstance(pid, int) and pid > 0 and _resume(pid)
+    if real and not resumed:
+        _end(proc)
+        program = args[0] if args else "?"
+        raise OSError(f"Windows started {program} but did not let it run, so Litor stopped it. "
+                      "Start it again; if this keeps happening, restart the computer.")
+    return proc
+
 def _end(proc) -> None:
     try:
         proc.kill()

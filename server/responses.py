@@ -26,6 +26,35 @@ class ResponsesError(ValueError):
 def error_body(message, kind="invalid_request_error", param=None, code=None) -> dict:
     return {"error": {"message": message, "type": kind, "param": param, "code": code}}
 
+def _content(content, param):
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise ResponsesError("expected a string or an array of content parts", param)
+    parts = []
+    for j, part in enumerate(content):
+        if isinstance(part, str):
+            parts.append({"type": "text", "text": part})
+            continue
+        if not isinstance(part, dict):
+            raise ResponsesError("expected a content part object", f"{param}[{j}]")
+        kind = part.get("type")
+        if kind in ("input_text", "output_text", "text", "summary_text", "reasoning_text"):
+            parts.append({"type": "text", "text": part.get("text") or ""})
+        elif kind == "refusal":
+            parts.append({"type": "text", "text": part.get("refusal") or ""})
+        elif kind in ("input_image", "image_url"):
+            if not part.get("image_url"):
+                raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
+                                     "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
+            parts.append({"type": "input_image", "image_url": part["image_url"]})
+        else:
+            raise ResponsesError(f"content parts of type {kind!r} are not supported (text and images are)",
+                                 f"{param}[{j}].type", "unsupported_parameter")
+    return _parts_of(parts)
+
 def _tool_output(item, param):
     out = item.get("output")
     if isinstance(out, dict):
@@ -34,6 +63,29 @@ def _tool_output(item, param):
 
 _FOREIGN_CIPHERTEXT = re.compile(r"gAAAAA[A-Za-z0-9_\-]{60,}={0,2}")
 _UNREADABLE_PAYLOAD = "[this part was encrypted by another server and cannot be read here]"
+
+def _agent_message(item, param) -> str:
+    raw = item.get("content")
+    parts = [{"type": "input_text", "text": raw}] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+    texts = []
+    for j, part in enumerate(parts):
+        if not isinstance(part, dict):
+            raise ResponsesError("expected a content part object", f"{param}.content[{j}]")
+        kind = part.get("type")
+        if kind in ("input_text", "output_text", "text"):
+            text = part.get("text")
+            texts.append(text if isinstance(text, str) else "")
+        elif kind == "encrypted_content":
+            texts.append(_agent_payload(part.get("encrypted_content")))
+        else:
+            raise ResponsesError(f"agent_message parts of type {kind!r} are not supported (text and encrypted_content are)",
+                                 f"{param}.content[{j}].type", "unsupported_parameter")
+    body = "".join(texts)
+    if body.startswith("Message Type:"):
+        return body
+    author = item.get("author") if isinstance(item.get("author"), str) and item.get("author") else "another agent"
+    recipient = item.get("recipient") if isinstance(item.get("recipient"), str) and item.get("recipient") else "this agent"
+    return f"Message from {author} to {recipient}:\n{body}"
 
 def _declare(tool, param, tools, names, namespace=None, ns_description=""):
     kind = tool.get("type")
@@ -54,6 +106,34 @@ def _declare(tool, param, tools, names, namespace=None, ns_description=""):
                   "required": ["input"]}
     tools.append({"name": flat, "description": description, "parameters": params})
     names[flat] = (namespace, name, kind)
+
+def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
+    for i, tool in enumerate(given):
+        param = f"{prefix}[{i}]"
+        if not isinstance(tool, dict):
+            raise ResponsesError("expected a tool object", param)
+        kind = tool.get("type")
+        if kind in ("function", "custom"):
+            _declare(tool, param, tools, names)
+        elif kind == "namespace":
+            ns_description = tool.get("description") or ""
+            if ns_descriptions is not None:
+                if ns_description:
+                    ns_descriptions.setdefault(tool.get("name"), ns_description)
+                ns_description = ""
+            for j, member in enumerate(tool.get("tools") or []):
+                if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
+                    raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
+                _declare({"type": "function", **member}, f"{param}.tools[{j}]", tools, names, tool.get("name"),
+                         ns_description)
+        elif kind == "tool_search" and tool.get("execution") == "client":
+
+            if CLIENT_TOOL_SEARCH not in names:
+                _declare(tool, param, tools, names)
+        elif kind in HOSTED_TOOLS or isinstance(kind, str):
+            skipped.append(kind)
+        else:
+            raise ResponsesError("a tool needs a type", param + ".type")
 
 def request_tools(req: dict):
     tools, names, skipped = [], {}, []

@@ -70,6 +70,12 @@ def engine_order(roles: dict[int, str], speeds: dict[int, float] | None = None) 
     helpers = sorted([i for i, r in roles.items() if r == "helper"], key=lambda i: (sp.get(i, 0.0), i))
     return helpers + sorted(i for i, r in roles.items() if r == "main")
 
+def visible_cards(cards: list[dict], vendor: str | None, environ: dict | None = None, keep: set[int] | frozenset[int] = frozenset()) -> list[dict]:
+    vis = env_visible([_idx(c) for c in cards], vendor, environ, alike=len({(str(c.get("name")), rnd_(_mem(c))) for c in cards}) <= 1)
+    if vis is None:
+        return list(cards)
+    return [c for c in cards if _idx(c) in vis or _idx(c) in keep]
+
 def add_speeds(gpus: list[dict]) -> None:
     nv = [g for g in gpus if str(g.get("vendor")) == "nvidia"]
     if not nv:
