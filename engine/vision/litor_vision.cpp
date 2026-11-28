@@ -135,6 +135,34 @@ int main(int argc, char **argv)
                  gpu ? "GPU" : "CPU", n_embd, max_tokens > 0 ? max_tokens : 4096);
     std::printf("READY %d mtmd\n", n_embd);
     std::fflush(stdout);
+    for (std::string line; std::getline(std::cin, line);)
+    {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+            line.pop_back();
+        if (line == "QUIT")
+            break;
+        if (line.rfind("ENC ", 0) != 0)
+        {
+            std::printf("ERR expected: ENC <image> <output>\n");
+            std::fflush(stdout);
+            continue;
+        }
+        const size_t cut = line.find(' ', 4);
+        if (cut == std::string::npos || cut + 1 >= line.size())
+        {
+            std::printf("ERR expected: ENC <image> <output>\n");
+            std::fflush(stdout);
+            continue;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const Encoded r = encode(ctx, line.substr(4, cut - 4), line.substr(cut + 1), n_embd);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (r.error.empty())
+            std::printf("OK %zu %zu %zu %.0f\n", r.n, r.nx, r.ny, ms);
+        else
+            std::printf("ERR %s\n", r.error.c_str());
+        std::fflush(stdout);
+    }
     mtmd_free(ctx);
     if (text)
         llama_model_free(text);

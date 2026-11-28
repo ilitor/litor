@@ -41,6 +41,29 @@ def replicas_for(n_cards: int, arena_gb: float, ram_gb: float, shared: bool) -> 
         k = int((ram_gb - HEADROOM_GB) // (arena_gb + PER_REPLICA_GB))
     return max(0, min(n_cards, k))
 
+def applies(cards: list[dict], cfg: dict, ram_gb: float, *, platform: str | None = None, environ=None) -> tuple[bool, str]:
+    if not requested(cfg, environ):
+        return False, ""
+    args = [str(a) for a in cfg.get("args") or []]
+    if cfg.get("replicas") or "--peer-device" in args:
+        return False, "replica profile: the config already names replicas, a peer device or another model family"
+    if str(cfg.get("layer_split") or "auto") != "auto" or "--layer-split" in args:
+        return False, "replica profile: you chose a layer split; kept"
+    if len(cards) < MIN_REPLICAS:
+        return False, "replica profile: needs two or more GPUs"
+    q = quant_of(cfg)
+    if q is None:
+        return False, "replica profile: measured only for Qwen3.8-Flash-Next IQ3_S, IQ3_XXS and Q2_0"
+    if any(float(c.get("vram_gb") or 0.0) < MIN_CARD_GB for c in cards):
+        return False, f"replica profile: a card has under {MIN_CARD_GB:.0f} GB of VRAM (measured on 32 GB cards)"
+    shared = shared_arena_possible(platform)
+    k = replicas_for(len(cards), ARENA_GB[q], ram_gb, shared)
+    if k < MIN_REPLICAS:
+        need = HEADROOM_GB + ARENA_GB[q] + MIN_REPLICAS * PER_REPLICA_GB if shared else HEADROOM_GB + MIN_REPLICAS * (ARENA_GB[q] + PER_REPLICA_GB)
+        return False, (f"replica profile: {ram_gb:.0f} GB of RAM; two engines need about {need:.0f} GB"
+                       f"{'' if shared else ' (this OS cannot share the experts between engines)'}; the layer split stays")
+    return True, ""
+
 def apply(cards: list[dict], cfg: dict, ram_gb: float, *, parallel_given: bool = False, platform: str | None = None,
           environ=None) -> list[str]:
     ok, why = applies(cards, cfg, ram_gb, platform=platform, environ=environ)

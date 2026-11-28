@@ -5,6 +5,8 @@ import datetime as dt
 import json
 import logging
 import re
+from dataclasses import dataclass, field
+
 from litor_ctl import netpolicy, shape_engine, signing, transfer
 SCHEMA_VERSION = 1
 FEED_NAME = "litor-feed.json"
@@ -33,6 +35,18 @@ class FeedDowngrade(FeedError):
 
     sequence: int | None = None
     accepted: int | None = None
+
+def version_key(value: str) -> tuple[int, ...]:
+    if not isinstance(value, str) or not _VERSION.fullmatch(value):
+        raise FeedError(f"{value!r} is not a version number (expected like 0.1.46 or 0.1.46.1)")
+    parts = [int(p) for p in value.split(".")]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+def app_version_key(value: str) -> tuple[int, ...]:
+    base, dash, pre = str(value).partition("-")
+    if dash and not re.fullmatch(r"[0-9A-Za-z.]+", pre):
+        raise FeedError(f"{value!r} is not a version number (expected like 0.2.0 or 0.2.0-beta)")
+    return version_key(base) + (0 if dash else 1,)
 
 def _need(obj: dict, key: str, kind, where: str):
     value = obj.get(key)
@@ -352,6 +366,80 @@ def gfx_covers(archs, present: list[str]) -> bool:
         return True
     return any(a in present for a in archs)
 
+def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
+    from litor_ctl import engine_component as ec
+    reasons = []
+    if pkg.platform != hardware["platform"]:
+        reasons.append(f"{pkg.label} is for {pkg.platform}, this PC is {hardware['platform']}")
+        return reasons
+    wanted = hardware.get("backend") or "cpu"
+    if pkg.backend != wanted:
+        reasons.append(f"{pkg.label} is a {pkg.backend} engine, this PC needs {wanted}")
+        return reasons
+    runtime = hardware.get("runtime")
+    if pkg.min_runtime and runtime and ec._version_key(runtime) < ec._version_key(pkg.min_runtime):
+        reasons.append(f"{pkg.label} needs control {pkg.min_runtime} or newer, this is {runtime}")
+    cuda_archs = tuple(a for a in pkg.archs if a.startswith(("sm_", "compute_")))
+    if pkg.backend == "cuda" and cuda_archs and hardware.get("cuda_archs") and not ec.arch_covers(cuda_archs, hardware["cuda_archs"]):
+        reasons.append(f"{pkg.label} has code for {', '.join(cuda_archs)}, this PC's GPU is {', '.join(hardware['cuda_archs'])}")
+    if pkg.backend == "hip" and not gfx_covers(pkg.archs, hardware.get("gfx") or []):
+        reasons.append(f"{pkg.label} has code for {', '.join(pkg.archs)}, this PC's GPU is {', '.join(hardware['gfx'])}")
+    need, have = pkg.min_driver.get("nvidia"), hardware.get("nvidia_driver")
+    if pkg.backend == "cuda" and need and have and ec._version_key(have) < ec._version_key(need):
+        reasons.append(f"{pkg.label} needs NVIDIA driver {need} or newer, this PC has {have}")
+    return reasons
+
+def select_engine(packages, hardware: dict) -> tuple[EnginePackage | None, list[str]]:
+    from litor_ctl import engine_component as ec
+    fitting, reasons = [], []
+    for pkg in packages:
+        why = engine_fit_reasons(pkg, hardware)
+        if why:
+            reasons.extend(why)
+        else:
+            fitting.append(pkg)
+    if not fitting:
+        return None, reasons
+    fitting = _settle_hip_variants(fitting, hardware, reasons)
+    if not fitting:
+        return None, reasons
+    best = max(fitting, key=lambda p: (version_key(p.version), ec._version_key(p.min_driver.get("nvidia", "0")),
+                                       ec.hip_preference(p.archs) if p.backend == "hip" else 1,
+                                       ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else False))
+    kept = str(hardware.get("installed_variant") or "")
+    if best.backend == "cuda" and kept and best.variant != kept:
+
+        same = [p for p in fitting if p.backend == "cuda" and p.variant == kept and version_key(p.version) == version_key(best.version)]
+        if same:
+            reasons.append(f"the installed {kept} build is kept; {best.variant} would also fit another card in this PC")
+            best = same[0]
+    return best, reasons
+
 def _hip_variants(fitting) -> set[str]:
     return {p.variant for p in fitting if p.backend == "hip"}
 
+def _settle_hip_variants(fitting: list, hardware: dict, reasons: list[str]) -> list:
+    if hardware.get("backend") != "hip" or hardware.get("gfx"):
+        return fitting
+    hip = [p for p in fitting if p.backend == "hip"]
+    if len({p.variant for p in hip}) < 2:
+        return fitting
+    from litor_ctl import engine_component as ec
+    chosen, why = [], ""
+    wanted = str(hardware.get("variant_wanted") or "").lower()
+    if wanted:
+        chosen = [p for p in hip if p.variant.lower() == wanted]
+        why = f"the {wanted} build was asked for"
+    if not chosen:
+        guesses = {g for g in (ec.gfx_from_name(n) for n in hardware.get("gpu_names") or []) if g}
+        chosen = [p for p in hip if any(a in guesses for a in p.archs)]
+        why = f"the GPU name ({', '.join(hardware.get('gpu_names') or [])}) is a {', '.join(sorted(guesses))}" if chosen else ""
+    if not chosen and hardware.get("installed_variant"):
+        chosen = [p for p in hip if p.variant == hardware["installed_variant"]]
+        why = f"the installed {hardware['installed_variant']} build is kept, this PC's AMD card could not be identified"
+    if not chosen:
+        reasons.append("Litor cannot tell which AMD build this PC needs (" + ", ".join(sorted(_hip_variants(hip))) +
+                       "); the card was not recognised, so nothing was chosen. Name the build with LITOR_ENGINE_BACKEND=hip-<build>")
+        return [p for p in fitting if p.backend != "hip"]
+    reasons.append(f"several AMD builds fit; chose {chosen[0].variant}: {why}")
+    return [p for p in fitting if p.backend != "hip" or p in chosen]

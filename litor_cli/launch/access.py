@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from litor_cli.launch.settings import LaunchSettings
+
+TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+WINDOWS = os.name == "nt"
+
+def host_for(kind: str, listen: str | None = None) -> str:
+    if kind == "address" and listen:
+        return listen
+    return "127.0.0.1" if kind in ("local", "cloudflare") else "0.0.0.0"
+
+def local_addresses() -> list[str]:
+    found = list(lan_ips())
+    try:
+        import psutil
+        for infos in psutil.net_if_addrs().values():
+            for i in infos:
+                if i.family in (socket.AF_INET, socket.AF_INET6):
+                    address = str(i.address).split("%", 1)[0]
+                    low = address.lower()
+                    if address.startswith(("127.", "169.254.", "0.")) or low in ("::1", "::") or low.startswith("fe80:"):
+                        continue
+                    found.append(address)
+    except Exception:
+        pass
+    return list(dict.fromkeys(found))
+
+def url_host(address: str) -> str:
+    return f"[{address}]" if ":" in address and not address.startswith("[") else address
+
+def local_url(s: LaunchSettings) -> str:
+    if s.access == "address" and s.listen:
+        return f"http://{url_host(s.listen)}:{s.port}"
+    return f"http://127.0.0.1:{s.port}"
+
+def host_url(host: str | None, port) -> str:
+    h = str(host or "").strip()
+    if not h or h in ("0.0.0.0", "::", "127.0.0.1", "localhost", "::1"):
+        return f"http://127.0.0.1:{port}"
+    return f"http://{url_host(h)}:{port}"
+
+def listen_problem(address: str | None) -> str | None:
+    here = local_addresses()
+    if address and address.split("%", 1)[0] in here:
+        return None
+    return (f"{address} is no longer an address of this computer. Its addresses now: {', '.join(here) or 'none'}. "
+            "Choose one in the Access step.")
+
+def lan_ips() -> list[str]:
+    found: list[str] = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.2)
+        s.connect(("10.255.255.255", 1))
+        found.append(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    try:
+        import psutil
+        for infos in psutil.net_if_addrs().values():
+            for i in infos:
+                if i.family == socket.AF_INET:
+                    found.append(i.address)
+    except Exception:
+        pass
+    private = [a for a in dict.fromkeys(found) if _is_private(a) and not a.startswith("127.") and not a.startswith("169.254.")]
+    return private
+
+def _is_private(address: str) -> bool:
+    try:
+        a, b = (int(x) for x in address.split(".")[:2])
+    except ValueError:
+        return False
+    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168) or (a == 100 and 64 <= b <= 127)
+
+CLOUDFLARED_MIN = (2022, 1, 0)
+_cf_seen: dict[tuple[str, float], str | None] = {}
+
+def _cloudflared_places() -> list[str]:
+    explicit = os.environ.get("LITOR_CLOUDFLARED", "").strip()
+    if explicit:
+        return [explicit]
+    name = "cloudflared.exe" if WINDOWS else "cloudflared"
+    out: list[str] = []
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d.strip():
+            out.append(str(Path(d.strip().strip('"')) / name))
+    home = Path.home()
+    if WINDOWS:
+        env = os.environ
+        for root in (env.get("ProgramFiles", r"C:\Program Files"), env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")):
+            out.append(str(Path(root) / "cloudflared" / name))
+        if env.get("LOCALAPPDATA"):
+            out.append(str(Path(env["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links" / name))
+        out.append(str(Path(env.get("ProgramData", r"C:\ProgramData")) / "chocolatey" / "bin" / name))
+        out.append(str(home / "scoop" / "shims" / name))
+    else:
+        for d in ("/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/snap/bin",
+                  str(home / ".local" / "bin"), str(home / "bin")):
+            out.append(str(Path(d) / name))
+    seen: set[str] = set()
+    return [p for p in out if not (p in seen or seen.add(p))]
+
+def _cf_new_enough(version: str) -> bool:
+    if not version:
+        return True
+    return tuple(int(x) for x in version.split(".")) >= CLOUDFLARED_MIN
+
+def cloudflared_info() -> dict | None:
+    for place in _cloudflared_places():
+        if not os.path.isfile(place) or (not WINDOWS and not os.access(place, os.X_OK)):
+            continue
+        version = cloudflared_version(place)
+        if version is not None and _cf_new_enough(version):
+            return {"path": place, "version": version}
+    return None
+
+def find_cloudflared() -> str | None:
+    info = cloudflared_info()
+    return info["path"] if info else None
+
+def other_tunnel_note(pids: list[int]) -> str:
+    return (f"cloudflared is already running for another tunnel (PID {pids[0]})." if len(pids) == 1
+            else f"cloudflared is already running for other tunnels (PIDs {', '.join(map(str, pids))}).")
+
+def find_tailscale() -> str | None:
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    for guess in ("/usr/bin/tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                  r"C:\Program Files\Tailscale\tailscale.exe"):
+        if Path(guess).is_file():
+            return guess
+    return None
+
+def _run(argv: list[str], timeout: float = 8.0) -> str:
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout)
+        return r.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+def tailscale_status() -> dict:
+    exe = find_tailscale()
+    out = {"installed": bool(exe), "running": False, "ip": None, "name": None}
+    if not exe:
+        return out
+    ip = _run([exe, "ip", "-4"]).strip().splitlines()
+    if ip and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip[0].strip()):
+        out["running"], out["ip"] = True, ip[0].strip()
+        try:
+            data = json.loads(_run([exe, "status", "--json"]) or "{}")
+            name = (data.get("Self") or {}).get("DNSName")
+            out["name"] = name.rstrip(".") if isinstance(name, str) and name else None
+        except ValueError:
+            pass
+    return out
+
+INSTALL_HELP = {
+    "cloudflared": {
+        "linux": "Install cloudflared: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/ "
+                 "(on Debian/Ubuntu download the .deb and run: sudo dpkg -i cloudflared-linux-amd64.deb). No account is needed for a quick tunnel.",
+        "windows": "Install cloudflared: winget install --id Cloudflare.cloudflared  (no account is needed for a quick tunnel).",
+        "darwin": "Install cloudflared: brew install cloudflared  (no account is needed for a quick tunnel).",
+    },
+    "tailscale": {
+        "linux": "Install Tailscale: curl -fsSL https://tailscale.com/install.sh | sh, then run: sudo tailscale up",
+        "windows": "Install Tailscale from https://tailscale.com/download, sign in, and leave it running.",
+        "darwin": "Install Tailscale from https://tailscale.com/download, sign in, and leave it running.",
+    },
+}
+
+def install_help(tool: str) -> str:
+    plat = "windows" if WINDOWS else "darwin" if sys.platform == "darwin" else "linux"
+    return INSTALL_HELP[tool][plat]
+
+@dataclass
+class AccessOption:
+    kind: str
+    label: str
+    url: str
+    note: str
+    ready: bool
+    warn: bool = False
+
+def options(port: int, *, tunnel_url: str | None = None, listen: str | None = None) -> list[AccessOption]:
+    ips = lan_ips()
+    lan = ips[0] if ips else None
+    addresses = local_addresses()
+    one = listen if listen in addresses else (addresses[0] if addresses else None)
+    cf = find_cloudflared()
+    ts = tailscale_status()
+    out = [AccessOption("local", "This computer only", f"http://127.0.0.1:{port}",
+                        "for apps on this computer", True)]
+    out.append(AccessOption("lan", "My local network", f"http://{lan or '<network address>'}:{port}",
+                            "other computers at home or the office" if lan else
+                            "no network address found on this computer", bool(lan), warn=not lan))
+    out.append(AccessOption("cloudflare", "Cloudflare tunnel", tunnel_url or "https://<random>.trycloudflare.com",
+                            "from anywhere · cloudflared found" if cf else "cloudflared is not installed",
+                            bool(cf), warn=not cf))
+    if ts["running"]:
+        out.append(AccessOption("tailscale", "Tailscale", f"http://{ts['name'] or ts['ip']}:{port}",
+                                "your Tailscale devices", True))
+    else:
+        out.append(AccessOption("tailscale", "Tailscale", f"http://<tailnet address>:{port}",
+                                "Tailscale is not connected" if ts["installed"] else
+                                "Tailscale is not installed", False, warn=True))
+    out.append(AccessOption("address", "One address only", f"http://{url_host(one) if one else '<network address>'}:{port}",
+                            "listens on one network address of this computer (a second network card or a VPN)" if one else
+                            "no network address found on this computer", bool(one), warn=not one))
+    return out
+
+def option_for(kind: str, port: int) -> AccessOption:
+    return next(o for o in options(port) if o.kind == kind)
+
+def missing_helper(kind: str) -> str | None:
+    if kind == "cloudflare" and not find_cloudflared():
+        return "cloudflared is not installed on this computer. " + install_help("cloudflared")
+    if kind == "tailscale":
+        ts = tailscale_status()
+        if not ts["installed"]:
+            return "Tailscale is not installed on this computer. " + install_help("tailscale")
+        if not ts["running"]:
+            return "Tailscale is installed but not connected. Run: tailscale up"
+    if (kind == "lan" and not lan_ips()) or (kind == "address" and not local_addresses()):
+        return "No local network address was found on this computer. Check that it is connected to your network."
+    return None
+
+def urls_for(s: LaunchSettings, *, tunnel_url: str | None = None) -> list[str]:
+    if s.access == "address" and s.listen:
+        return [f"http://{url_host(s.listen)}:{s.port}"]
+    base = [f"http://127.0.0.1:{s.port}"]
+    if s.access == "lan":
+        base += [f"http://{ip}:{s.port}" for ip in lan_ips()[:1]]
+    elif s.access == "cloudflare" and tunnel_url:
+        base = [tunnel_url] + base
+    elif s.access == "tailscale":
+        ts = tailscale_status()
+        if ts["running"]:
+            base += [f"http://{ts['name'] or ts['ip']}:{s.port}"] + ([f"http://{ts['ip']}:{s.port}"] if ts["name"] else [])
+    return base
+
+def firewall_note(kind: str) -> str | None:
+    if WINDOWS and kind in ("lan", "address", "tailscale"):
+        return ("Windows may ask whether to allow Litor (python.exe) on your network: choose Allow for private networks. "
+                "If you choose Cancel, the model still works on this computer.")
+    return None
+
+def new_key() -> str:
+    import secrets
+    return "sk-litor-" + secrets.token_urlsafe(24)
+
+def _config_key(path) -> str | None:
+    try:
+        key = str(json.loads(Path(path).read_text(encoding="utf-8-sig")).get("api_key") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return key if key and key.lower() != "none" else None
+
+def mask_key(key: str | None) -> str:
+    if not key:
+        return "off"
+    return key[:10] + "•" * 8 if len(key) > 12 else "•" * 8
+
+def _state_dir() -> Path:
+    from litor_ctl import paths
+    d = paths.state_base() / "launch"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+def _tunnel_state(name: str) -> Path:
+    from litor_cli.launch.settings import slug
+    return _state_dir() / f"{slug(name)}.tunnel.json"
+
+def tunnel_info(name: str) -> dict | None:
+    try:
+        state = json.loads(_tunnel_state(name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    from litor_ctl import procs
+    if isinstance(state, dict) and procs.is_same(int(state.get("pid", 0)), state.get("token") or "", state.get("cmd")):
+        return state
+    return None
+
+def stop_tunnel(name: str) -> bool:
+    state = tunnel_info(name)
+    ok = False
+    if state:
+        from litor_ctl import procs
+        outcome = procs.end_one({"pid": state["pid"], "token": state["token"], "cmd": state["cmd"]}, grace=5.0)
+        ok = outcome in ("ended", "gone")
+    try:
+        _tunnel_state(name).unlink()
+    except OSError:
+        pass
+    return ok
+
+def filter_line(line: str) -> str:
+    low = line.lower()
+    if any(w in low for w in ("token", "cert", "login", "secret", "authorize", "credential")):
+        return ""
+    return line

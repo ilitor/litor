@@ -141,6 +141,28 @@ def _identity(path: Path, cfg: dict, profile: dict | None, revision: str | None)
             "profile_id": profile["id"] if profile else None, "profile_revision": revision,
             "required_file_metadata": files, "model_integrity": "metadata_only_unverified"}
 
+def _validate_settings(settings: object) -> dict[str, str]:
+    if not isinstance(settings, dict) or set(settings) - ALLOWED_SETTINGS:
+        raise ProfileError("calibration report has unsupported settings", 5)
+    out = {}
+    for flag, raw in settings.items():
+        if not isinstance(raw, str) or len(raw) > 32:
+            raise ProfileError(f"calibration setting {flag} must be a short string", 5)
+        try:
+            number = float(raw)
+        except ValueError:
+            raise ProfileError(f"calibration setting {flag} must be numeric", 5) from None
+        if not number == number or number in (float("inf"), float("-inf")):
+            raise ProfileError(f"calibration setting {flag} must be finite", 5)
+        if flag in ("--pcie-frac", "--spec-min-p", "--adapt-decay"):
+            if not 0 <= number <= 1:
+                raise ProfileError(f"calibration setting {flag} must be in 0..1", 5)
+        else:
+            if not raw.isdecimal() or not 1 <= int(raw) <= 8192:
+                raise ProfileError(f"calibration setting {flag} must be a positive whole number", 5)
+        out[flag] = raw
+    return out
+
 def _port_active(cfg: dict) -> bool:
     port = cfg.get("port", 8095)
     if type(port) is not int or not 1 <= port <= 65535:
@@ -176,6 +198,19 @@ def _managed_exclusive():
         yield
     finally:
         os.close(lease)
+
+def _write_new(path: Path, payload: bytes) -> None:
+    if not path.parent.is_dir():
+        raise ProfileError("report output directory does not exist", 5)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 def _report_bytes(report: dict) -> bytes:
     try:
@@ -242,6 +277,18 @@ def _smoke(cfg: dict, source_path: Path) -> int:
         return count
     finally:
         cal.close(engine)
+
+def _replace_bytes(path: Path, payload: bytes) -> None:
+    descriptor, temp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _atomic_mod.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
 
 def _backup_directory(path: Path, *, create: bool = False) -> Path:
     directory = path.parent / ".litor-calibration-backups"

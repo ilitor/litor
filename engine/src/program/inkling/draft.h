@@ -88,6 +88,13 @@ namespace
         const MetaValue *arch = file.get("general.architecture");
         if (!arch || arch->s != "dflash")
             throw std::runtime_error(path + ": not a dflash (DSpark) drafter");
+        auto key = [&](const char *k)
+        {
+            const MetaValue *v = file.get(std::string("dflash.") + k);
+            if (!v || !v->is_num())
+                throw std::runtime_error(path + ": no dflash." + k);
+            return v->num();
+        };
         const hparams &hp = m.hp;
         const int n = hp.n_embd, kv = hp.kv_dim();
         d.n_ff = (int)key("feed_forward_length");
@@ -103,6 +110,15 @@ namespace
                                             "heads, vocabulary or 3 layers)");
         const size_t before = m.vram_bytes;
         loader load(file, m);
+        auto dev = [&](const std::vector<float> &host)
+        {
+            float *p = device_zeros<float>(host.size());
+            cuda_ok(cudaMemcpy(p, host.data(), host.size() * sizeof(float),
+                               cudaMemcpyHostToDevice),
+                    "drafter upload");
+            d.vram_bytes += host.size() * sizeof(float);
+            return p;
+        };
         std::vector<float> fuse = load.host_f32("dspark_fuse.weight", 16);
         for (int r = 0; r < 4; ++r)
         {
@@ -129,6 +145,41 @@ namespace
         d.hid_b = load.f32("dspark_hidden_out.bias", n);
         d.markov = load.f16("markov_w1.weight", (u64)d.rank * hp.n_vocab_padded);
         d.blocks.resize(n_blocks);
+        for (int b = 0; b < n_blocks; ++b)
+        {
+            drafter::block_t &lay = d.blocks[b];
+            const std::string p = "blk." + std::to_string(b) + ".";
+            auto mat = [&](const char *name, int n_in, int n_out)
+            {
+                const mat_t w = load.mat(p + name + ".weight");
+                if (w.n_in != n_in || w.n_out != n_out || !native_path(w.type))
+                    throw std::runtime_error(
+                        path + ": " + p + name + " is not the " + std::to_string(n_in) + " -> " + std::to_string(n_out) + " matrix a drafter of this model has");
+                return w;
+            };
+            lay.q = mat("attn_q", n, hp.q_dim()), lay.k = mat("attn_k", n, kv),
+            lay.v = mat("attn_v", n, kv);
+            lay.o = mat("attn_output", hp.q_dim(), n);
+            lay.k_ctx = mat("attn_k_ctx", n, kv),
+            lay.v_ctx = mat("attn_v_ctx", n, kv);
+            lay.gate = mat("ffn_gate", n, d.n_ff),
+            lay.up = mat("ffn_up", n, d.n_ff),
+            lay.down = mat("ffn_down", d.n_ff, n);
+            lay.attn_norm = load.f32(p + "attn_norm.weight", n),
+            lay.ffn_norm = load.f32(p + "ffn_norm.weight", n);
+            lay.ctx_norm = load.f32(p + "dflare_norm.weight", n);
+            lay.q_norm = load.f32(p + "attn_q_norm.weight", hp.head_dim),
+            lay.k_norm = load.f32(p + "attn_k_norm.weight", hp.head_dim);
+            lay.k_ctx_norm = load.f32(p + "attn_k_ctx_norm.weight", hp.head_dim);
+            d.ctx_k.push_back(device_zeros<float>((size_t)n_ctx * kv));
+            d.ctx_v.push_back(device_zeros<float>((size_t)n_ctx * kv));
+            d.vram_bytes += 2 * (size_t)n_ctx * kv * sizeof(float);
+        }
+        auto take = [&](float **p, size_t floats)
+        {
+            *p = device_zeros<float>(floats);
+            d.vram_bytes += floats * sizeof(float);
+        };
         take(&d.rnn, (size_t)n_ctx * n);
         take(&d.pend, (size_t)draft_pend * 4 * n);
         take(&d.mix, (size_t)max_window * n);
@@ -328,6 +379,67 @@ namespace
             return std::clamp(v ? std::atoi(v) : 4, 1, draft_max);
         }();
         i32 tok = first;
+        for (int taken = 0; taken < n && pos < s.n_ctx;)
+        {
+            const bool ready = pos >= 1 && d.done + d.pend_n == pos;
+            const int width = draft_width(
+                d, ready ? std::min({k_most, d.block - 1, logit_rows - 1,
+                                     n - taken - 1, s.n_ctx - 1 - pos})
+                         : 0);
+            const auto t0 = steady::now();
+            if (width > 0)
+            {
+                draft_flush(m, s, d, stream);
+                draft_step(m, s, d, tok, pos, width, stream);
+                cuda_ok(cudaStreamSynchronize(stream), "draft");
+                const double step = 1e3 * seconds(t0, steady::now());
+                d.step_ms[width] +=
+                (d.uses[width] < 3 ? 1.0 : 0.3) * (step - d.step_ms[width]);
+            }
+            s.tokens[0] = tok;
+            for (int j = 0; j < width; ++j)
+                s.tokens[1 + j] = d.guess[j];
+            for (int j = 0; j <= width; ++j)
+                s.pos[j] = pos + j;
+            fit_context(m, s, gs, pos + width + 1, stream);
+            forward_graphs(m, s, gs, width + 1, true, stream);
+            sample_tokens(s.logits, width + 1, hp.n_vocab_padded, nullptr, 0,
+                          sampler(sampling{}, pos), d.picks, stream);
+            cuda_ok(cudaMemcpyAsync(d.own, d.picks, (width + 1) * sizeof(i32),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "picks");
+            cuda_ok(cudaStreamSynchronize(stream), "window");
+            int kept = 0;
+            while (kept < width && d.guess[kept] == d.own[kept])
+                ++kept;
+            draft_note(m, s, d, pos, kept + 1, stream);
+            const double ms = 1e3 * seconds(t0, steady::now());
+
+            if (++d.uses[width] == 3)
+                (width ? d.win_ms[width] : d.plain_ms) = ms;
+            else if (d.uses[width] > 3)
+                (width ? d.win_ms[width] : d.plain_ms) +=
+                0.3 * (ms - (width ? d.win_ms[width] : d.plain_ms));
+            if (width > 0)
+            {
+                ++d.windows, d.guessed += width, d.kept += kept, d.since = 0,
+                                                                 ++d.since_plain;
+                for (int j = 0; j < std::min(kept + 1, width); ++j)
+                {
+                    ++d.tried_at[j], d.kept_at[j] += j < kept;
+                    d.acc[j] += 0.1 * ((j < kept ? 1.0 : 0.0) - d.acc[j]);
+                }
+            }
+            else
+            {
+                ++d.plain, ++d.since, d.since_plain = 0;
+            }
+            for (int i = 0; i <= kept; ++i)
+                if (++taken, !next(d.own[i]) || taken >= n)
+                    return;
+            tok = d.own[kept];
+            pos += kept + 1;
+        }
     }
 
     template <class next_fn>
@@ -336,6 +448,38 @@ namespace
                drafter *draft = nullptr) -> void
     {
         s.inject.clear();
+
+        auto launch = [&](int i)
+        {
+            if (i == 0)
+                s.tokens[0] = first, s.pos[0] = pos;
+            fit_context(m, s, gs, pos + i + 1, stream);
+            const SamplerParams p = sampler(sp, pos + i);
+            const bool is_greedy = m.head_proxy && (p.greedy || p.temperature <= 0.0f) && !p.logit_bias;
+            const bool picked =
+                forward_graphs(m, s, gs, 1, true, stream, i > 0,
+                               is_greedy && !draft);
+            if (draft)
+                draft_note(m, s, *draft, pos + i, 1, stream);
+
+            if (picked)
+            {
+            }
+            else if (is_greedy)
+
+                ink_head2_pick(s.head_aux, s.logits, s.pick_dev, stream);
+            else if (m.head_proxy && !p.logit_bias && p.top_k > 0 && p.top_k <= 256)
+                ink_head2_sample(s.head_aux, s.logits, nullptr, 0, p.temperature,
+                                 p.top_k, p.top_p, p.min_p, 1.0f, 0.0f, 0.0f, 0,
+                                 p.seed, p.counter, s.pick_dev, stream);
+            else
+                sample_tokens(s.logits, 1, m.hp.n_vocab_padded, nullptr, 0, p,
+                              s.pick_dev, stream);
+            cuda_ok(cudaMemcpyAsync(s.pick_host + i % 2, s.pick_dev, sizeof(i32),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "pick");
+            cuda_ok(cudaEventRecord(s.picked[i % 2], stream), "pick");
+        };
         if (n > 0)
             launch(0);
         for (int i = 0; i < n; ++i)

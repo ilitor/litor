@@ -12,6 +12,8 @@ DIR = "shapes"
 FAMILY_PREFIX = "qwen4exp_"
 SHAPE_RE = re.compile(r"[a-z][a-z0-9_]{1,21}[a-z0-9]")
 
+RESERVED = frozenset({"litor-engine", "litor-dsv41", "litor-control", "litor-vision", "litor-device", "litor-terminal", "litor-app", "litor-drafter"})
+
 NO_SHAPE_ANSWER = "it does not say which model shape it was built for"
 KEEP_VERSIONS = 2
 
@@ -46,6 +48,9 @@ def title_from_feed(feed, shape: str) -> str | None:
         if model.shape == shape and model.title:
             return model.title
     return None
+
+def valid(shape) -> bool:
+    return isinstance(shape, str) and bool(SHAPE_RE.fullmatch(shape)) and "__" not in shape and component_id(shape) not in RESERVED
 
 def component_id(shape: str) -> str:
     return "litor-" + str(shape).replace("_", "-")
@@ -162,6 +167,13 @@ def check_geometry(exe: Path, shape: str, env: dict | None = None, timeout: floa
         return False, f"it was built for a different model shape ({named})"
     return True, ""
 
+def choose(feed, shape: str, hardware: dict, title: str | None = None):
+    from litor_ctl import feed as feedmod
+    mine = [p for p in feed.shape_engines if p.shape == shape]
+    if not mine:
+        return None, [f"the feed lists no engine for {shown(shape, title)}"]
+    return feedmod.select_engine(mine, hardware)
+
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
     from litor_ctl import folder_use, longpath
     found, _ = ec.scan(shape_root, component_id(shape))
@@ -173,4 +185,55 @@ def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
         shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
         removed.append(item.root.name)
     return removed
+
+def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: str | None = None) -> dict:
+    from litor_ctl import feed as feedmod, longpath, updater
+    comp = component_id(shape)
+    name = shown(shape, title or title_from_feed(feed, shape))
+    have = newest_version(shape, ctx.components)
+    result = {"component": comp, "shape": shape, "status": "current" if have else "none-installed", "changed": False, "installed_before": have}
+    if not have and not install_missing:
+        return result
+    pkg, reasons = choose(feed, shape, ctx.hardware, title=name if name != shape else None)
+    if pkg is None:
+        result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
+        return result
+    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+        result["note"] = WORDS["current"].format(model=name)
+        return result
+    place = root(shape, ctx.components)
+    updater._free_space_check(place, pkg.size + pkg.installed_bytes, ctx, pkg.sha256, comp)
+    archive = updater._download(ctx, comp, pkg.url, pkg.size, pkg.sha256, f"the engine for {name} {pkg.version}", feed)
+    stage_root = None
+    try:
+        try:
+            stage_root, _staged = updater.stage_engine(ctx, feed, pkg, archive, component_id=comp)
+        except updater.UpdateError as exc:
+            if exc.exit_code == 5:
+                archive.unlink(missing_ok=True)
+            raise
+        folder = stage_root / "engine" / updater.folder_name(pkg)
+        target = ec.engine_dir(place) / folder.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            shutil.rmtree(longpath.long_path(target), ignore_errors=True)
+        updater._move_dir(folder, target)
+        if os.name != "nt":
+            (target / exe_name()).chmod(0o755)
+        ctx.say("test", f"Test-starting the engine for {name} {pkg.version}", component=comp)
+        ok, why = _test_start(target / exe_name(), shape=shape)
+        if not ok:
+            shutil.rmtree(longpath.long_path(target), ignore_errors=True)
+            refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why), 6)
+            refused.refused_why = why
+            raise refused
+        removed = _prune(place, shape, target.name)
+        archive.unlink(missing_ok=True)
+        result.update(status="updated" if have else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
+                      note=(WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
+                            else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
+        return result
+    finally:
+        if stage_root is not None:
+            shutil.rmtree(longpath.long_path(stage_root), ignore_errors=True)
 

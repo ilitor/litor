@@ -660,6 +660,32 @@ namespace
         const int n = hp.n_embd;
         cuda_ok(cudaMemsetAsync(out, 0, (size_t)n_tok * n * sizeof(float), stream),
                 "clear the expert sum");
+        for (i32 e : distinct(s.ids, (size_t)n_tok * hp.n_used))
+        {
+            auto load = [&](const experts_t &x, u8 *raw, float *w)
+            {
+                cuda_ok(cudaMemcpyAsync(raw, x.data + (size_t)e * x.bytes, x.bytes,
+                                        cudaMemcpyHostToDevice, stream),
+                        "upload an expert");
+                iq_dequant_f32(x.type, raw, (i64)x.n_in * x.n_out, w, stream);
+            };
+            load(lay.gate_up, s.raw, s.w_gu);
+            load(lay.down, s.raw + s.raw_half, s.w_d);
+            for (int i = 0; i < n_tok * hp.n_used; ++i)
+            {
+                if (s.ids[i] != e)
+                    continue;
+                const int t = i / hp.n_used;
+                fgemv(s.w_gu, f + (size_t)t * n, s.gu, n, 2 * hp.n_ff, 1, stream);
+                ink_situ(s.gu, lay.gate_up.scale[e], s.ff, hp.n_ff, hp.situ_beta,
+                         hp.situ_lb, stream);
+                fgemv(s.w_d, s.ff, s.d, hp.n_ff, n, 1, stream);
+                ink_axpy(out + (size_t)t * n, s.d,
+                         s.weights[i] * lay.down.scale[e], n, stream);
+            }
+
+            cuda_ok(cudaStreamSynchronize(stream), "an expert");
+        }
     }
 
     fn experts_fast(const model_t &m, residents_t &r, state_t &s, const float *f,

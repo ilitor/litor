@@ -64,3 +64,34 @@ def parse(text: str) -> dict:
         raise ValueError("not a JSON object")
     return value
 
+def call(name: str, command: str, args: list[str], *, validate: Callable[[object], bool], timeout: float | None = None,
+         environ=None) -> dict:
+    exe = program(name, environ)
+    if exe is None:
+        raise Unavailable("not_enabled_or_missing")
+    argv = [str(exe), "--litor-protocol", str(PROTOCOL), command, *map(str, args)]
+    timeout = DEFAULT_TIMEOUT if timeout is None else timeout
+    try:
+        done = subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise Unavailable("timeout") from None
+    except OSError:
+        raise Unavailable("not_runnable") from None
+    if len(done.stdout) > MAX_OUTPUT:
+        raise Unavailable("output_too_large")
+    try:
+        answer = parse(done.stdout.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        raise Unavailable("bad_output") from None
+    if answer.get("protocol") != PROTOCOL or type(answer.get("ok")) is not bool:
+        raise Unavailable("protocol_mismatch")
+    if answer["ok"]:
+        if done.returncode != 0 or set(answer) != {"protocol", "ok", "result"} or not validate(answer["result"]):
+            raise Unavailable("bad_result")
+        return answer["result"]
+    error = answer.get("error")
+    if set(answer) != {"protocol", "ok", "error"} or not isinstance(error, dict) or type(error.get("code")) is not int or \
+            not isinstance(error.get("message"), str) or not 1 <= error["code"] <= 255 or len(error["message"]) > 1000:
+        raise Unavailable("bad_error")
+    raise Rejected(error["code"], error["message"])

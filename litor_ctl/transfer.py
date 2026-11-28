@@ -124,6 +124,26 @@ def check_url_policy(url: str, environ=None) -> None:
         raise TransferError(f"{url} is plain http; updates are fetched over https (a loopback address is the only exception)")
     raise TransferError(f"{url} is not an https address")
 
+def resolve_ref(base: str, ref: str, environ=None) -> str:
+    if not isinstance(ref, str) or not ref or "\0" in ref or "\\" in ref:
+        raise TransferError(f"the feed contains an unusable file reference {ref!r}")
+    parsed = urllib.parse.urlparse(ref)
+    kind = kind_of(base)
+    if parsed.scheme:
+        if kind in ("path", "file"):
+            raise TransferError(f"the local feed refers to a remote address ({ref}); a local feed may only name files inside its own folder")
+        check_url_policy(ref, environ)
+        return ref
+    if ref.startswith("/") or ".." in ref.split("/"):
+        raise TransferError(f"the feed reference {ref!r} leaves the feed's own location")
+    if kind in ("http", "https"):
+        return urllib.parse.urljoin(base if base.endswith("/") else base + "/", ref)
+    root = _local_path(base).resolve()
+    target = (root / ref).resolve()
+    if root != target and root not in target.parents:
+        raise TransferError(f"the feed reference {ref!r} leaves the feed's own folder")
+    return str(target)
+
 class _PolicyRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         check_url_policy(newurl)
@@ -192,6 +212,53 @@ def sha256_file(path: Path) -> str:
         for block in iter(lambda: stream.read(CHUNK), b""):
             digest.update(block)
     return digest.hexdigest()
+
+def download(location: str, partial: Path, *, size: int, sha256: str,
+             progress: Callable[[int, int], None] | None = None,
+             cancel: threading.Event | None = None, timeout: float = 60, what: str | None = None,
+             say: Callable[[str], None] | None = None) -> Path:
+    partial = Path(partial)
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    have = partial.stat().st_size if partial.exists() else 0
+    if have > size:
+        partial.unlink()
+        have = 0
+    if have < size:
+        what = what or "the download"
+        clock = netpolicy.StallClock()
+        first = True
+        while True:
+            have = partial.stat().st_size if partial.exists() else 0
+            clock.progress(have)
+            try:
+                _transfer(location, partial, have, size, progress, cancel, timeout, first=first, what=what, say=say)
+                got = partial.stat().st_size if partial.exists() else 0
+                if got >= size or kind_of(location) not in ("http", "https") or got <= have:
+                    break
+
+            except Unreachable:
+                if first:
+                    raise
+            except Interrupted:
+                pass
+            first = False
+            now = partial.stat().st_size if partial.exists() else 0
+            clock.progress(now)
+            if clock.expired():
+                words = clock.words(what, now, size)
+                raise TransferError(f"{words[0]} {words[1]}", resumable=True) from None
+            if (cancel or threading.Event()).wait(netpolicy.RETRY_GAP_S):
+                raise Cancelled()
+    elif progress:
+        progress(size, size)
+    final = partial.stat().st_size
+    if final != size:
+        raise TransferError(f"{location} delivered {final} of {size} bytes; the partial file is kept and the next try resumes it",
+                            resumable=True)
+    if sha256_file(partial) != sha256.lower():
+        partial.unlink(missing_ok=True)
+        raise ChecksumMismatch(f"{location} does not match the SHA-256 in the signed feed; the download was deleted")
+    return partial
 
 def _opener_for(stall: float):
     return _opener if stall == netpolicy.STALL_S else netpolicy.build_opener(_PolicyRedirects, stall=stall)

@@ -16,6 +16,7 @@ def _round1(x: float) -> float:
     return round(float(x) * 10) / 10
 
 BACKEND_VENDOR = {"cuda": "nvidia", "hip": "amd", "sycl": "intel", "metal": "apple"}
+VENDOR_NAME = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel", "apple": "Apple"}
 def vendor_of_backend(backend: str | None) -> str | None:
     return BACKEND_VENDOR.get(str(backend or "").lower())
 
@@ -23,11 +24,31 @@ def _vendor(card: dict) -> str | None:
     v = card.get("vendor")
     return str(v).lower() if v else None
 
+def pick_vendor(cards: list[dict], backend: str | None = None) -> str | None:
+    named = vendor_of_backend(backend)
+    if named:
+        return named
+    keep, _ = usable_cards(cards)
+    makes = {_vendor(c) for c in keep if _vendor(c)}
+    if len(makes) <= 1:
+        return next(iter(makes), None)
+    if "nvidia" in makes:
+        return "nvidia"
+    return _vendor(keep[0])
+
 def for_vendor(cards: list[dict], vendor: str | None) -> tuple[list[dict], list[dict]]:
     if not vendor:
         return list(cards or []), []
     mine = [c for c in cards or [] if _vendor(c) in (None, vendor)]
     return mine, [c for c in cards or [] if _vendor(c) not in (None, vendor)]
+
+def _short_name(c: dict, vendor: str) -> str:
+    n = str(c.get("name") or "graphics card")
+    for junk in ("NVIDIA GeForce ", "NVIDIA ", "AMD Radeon ", "AMD ", "Intel "):
+        if n.startswith(junk):
+            n = n[len(junk):]
+            break
+    return f"{VENDOR_NAME.get(vendor, vendor.title())} {n}".strip()
 
 STRIX_Q4_MODEL = "UD-Q4_K_XL"
 STRIX_Q4_NOTE = ("UD-Q4_K_XL on a Ryzen AI Max (Strix Halo) sometimes stopped on the first request after a start in our tests of older engines. "
@@ -39,6 +60,38 @@ def is_strix_halo_card(card: dict) -> bool:
         return False
     text = " ".join(str(card.get(k) or "") for k in ("name", "arch", "gfx")).lower()
     return "gfx1151" in text or "strix halo" in text or any(x in text for x in ("8060s", "8050s", "8040s"))
+
+def strix_q4_stall_note(model, cards) -> str | None:
+    if str(model or "").lower() != STRIX_Q4_MODEL.lower():
+        return None
+    return STRIX_Q4_NOTE if any(is_strix_halo_card(c) for c in cards or []) else None
+
+def other_vendor_note(cards: list[dict], vendor: str | None) -> str | None:
+    if not vendor:
+        return None
+    mine, others = for_vendor(usable_cards(cards)[0], vendor)
+    others = [c for c in others if _vendor(c) and not _shares_memory(c)]
+    if not others:
+        return None
+    intel = [c for c in others if _vendor(c) == "intel"]
+    if intel:
+
+        total = sum(float(c.get("vram_gb") or 0) for c in intel)
+        cards = (f"{len(intel)} Intel Arc cards ({total:.0f} GB together)" if len(intel) > 1
+                 else f"an {_short_name(intel[0], 'intel')} ({total:.0f} GB)")
+        return (f"This computer also has {cards}. Litor uses the {VENDOR_NAME.get(vendor, vendor)} card; to use the Intel card"
+                f"{'s' if len(intel) > 1 else ''} instead, add --backend intel (it is remembered; --backend auto goes back).")
+    if vendor == "intel":
+        names = ", ".join(sorted({_short_name(c, _vendor(c)) for c in others}))
+        return (f"This computer also has {names}. Litor uses the Intel cards; --backend auto goes back to the PC's own choice "
+                "(NVIDIA first).")
+    best = max(others, key=lambda c: float(c.get("vram_gb") or 0))
+    mine_best = max((float(c.get("vram_gb") or 0) for c in mine), default=0.0)
+    if float(best.get("vram_gb") or 0) <= mine_best:
+        return None
+    other = _vendor(best)
+    return (f"This computer also has an {_short_name(best, other)} ({float(best.get('vram_gb') or 0):.0f} GB). "
+            f"The {VENDOR_NAME.get(other, other.title())} build of Litor can use it - it fits bigger models.")
 
 def memory_needed(variant: dict) -> float:
     if isinstance(variant.get("memory_gb"), (int, float)):
@@ -69,6 +122,27 @@ def verdict(f: dict) -> str:
 
 def _shares_memory(c: dict) -> bool:
     return bool(c.get("integrated") or c.get("uma") or c.get("unified_memory") or c.get("unified_gb") or str(c.get("vendor")) == "apple")
+
+def usable_cards(cards: list[dict]) -> tuple[list[dict], list[dict]]:
+    flagged = [c for c in (cards or []) if c.get("usable") is not False]
+    has_real = any(not _shares_memory(c) and float(c.get("vram_gb") or 0) >= MIN_CARD_GB for c in flagged)
+    keep, ignored = [], []
+    for c in cards or []:
+        vram = float(c.get("vram_gb") or 0)
+        why = None
+        if c.get("usable") is False:
+            why = c.get("problem") or "Litor cannot use this card"
+        elif _shares_memory(c):
+            if has_real:
+                why = "it shares the system memory (an integrated graphics chip), so it adds nothing"
+        elif vram < MIN_CARD_GB:
+            why = f"only {vram:.0f} GB of graphics memory"
+        if why:
+            ignored.append({**c, "why_ignored": why})
+        else:
+            keep.append(c)
+    keep.sort(key=lambda c: (-round(float(c.get("vram_gb") or c.get("unified_gb") or 0)), c.get("index", 0)))
+    return keep, ignored
 
 def _name(c: dict) -> str:
     n = str(c.get("name") or f"card {c.get('index')}")
@@ -109,6 +183,36 @@ def _option(key: str, cards: list[dict], memory_gb: float, ram_gb: float | None)
             "spare_ram_gb": f["spare_ram_gb"], "notes": notes, "recommended": False}
 
 _RANK = {"fits": 0, "tight": 1, "unknown": 2, "spills": 3}
+
+def options(memory_gb: float, ram_gb: float | None, cards: list[dict], vendor: str | None = None) -> dict[str, Any]:
+    vendor = vendor or pick_vendor(cards)
+    mine, others = for_vendor(cards, vendor)
+    keep, ignored = usable_cards(mine)
+    ignored = ignored + [{**c, "why_ignored": f"it needs the {VENDOR_NAME.get(_vendor(c), _vendor(c))} build of Litor, and this engine drives "
+                                              f"{VENDOR_NAME.get(vendor, vendor)} cards"} for c in others]
+    out: dict[str, Any] = {"options": [], "recommended": None, "ignored": ignored, "cards": len(keep), "vendor": vendor,
+                           "other_vendor_note": other_vendor_note(cards, vendor)}
+    if not keep:
+        return out
+    names = [str(c.get("name")) for c in keep]
+    keep = [{**c, "_dup": names.count(str(c.get("name"))) > 1} for c in keep]
+    opts = [_option("single", [keep[0]], memory_gb, ram_gb)]
+    share = [c for c in keep if float(c.get("vram_gb") or 0) >= SPLIT_MIN_VRAM_GB - 0.5]
+    if len(share) >= 2:
+        opts.append(_option("split", share[:2], memory_gb, ram_gb))
+        if len(share) > 2:
+            opts.append(_option("split-all", share, memory_gb, ram_gb))
+    for c in keep[1:]:
+        opts.append(_option(f"single-{c.get('index')}", [c], memory_gb, ram_gb))
+    single = opts[0]
+    best = single
+    if single["verdict"] != "fits":
+        for o in opts[1:]:
+            if len(o["cards"]) > 1 and (_RANK[o["verdict"]], o["spill_gb"]) < (_RANK[best["verdict"]], best["spill_gb"]):
+                best = o
+    best["recommended"] = True
+    out["options"], out["recommended"] = opts, best["key"]
+    return out
 
 def recommended_cards(memory_gb: float, ram_gb: float | None, cards: list[dict], vendor: str | None = None) -> list[int]:
     res = options(memory_gb, ram_gb, cards, vendor)

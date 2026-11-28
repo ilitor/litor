@@ -10,6 +10,8 @@ BUILT_ARCHS = {"nvidia": ("sm_86", "sm_120"), "amd": ("gfx1100", "gfx1101", "gfx
 TESTED_CARD_COUNTS = (2,)
 TESTED_ARCHS = (86, 120)
 
+MODES = ("auto", "on", "off")
+
 AUTO_SPLIT_BEATS_DFLASH2 = (86, 120)
 
 AUTO_SPLIT_AMD_ARCHS: tuple = ("gfx1201",)
@@ -72,7 +74,99 @@ class ModelFacts:
     ple_type: str | None = "IQ4_NL"
     output_type: str | None = "Q8_0"
 
+@dataclasses.dataclass
+class Decision:
+    use_split: bool
+    reasons: list[str]
+    cards: int = 0
+    untested: list[str] = dataclasses.field(default_factory=list)
+    need_vram_gib: float = 0.0
+    need_ram_gib: float = 0.0
+    quiet: bool = False
+    arch: str = ""
+    routed_types: tuple = ()
+
+    @property
+    def line(self) -> str:
+        if self.use_split:
+            note = f" ({'; '.join(self.untested)}: not tested)" if self.untested else ""
+            return f"Using the all-cards split engine on {self.cards} cards{note}."
+        return "Using the normal layer split: " + "; ".join(self.reasons) + "."
+
 GIB = 1 << 30
+
+def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: float, ram_available_gib: float, model: ModelFacts,
+           context: int = TESTED_CONTEXT, allow_untested: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB) -> Decision:
+    if not enabled:
+        return Decision(False, ["the all-cards split engine is off (it is opt-in)"])
+    why: list[str] = []
+    untested: list[str] = []
+    if system != "linux":
+        why.append("the all-cards split engine runs on Linux only")
+    n = len(cards)
+    if n < 2:
+        why.append("it needs two or more cards")
+    elif n > MAX_CARDS:
+        why.append(f"it handles at most {MAX_CARDS} cards, this PC offers {n}")
+    make = cards[0].vendor if cards else "nvidia"
+    if cards:
+        if len({c.vendor for c in cards}) != 1:
+            why.append("the cards are of different makes")
+        if len({(c.name, c.vram_mib) for c in cards}) != 1:
+            why.append("the cards are not all the same model and size")
+        if make == "nvidia" and not all(c.cc >= 70 for c in cards):
+            why.append("a card is too old for it")
+        if make == "amd" and not all(c.arch_name in BUILT_ARCHS["amd"] for c in cards):
+            why.append("the AMD engine is built for RDNA4 cards (gfx1201: Radeon AI PRO R9700, RX 9070), not " + cards[0].arch_name)
+    tested = TESTED.get(make, {})
+    archs = sorted({c.arch_name for c in cards})
+    counts = sorted({k for a in archs for k in tested.get(a, ())})
+    if 2 <= n <= MAX_CARDS and make in TESTED and n not in counts and not (len(archs) == 1 and archs[0] not in tested):
+        if allow_untested:
+            untested.append(f"{n} cards")
+        else:
+            ran = " and ".join(str(k) for k in counts) if counts else "no number of"
+            why.append(f"it has only been run on {ran} cards, not {n}")
+    if cards and not all(c.arch_name in tested for c in cards):
+        if allow_untested:
+            untested.append(f"card architecture {cards[0].arch_name}")
+        else:
+            ran = "/".join(tested) if tested else "no"
+            why.append(f"it has only been run on {ran} cards, not {cards[0].arch_name}")
+    if context > TESTED_CONTEXT:
+        if allow_untested:
+            untested.append(f"context {context}")
+        else:
+            why.append(f"it has only been run up to a context of {TESTED_CONTEXT}")
+    bad = sorted(t for t in model.routed_types if t not in EXPERT_TYPES)
+    if not model.routed_types:
+        why.append("this is not a model it knows (no routed experts)")
+    elif bad:
+        why.append("the model's routed experts use " + "/".join(bad) + ", which it does not read")
+    converts = bool(CONVERT_TRIGGERS & set(model.routed_types))
+    readable = CONVERTED_FROM if converts else {"Q8_0"}
+    if model.embd_type not in readable:
+        why.append(f"the token embeddings are {model.embd_type}, it needs Q8_0" if not converts else
+                   f"the token embeddings are {model.embd_type}, which it cannot convert to Q8_0")
+    if model.shexp_types and not set(model.shexp_types) - {"F32"} <= readable:
+        why.append("the shared expert is " + "/".join(sorted(set(model.shexp_types) - readable - {"F32"})) + ", which it cannot read" + ("" if converts else " (it needs Q8_0)"))
+    if model.output_type is not None and model.output_type not in readable:
+        why.append(f"the output head is {model.output_type}, which it cannot read" + ("" if converts else " (it needs Q8_0)"))
+    if model.ple_type is not None and model.ple_type not in PLE_TYPES:
+        why.append(f"the per-layer embedding table is {model.ple_type}, it needs IQ4_NL or Q8_0")
+    if (model.layers, model.experts) != (LAYERS, EXPERTS):
+        why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts)")
+    need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
+    need_ram = model.embd_ram_bytes / GIB + RAM_PINNED_BUFFERS_GIB + cache_mib / 1024
+    if cards and n >= 2 and min(c.room_mib for c in cards) / 1024 < need_vram:
+        has = f"{min(c.room_mib for c in cards) / 1024:.0f} GiB" + (" free" if any(c.free_mib is not None for c in cards) else "")
+        why.append(f"all the experts do not fit in the cards' memory (each card needs about {need_vram:.0f} GiB, has {has})")
+    if ram_available_gib < need_ram + RAM_SPARE_GIB:
+        why.append(f"there is not enough free RAM (about {need_ram + RAM_SPARE_GIB:.0f} GiB needed, {ram_available_gib:.0f} GiB free)")
+    facts = dict(arch="/".join(archs), routed_types=tuple(sorted(model.routed_types)))
+    if why:
+        return Decision(False, why, n, untested, need_vram, need_ram, **facts)
+    return Decision(True, [], n, untested, need_vram, need_ram, **facts)
 
 def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_dir: str | None, draft_vocab: str, context: int,
                  lanes: int = DEFAULT_LANES, vision: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB, dflash2_pack: str | None = None) -> dict:
@@ -93,6 +187,10 @@ def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_d
     cfg["drafting"] = "dflash2" if dflash2_pack else "mtp"
     cfg["split_engine_note"] = decision.line
     return cfg
+
+def probe_cards(indexes: list[int] | None = None) -> list[Card]:
+    cards = probe_nvidia_cards(indexes)
+    return cards or probe_amd_cards(indexes)
 
 def probe_amd_cards(indexes: list[int] | None = None, root: str = "/sys") -> list[Card]:
     import pathlib
@@ -173,16 +271,179 @@ def ram_gib() -> tuple[float, float]:
 def _flag(args: list, name: str) -> str | None:
     return str(args[args.index(name) + 1]) if name in args and args.index(name) + 1 < len(args) else None
 
+def mode(cfg: dict, environ: dict | None = None) -> str:
+    import os
+
+    env = environ if environ is not None else os.environ
+    raw = env.get("LITOR_SPLIT_ENGINE")
+    if raw is None or not str(raw).strip():
+        raw = cfg.get("split_engine")
+    if raw is True:
+        return "on"
+    if raw is False:
+        return "off"
+    return {"on": "on", "1": "on", "true": "on", "yes": "on", "off": "off", "0": "off", "false": "off", "no": "off"}.get(str(raw).strip().lower(), "auto")
+
 def wanted(cfg: dict, environ: dict | None = None) -> bool:
     return mode(cfg, environ) != "off"
 
+def _auto_gates(d: Decision, cards: list[Card], model: ModelFacts, chosen: str, mode_: str) -> Decision | None:
+    amd = cards[0].vendor == "amd"
+    if amd and mode_ != "on" and not set(model.routed_types) <= AUTO_SPLIT_AMD_EXPERT_TYPES:
+        return Decision(False, ["this model's experts (" + "/".join(sorted(set(model.routed_types) - AUTO_SPLIT_AMD_EXPERT_TYPES)) + ") run faster on the layer split on AMD today; the all-cards split engine starts for them only with --split-engine on"], d.cards)
+    if amd and mode_ != "on" and d.cards not in AUTO_SPLIT_AMD_CARD_COUNTS:
+        return Decision(False, [f"the all-cards split engine is not automatic on {d.cards} {cards[0].arch_name} cards; it starts only with --split-engine on"], d.cards)
+    if amd and mode_ != "on" and not all(c.arch_name in AUTO_SPLIT_AMD_ARCHS for c in cards):
+
+        return Decision(False, [f"the all-cards split engine is not automatic on {cards[0].arch_name} yet; it starts only with --split-engine on"], d.cards)
+    if not amd and chosen == "auto" and not all(c.cc in AUTO_SPLIT_BEATS_DFLASH2 for c in cards):
+        return Decision(False, ["on this card the layer split with DFlash2 has not been measured slower than the all-cards split engine"], d.cards)
+    return None
+
 ASSUMED_MODEL = ModelFacts(routed_types={"Q4_K": 1}, routed_bytes=0, embd_type="Q8_0", shexp_types={"Q8_0": 1}, embd_ram_bytes=0, layers=LAYERS, experts=EXPERTS)
+
+def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None = None, context: int = TESTED_CONTEXT, system: str | None = None,
+             allow_untested: bool = False, probe=None, ram=None, scan=None, exe_for_cards=None, kv: str | None = None) -> bool:
+    import os
+    import sys
+
+    try:
+        m = mode(cfg)
+        if m == "off":
+            return False
+        chosen = str(cfg.get("drafting") or "auto").lower()
+        if chosen == "off" or (chosen == "dflash2" and m != "on") or cfg.get("user_args") or cfg.get("replicas"):
+            return False
+        if kv not in (None, "int8"):
+            return False
+        system = system or ("linux" if sys.platform.startswith("linux") else sys.platform)
+        cards = (probe or probe_cards)(indexes) if system == "linux" else []
+        total, avail = (ram or ram_gib)()
+        model = ASSUMED_MODEL
+        if native and os.path.isfile(native):
+            model = (scan or scan_model)(native)
+        experimental_ok = m == "on" and bool(cards) and cards[0].vendor == "amd"
+        d = decide(enabled=True, system=system, cards=cards, ram_total_gib=total, ram_available_gib=avail, model=model, context=context,
+                   allow_untested=allow_untested or experimental_ok)
+        if not d.use_split or _auto_gates(d, cards, model, chosen, m) is not None:
+            return False
+        if exe_for_cards is not None:
+            amd = cards[0].vendor == "amd"
+            if not (exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)):
+                return False
+        return True
+    except Exception:
+        return False
+
+def apply_to_config(cfg: dict, *, exe_for_cards, system: str | None = None, allow_untested: bool = False, probe=None, ram=None,
+                    scan=None, data_dir: str | None = None, mode_: str | None = None) -> Decision:
+    m = mode_ or mode(cfg)
+    if m == "off":
+        return Decision(False, ["the all-cards split engine is turned off"], quiet=True)
+    d = _apply(cfg, exe_for_cards=exe_for_cards, system=system, allow_untested=allow_untested, probe=probe, ram=ram, scan=scan, data_dir=data_dir,
+               mode_=m)
+    if m == "auto" and not d.use_split:
+        d.quiet = True
+    record_launch_manifest(d, m)
+    return d
 
 def auto_rule(d: Decision) -> dict | None:
     if not d.arch or "/" in d.arch or not d.arch.startswith("gfx"):
         return None
     return {"architecture": d.arch in AUTO_SPLIT_AMD_ARCHS, "card_count": d.cards in AUTO_SPLIT_AMD_CARD_COUNTS,
             "expert_types": bool(d.routed_types) and set(d.routed_types) <= AUTO_SPLIT_AMD_EXPERT_TYPES}
+
+def record_launch_manifest(d: Decision, mode_: str, environ: dict | None = None) -> bool:
+    import json
+    import os
+
+    target = (os.environ if environ is None else environ).get("LITOR_MANIFEST")
+    if not target:
+        return False
+    try:
+        doc = {"manifest_version": 1, "launch": {
+            "split_engine_mode": mode_, "engine": "all-cards-split" if d.use_split else "native-layer-split", "reasons": list(d.reasons),
+            "cards": d.cards, "card_arch": d.arch, "routed_types": list(d.routed_types), "untested": list(d.untested),
+            "need_vram_gib": round(d.need_vram_gib, 1), "need_ram_gib": round(d.need_ram_gib, 1), "amd_auto_rule": auto_rule(d)}}
+        path = target + ".launch.json"
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(doc, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan, data_dir, mode_: str = "auto") -> Decision:
+    import pathlib
+    import sys
+
+    system = system or ("linux" if sys.platform.startswith("linux") else sys.platform)
+    args = [str(a) for a in cfg.get("args") or []]
+    native = _flag(args, "--native")
+    if not native:
+        return Decision(False, ["this model is not a single GGUF file set"])
+
+    chosen = str(cfg.get("drafting") or "auto").lower()
+
+    if chosen == "dflash2" and mode_ != "on":
+        return Decision(False, ["DFlash2 drafting was chosen, which the all-cards split engine does not run"])
+    if chosen == "off":
+        return Decision(False, ["drafting is off, and the all-cards split engine needs the draft layer"])
+    if cfg.get("user_args") or cfg.get("replicas"):
+        return Decision(False, ["this run config has engine arguments of its own or replicas, which the all-cards split engine does not take"])
+    kv = _flag(args, "--kv")
+    if kv not in (None, "int8"):
+        return Decision(False, [f"the conversation memory format is {kv}, the all-cards split engine keeps int8"])
+    gpus = cfg.get("gpu")
+    indexes = [int(g) for g in gpus] if isinstance(gpus, list) else ([int(gpus)] if isinstance(gpus, int) else None)
+    cards = (probe or probe_cards)(indexes) if system == "linux" else []
+    total, avail = (ram or ram_gib)()
+    try:
+        model = (scan or scan_model)(native)
+    except Exception as e:
+        return Decision(False, [f"the model file could not be read ({type(e).__name__})"])
+    context = int(_flag(args, "--max-context") or 8192)
+
+    experimental_ok = mode_ == "on" and bool(cards) and cards[0].vendor == "amd"
+    d = decide(enabled=True, system=system, cards=cards, ram_total_gib=total, ram_available_gib=avail, model=model, context=context,
+               allow_untested=allow_untested or experimental_ok)
+    if not d.use_split:
+        return d
+    gate = _auto_gates(d, cards, model, chosen, mode_)
+    if gate is not None:
+        return gate
+    amd = cards[0].vendor == "amd"
+
+    exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
+    if not exe:
+        return Decision(False, [f"this engine package has no litor-split-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
+    df2_pack = None
+    mtp = _flag(args, "--mtp")
+    if chosen == "dflash2":
+        if not exe_takes_dflash2(exe):
+            return Decision(False, ["DFlash2 drafting was chosen, which the all-cards split engine does not run"], d.cards)
+        from litor_ctl import drafting
+        folder = data_dir or drafting.data_dir_of(args)
+        if not folder or not drafting.pack_ready(folder):
+            return Decision(False, [NO_DF2_PACK], d.cards)
+        df2_pack = str(drafting.pack_path(folder))
+    elif not mtp:
+        return Decision(False, ["the model has no draft layer files (--mtp)"], d.cards)
+    vocab = None
+    for folder in (pathlib.Path(exe).parent, pathlib.Path(data_dir) if data_dir else None, pathlib.Path(cfg.get("cwd") or ".") / "data"):
+        if folder and (folder / "draft_vocab_en.bin").is_file():
+            vocab = str(folder / "draft_vocab_en.bin")
+            break
+    if not vocab:
+        return Decision(False, ["draft_vocab_en.bin is missing"], d.cards)
+    lanes = int(cfg.get("parallel") or _flag(args, "--batch") or (AMD_DEFAULT_LANES if amd else DEFAULT_LANES))
+    new = split_config(cfg, d, exe=exe, native=native, mtp_dir=mtp, draft_vocab=vocab, context=context, lanes=lanes,
+                       vision=bool(cfg.get("vision")) or "--vision" in args, dflash2_pack=df2_pack)
+    cfg.clear()
+    cfg.update(new)
+    return d
 
 NO_DF2_PACK = "the DFlash2 drafter isn't downloaded yet"
 
@@ -205,3 +466,53 @@ def exe_takes_dflash2(exe) -> bool:
     except (OSError, ValueError):
         return False
 
+def exe_finder(cfg: dict):
+    import pathlib
+
+    def exe_for(n: int, cc: int | None = None, arch: str | None = None):
+        from litor_ctl import engine_component as EC
+        exe = cfg.get("exe")
+        try:
+            real = EC.expand(exe, cfg, full=False) if EC.is_reference(exe) else exe
+        except Exception:
+            return None
+        for name in ((f"litor-split-{n}-{arch}", f"litor-split-{n}-amd") if arch else ((f"litor-split-{n}-sm{cc}",) if cc else ()) + (f"litor-split-{n}",)):
+            p = pathlib.Path(str(real)).parent / name
+            if p.is_file():
+                return str(p)
+        return None
+
+    return exe_for
+
+def split_plan_line(gb: float | None = None) -> str:
+    return "Drafting: MTP (the all-cards split engine uses the MTP draft layer" + (f", {gb:g} GB)" if gb else ")")
+
+def draft_layer_present(folder: str) -> bool:
+    import pathlib
+
+    try:
+        return pathlib.Path(folder).is_dir() and any(pathlib.Path(folder).iterdir())
+    except OSError:
+        return False
+
+def apply_run_config(cfg: dict, *, allow_untested: bool = False, exe_for_cards=None, **facts) -> tuple[Decision, str, bool]:
+    m = mode(cfg)
+    if m == "off":
+        return Decision(False, ["the all-cards split engine is turned off"], quiet=True), "", False
+    args = [str(a) for a in cfg.get("args") or []]
+    mtp_dir = _flag(args, "--mtp")
+
+    if mtp_dir and not draft_layer_present(mtp_dir) and not (str(cfg.get("drafting") or "").lower() == "dflash2" and m == "on"):
+        line = "The all-cards split engine needs the model's draft layer (the MTP), which is not downloaded; using the normal layer split."
+        return Decision(False, [line], quiet=m != "on"), (line if m == "on" else ""), True
+    before = dict(cfg)
+    try:
+        d = apply_to_config(cfg, exe_for_cards=exe_for_cards or exe_finder(cfg), allow_untested=allow_untested, **facts)
+    except Exception as e:
+        cfg.clear()
+        cfg.update(before)
+        line = f"The all-cards split engine was left out ({type(e).__name__}). Using the normal layer split."
+        return Decision(False, [line], quiet=m != "on"), (line if m == "on" else ""), True
+    if d.quiet:
+        return d, "", False
+    return d, d.line, not d.use_split

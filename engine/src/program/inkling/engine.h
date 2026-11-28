@@ -84,6 +84,8 @@ namespace
                         runs.push_back({i, 1});
                 }
             size_t rows = 0;
+            for (const auto &r : runs)
+                rows += r.second;
             if (rows > img_cap)
             {
                 if (img)
@@ -94,6 +96,32 @@ namespace
             img_row.assign(ids.size(), -1);
             std::string err;
             size_t row = 0;
+            for (const auto &r : runs)
+            {
+                i32 head[5] = {};
+                if (std::fread(head, sizeof(head), 1, f) != 1 || head[0] != 0x31455653)
+                    err = "the embeddings file is not litor-vision's";
+                else if ((size_t)head[4] != n)
+                    err = "the picture reader's rows are not this model's width";
+                else if ((size_t)head[1] != r.second)
+                    err = "the prompt and its images do not match";
+                else if (std::fread(img + row * n, sizeof(float), r.second * n, f) != r.second * n)
+                    err = "the embeddings file is cut short";
+                if (!err.empty())
+                    break;
+                u32 h = 2166136261u;
+                const unsigned char *bytes =
+                    reinterpret_cast<const unsigned char *>(img + row * n);
+                for (size_t b = 0; b < r.second * n * sizeof(float); ++b)
+                    h = (h ^ bytes[b]) * 16777619u;
+                for (size_t k = 0; k < r.second; ++k)
+                {
+                    ids[r.first + k] =
+                        -1 - (i32)((h ^ ((u32)k * 0x9E3779B1u)) & 0x7fffffffu);
+                    img_row[r.first + k] = (i32)(row + k);
+                }
+                row += r.second;
+            }
             if (err.empty() && std::fgetc(f) != EOF)
                 err = "the prompt and its images do not match";
             std::fclose(f);
@@ -142,6 +170,18 @@ namespace
             std::swap(marks, slots[slot].marks);
             std::swap(graphs, slots[slot].graphs);
             select_slot(s, slot);
+        }
+
+        fn slot_swap_cache(int a, int b) -> void
+        {
+            if (a == b || s.batch_slots <= 1)
+                return;
+            std::swap(slot_held(a), slot_held(b));
+            std::swap(slot_marks(a), slot_marks(b));
+            auto &ga = a == s.active_slot ? graphs : slots[a].graphs;
+            auto &gb = b == s.active_slot ? graphs : slots[b].graphs;
+            std::swap(ga, gb);
+            swap_slot_kv(s, a, b);
         }
 
         static fn slot_prefix_len(
@@ -356,6 +396,15 @@ namespace
                     { kv += b; });
             const size_t live_b = carried_bytes(len);
             size_t need = (size_t)len * sizeof(i32) + live_b + kv;
+
+            for (size_t i = parked.size(); i-- > 0;)
+            {
+                const auto &t = parked[i].tokens;
+                if ((int)t.size() > len || !std::equal(t.begin(), t.end(), held.begin()))
+                    continue;
+                park_bytes -= parked[i].bytes;
+                parked.erase(parked.begin() + i);
+            }
             if (need > park_budget)
             {
                 std::fprintf(stderr,
@@ -367,6 +416,17 @@ namespace
             }
 
             std::vector<size_t> keep;
+            auto try_keep = [&](size_t idx)
+            {
+                if ((int)keep.size() >= max_parked_marks || idx >= marks.size() || !marks[idx] || marks[idx]->len >= len)
+                    return;
+                if (std::find(keep.begin(), keep.end(), idx) != keep.end())
+                    return;
+                if (need + marks[idx]->state.size() > park_budget)
+                    return;
+                need += marks[idx]->state.size();
+                keep.push_back(idx);
+            };
             if (!marks.empty())
             {
                 try_keep(marks.size() - 1);
@@ -375,6 +435,16 @@ namespace
                     try_keep(i);
             }
             std::sort(keep.begin(), keep.end());
+            while (!parked.empty() && (park_bytes + need > park_budget || (int)parked.size() >= park_slots))
+            {
+                const auto oldest =
+                    std::min_element(parked.begin(), parked.end(),
+                                     [](const parked_t &a, const parked_t &b)
+                                     { return a.used < b.used; });
+                park_bytes -= oldest->bytes;
+                parked.erase(oldest);
+                ++park_evictions;
+            }
             cuda_ok(cudaStreamSynchronize(stream), "park");
             parked_t p;
             p.tokens = held;
@@ -476,6 +546,7 @@ namespace
         fn capture(int len) const -> std::unique_ptr<checkpoint>
         {
             cuda_ok(cudaStreamSynchronize(stream), "checkpoint");
+            auto c = std::make_unique<checkpoint>();
             c->len = len;
             c->state.resize(carried_bytes(len));
             size_t at = 0;
@@ -538,6 +609,19 @@ namespace
                 live_len = marks[live_mi]->len;
 
             const park_match pm = find_parked(prompt);
+            if (pm.len > live_len)
+            {
+                parked_t target = std::move(parked[pm.idx]);
+                parked.erase(parked.begin() + pm.idx);
+                park_bytes -= target.bytes;
+                park();
+                const int len = restore_parked(std::move(target), pm.len, pm.mark_i);
+                std::fprintf(stderr,
+                             "litor serve: resume: reused=%d/%d (unparked; "
+                             "prev_live=%d shared=%d)\n",
+                             len, n, live_was, shared);
+                return len;
+            }
             if (live_len > 0)
             {
                 if (live_mi >= 0)
@@ -576,6 +660,185 @@ namespace
             result r;
             bool cont = false;
         };
+
+        template <class emit_fn, class stop_fn, class progress_fn, class resume_fn>
+        fn generate(const std::vector<i32> &prompt, int max_new, const sampling &sp,
+                    emit_fn emit, stop_fn stop, progress_fn progress,
+                    resume_fn on_resume, int pen_from = -1) -> result
+        {
+            result r;
+            const auto t0 = steady::now();
+            if (s.batch_slots > 1)
+            {
+                int best = -1, best_len = 0, empty_slot = -1;
+                for (int k = 0; k < s.batch_slots; ++k)
+                {
+                    const int ml =
+                        slot_prefix_len(slot_held(k), slot_marks(k), prompt);
+                    if (ml > best_len)
+                        best_len = ml, best = k;
+                    if (empty_slot < 0 && slot_held(k).empty())
+                        empty_slot = k;
+                }
+                if (best >= 0)
+                    slot_use(best);
+                else if (empty_slot >= 0)
+                    slot_use(empty_slot);
+                else
+                    slot_use(0);
+            }
+            const int n = (int)prompt.size(), start = resume(prompt);
+            release_context(m, s, std::min(s.n_ctx, n + max_new), stream);
+            r.reused = start;
+            r.prompt_read = n - start;
+            on_resume(start);
+
+            for (int p = start; p < n - 1;)
+            {
+                const int n_tok = window(n - 1 - p);
+                pass(prompt.data() + p, p, n_tok, false);
+                p += n_tok;
+                cuda_ok(cudaStreamSynchronize(stream), "the prompt");
+                progress(p, p - start, 1e3 * seconds(t0, steady::now()));
+                if (stop())
+                {
+                    r.finish = "cancel";
+                    r.prompt_read = p - start;
+                    r.prompt_ms = 1e3 * seconds(t0, steady::now());
+                    return r;
+                }
+            }
+            if (n > 1 && (marks.empty() || marks.back()->len != n - 1))
+                add_mark(n - 1);
+            std::vector<i32> pen_hist;
+            if (pen_from >= 0 && pen_from + 1 < n)
+                pen_hist.assign(prompt.begin() + pen_from + 1, prompt.end());
+            pass(prompt.data() + n - 1, n - 1, 1);
+            i32 last = pick(0, n - 1, sp, pen_hist);
+            progress(n, n - start, 1e3 * seconds(t0, steady::now()));
+            const auto t1 = steady::now();
+            r.prompt_ms = 1e3 * seconds(t0, t1);
+            r.tokens.push_back(last);
+            pen_hist.push_back(last);
+            emit(last);
+            if (!sp.penalized())
+            {
+                if (last == m.hp.eos)
+                    r.finish = "stop";
+                i32 read = last;
+                const int n_new =
+                    last == m.hp.eos
+                        ? 0
+                        : std::min(max_new - (int)r.tokens.size(), s.n_ctx - n);
+                auto take = [&](i32 t)
+                {
+                    held.push_back(read);
+                    read = t;
+                    r.tokens.push_back(t);
+                    emit(t);
+                    if (t == m.hp.eos)
+                        r.finish = "stop";
+                    else if (stop())
+                        r.finish = "cancel";
+                    else
+                        return true;
+                    return false;
+                };
+
+                if (draft && path == expert_path::fast && sp.temperature <= 0.0f)
+                    speculate(m, s, graphs, *draft, last, n, n_new, stream, take);
+                else
+                    chained(m, s, graphs, last, n, n_new, sp, stream, take, draft);
+                r.decode_ms = 1e3 * seconds(t1, steady::now());
+                return r;
+            }
+            for (int pos = n;; ++pos)
+            {
+                if (last == m.hp.eos)
+                {
+                    r.finish = "stop";
+                    break;
+                }
+                if ((int)r.tokens.size() >= max_new || pos + 1 > s.n_ctx)
+                    break;
+                if (stop())
+                {
+                    r.finish = "cancel";
+                    break;
+                }
+                pass(&last, pos, 1);
+                last = pick(0, pos, sp, pen_hist);
+                r.tokens.push_back(last);
+                pen_hist.push_back(last);
+                emit(last);
+            }
+            r.decode_ms = 1e3 * seconds(t1, steady::now());
+            return r;
+        }
+
+        template <class emit_fn, class stop_fn, class progress_fn, class resume_fn,
+                  class step_fn>
+        fn admit_slot(int slot, const std::vector<i32> &prompt, int max_new,
+                      const sampling &sp, int pen_from, emit_fn emit, stop_fn stop,
+                      progress_fn progress, resume_fn on_resume,
+                      step_fn step_others) -> admit_result
+        {
+            admit_result out;
+            result &r = out.r;
+            const auto t0 = steady::now();
+            int best = slot;
+            int best_len =
+                slot_prefix_len(slot_held(slot), slot_marks(slot), prompt);
+            for (int k = 0; k < s.batch_slots; ++k)
+            {
+                if (k == slot || slots[k].active)
+                    continue;
+                const int ml = slot_prefix_len(slot_held(k), slot_marks(k), prompt);
+                if (ml > best_len)
+                    best_len = ml, best = k;
+            }
+            if (best != slot)
+                slot_swap_cache(slot, best);
+            slot_use(slot);
+            const int n = (int)prompt.size(), start = resume(prompt);
+            release_context(m, s, std::min(s.n_ctx, n + max_new), stream);
+            r.reused = start;
+            r.prompt_read = n - start;
+            on_resume(start);
+            for (int p = start; p < n - 1;)
+            {
+                slot_use(slot);
+                const int n_tok = window(n - 1 - p);
+                pass(prompt.data() + p, p, n_tok, false);
+                p += n_tok;
+                cuda_ok(cudaStreamSynchronize(stream), "the prompt");
+                progress(p, p - start, 1e3 * seconds(t0, steady::now()));
+                if (stop())
+                {
+                    r.finish = "cancel";
+                    r.prompt_read = p - start;
+                    r.prompt_ms = 1e3 * seconds(t0, steady::now());
+                    return out;
+                }
+                if (active_count() > 0)
+                    step_others();
+            }
+            slot_use(slot);
+            if (n > 1 && (marks.empty() || marks.back()->len != n - 1))
+                add_mark(n - 1);
+            std::vector<i32> reply;
+            if (pen_from >= 0 && pen_from + 1 < n)
+                reply.assign(prompt.begin() + pen_from + 1, prompt.end());
+            pass(prompt.data() + n - 1, n - 1, 1);
+            const i32 last = pick(0, n - 1, sp, reply);
+            progress(n, n - start, 1e3 * seconds(t0, steady::now()));
+            const auto t1 = steady::now();
+            r.prompt_ms = 1e3 * seconds(t0, t1);
+            r.tokens.push_back(last);
+            reply.push_back(last);
+            emit(last);
+            return out;
+        }
 
         template <class bt_fn, class bdone_fn>
         fn step_batch(std::atomic<bool> *slot_stop, bt_fn emit_bt,

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from litor_ctl import feed as feedmod, shape_engine
@@ -21,9 +22,20 @@ UNAVAILABLE_UNKNOWN = "this Litor version doesn't know this model yet: update Li
 
 UNAVAILABLE_POLICY = "warn_allow"
 
+def unavailable_reason(family: str) -> str:
+    return UNAVAILABLE_ENGINE if family in feedmod.MODEL_FAMILIES_INSTALLABLE else UNAVAILABLE_UNKNOWN
+
 def cache_file(root: str | os.PathLike | None = None) -> Path:
     from litor_ctl import engine_component, updater
     return updater.updates_dir(Path(root) if root else engine_component.components_dir()) / CACHE_NAME
+
+@dataclass
+class Loaded:
+    models: tuple = ()
+    dropped: tuple = ()
+    via: str = "none"
+    sequence: int | None = None
+    notes: list = field(default_factory=list)
 
 class _ByQuant(str):
 
@@ -47,6 +59,12 @@ def _endpoint(setup) -> str:
 
 def _urlbase(repo: str, revision: str, endpoint: str) -> str:
     return f"{endpoint}/{repo}/resolve/{revision}/"
+
+@dataclass
+class Applied:
+    registered: list = field(default_factory=list)
+    unavailable: dict = field(default_factory=dict)
+    skipped: list = field(default_factory=list)
 
 def _skip(result: Applied, model, why: str) -> None:
     line = f"The update feed's model {model.id!r} is left out: {why}"
@@ -83,4 +101,18 @@ def _licence(model) -> str:
 
 def _dirs(model) -> set[str]:
     return {f.repo_path.rpartition("/")[0] for q in model.quants for f in q.files}
+
+def _mac_entries(model, keys: dict) -> None:
+    try:
+        from litor_ctl import mac_fit
+    except Exception:
+        return
+    if any(len(q.files) > 2 for q in model.quants):
+        return
+    for q in model.quants:
+        key = keys[q.name]
+        mac_fit.MAC_MODELS[key] = {"shard1_gb": round(q.download_bytes / 1e9, 1), "tested": False, "family": model.id, "shards": len(q.files), "no_mtp": model.drafter == "none"}
+        mac_fit.MAC_ABOUT[key] = q.about or f"{q.name} quantization"
+    if model.id not in mac_fit.FEED_FAMILIES:
+        mac_fit.FEED_FAMILIES.append(model.id)
 

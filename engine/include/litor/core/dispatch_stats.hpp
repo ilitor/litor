@@ -71,6 +71,7 @@ namespace litor::dispatch
             if (!on_)
                 return;
             std::lock_guard<std::mutex> lk(m_);
+            auto it = intern_.find(text);
             uint16_t id;
             if (it == intern_.end())
             {
@@ -114,6 +115,21 @@ namespace litor::dispatch
                 }
             o += "},\n \"counts\": [\n";
             first = true;
+            for (const auto &kv : map_)
+            {
+                const Key &k = kv.first;
+                char b[512];
+                const int sc = k.scope == 0 ? -1 : (k.scope - 1) / 4, kd = k.scope == 0 ? -1 : (k.scope - 1) % 4;
+                if (k.cat == kStr)
+                    std::snprintf(b, sizeof b, "%s  {\"scope\": [%d, %d], \"cat\": \"str\", \"key\": \"%s\", \"n\": %llu}", first ? "" : ",\n",
+                                  sc, kd, k.var < names_.size() ? names_[k.var].c_str() : "?", (unsigned long long)kv.second);
+                else
+                    std::snprintf(b, sizeof b,
+                                  "%s  {\"scope\": [%d, %d], \"cat\": %u, \"var\": %u, \"type\": %u, \"ncols\": %u, \"n_in\": %u, \"n_out\": %u, \"n\": %llu}",
+                                  first ? "" : ",\n", sc, kd, k.cat, k.var, k.t, k.ncols, k.n_in, k.n_out, (unsigned long long)kv.second);
+                o += b;
+                first = false;
+            }
             o += "\n ]\n}\n";
             return o;
         }
@@ -131,6 +147,17 @@ namespace litor::dispatch
         }
 
     private:
+        Stats()
+        {
+            const char *e = std::getenv("LITOR_DISPATCH_STATS");
+            on_ = e == nullptr || e[0] != '0';
+            for (auto &r : launches_)
+                for (auto &c : r)
+                    c.store(0);
+            if (on_)
+                std::atexit([]
+                            { Stats::get().write_report(); });
+        }
         void note_capture_(int T, int kind) { note(("capture T" + std::to_string(T) + "/k" + std::to_string(kind)).c_str()); }
         bool on_ = true;
         std::mutex m_;

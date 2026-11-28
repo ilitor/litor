@@ -67,6 +67,39 @@ def memory_limit(self_cgroup: str = SELF_CGROUP, root: str = CGROUP_ROOT) -> int
     limits = [limit for limit, _, _ in limited_levels(self_cgroup, root)]
     return min(limits) if limits else None
 
+def clean_file_cache(stat_text: str, usage: int, v1: bool = False) -> int:
+    prefix = "total_" if v1 else ""
+    keys = {"inactive": prefix + "inactive_file", "active": prefix + "active_file",
+            "dirty": "total_dirty" if v1 else "file_dirty", "writeback": "total_writeback" if v1 else "file_writeback"}
+    seen: dict[str, int] = {}
+    active_bad = False
+    for line in stat_text.splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            continue
+        key, value = fields
+        name = next((k for k, v in keys.items() if v == key), None)
+        if name is None:
+            continue
+        ok = value.isdigit()
+        if name == "inactive":
+            if not ok or "inactive" in seen:
+                return 0
+        elif name == "active":
+            if not ok or "active" in seen:
+                active_bad = True
+                continue
+        elif not ok:
+            return 0
+        seen[name] = int(value)
+    if "inactive" not in seen:
+        return 0
+    cached = seen["inactive"] + (seen["active"] if "active" in seen and not active_bad else 0)
+    credit = min(cached, usage)
+    for name in ("dirty", "writeback"):
+        credit = max(credit - seen.get(name, 0), 0)
+    return credit
+
 def _level_room(limit: int, level: str, v1: bool) -> int:
     usage = _number(os.path.join(level, "memory.usage_in_bytes" if v1 else "memory.current"))
     if usage is None:

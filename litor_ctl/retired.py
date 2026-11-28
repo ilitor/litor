@@ -34,6 +34,9 @@ OWN_FILES = ("These are DeepSeek model files ({size} in {folder}). This version 
 OWN_FILES_NOSIZE = ("These are DeepSeek model files (in {folder}). This version of Litor no longer runs DeepSeek models; "
                     "nothing in the folder was changed. Choose a Qwen model instead.")
 
+SERVER = ("[litor] this config runs a DeepSeek model ({why}). This version of Litor no longer runs DeepSeek models, so the "
+          "server stops here. The model files were not changed.")
+
 LEFT_AS_IS = "{name}: a DeepSeek model, left as it is (this version of Litor no longer runs DeepSeek models)."
 
 WHY = {"arch": "arch deepseek41", "engine": "engine litor-dsv41", "tokenizer": "DeepSeek tokenizer", "gguf": "DeepSeek model file",
@@ -237,6 +240,9 @@ def own_files(path: Any) -> str:
     folder = p if p.is_dir() else p.parent
     found = where([folder])
     return OWN_FILES.format(size=size_words(found[1]), folder=found[0]) if found else OWN_FILES_NOSIZE.format(folder=folder)
+
+def server_line(reason: str) -> str:
+    return SERVER.format(why=WHY.get(reason, reason))
 
 def left_as_is(name: str) -> str:
     return LEFT_AS_IS.format(name=name)

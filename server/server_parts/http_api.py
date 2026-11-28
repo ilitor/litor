@@ -26,6 +26,37 @@ def anthropic_error_type(code: int, current) -> str:
              413: "request_too_large", 429: "rate_limit_error", 500: "api_error"}.get(code)
     return known or ("invalid_request_error" if code < 500 else current or "api_error")
 
+class Server(ThreadingHTTPServer):
+
+    allow_reuse_address = os.name != "nt"
+
+    request_queue_size = max(5, int(os.environ.get("LITOR_HTTP_BACKLOG") or 256))
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        if ":" in server_address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+
+    def server_bind(self):
+
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+    def server_close(self):
+
+        svc = getattr(self, "svc", None)
+        emb = getattr(svc, "embedder", None)
+        if emb is not None and hasattr(emb, "close"):
+            emb.close()
+        tel = getattr(svc, "telemetry", None)
+        if tel is not None and hasattr(tel, "close"):
+            tel.close()
+        super().server_close()
+
 def warn_tight_ram(arena_mib) -> None:
     if not isinstance(arena_mib, int) or arena_mib <= 0:
         return
@@ -152,6 +183,17 @@ def open_server_warning(port, public=False, tools=False) -> str:
         msg += " This address is on the public internet, so anyone who finds it can use it."
     return msg + " Add an API key to keep others out."
 
+def api_key_of(value):
+    if isinstance(value, (list, tuple)):
+        keys = [str(k).strip() for k in value]
+        if not keys or any(not k for k in keys):
+            raise ValueError("an API key was given but it is empty")
+        return keys
+    key = "" if value is None else str(value)
+    if key and not key_list(key):
+        raise ValueError("an API key was given but it is empty")
+    return key.strip()
+
 def key_matches(given: str, key) -> bool:
     raw = given.encode("latin-1", "replace")
     ok = False
@@ -197,6 +239,84 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
                "experimental_speed_projection")
 
+def load_shared_settings(path, warn=print) -> dict:
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        warn(f"[litor] the Chat settings in {path} are ignored ({e}); other apps use their own settings")
+        return {}
+    if not isinstance(doc, dict):
+        warn(f"[litor] the Chat settings in {path} are ignored (a JSON object was expected, found "
+             f"{type(doc).__name__}); other apps use their own settings")
+        return {}
+    out = {}
+    for key, value in doc.items():
+        try:
+            out.update(clean_shared_defaults({key: value}))
+        except ValueError as e:
+            warn(f"[litor] one Chat setting in {path} is skipped ({e}); the others still apply")
+    return out
+
+def clean_shared_defaults(d) -> dict:
+    if d is None:
+        return {}
+    if not isinstance(d, dict):
+        raise ValueError("defaults must be an object")
+    out = {}
+    for key, value in d.items():
+        if value is None or value == "":
+            continue
+        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if key == "reasoning_effort":
+            if value not in ("none", "low", "medium", "high"):
+                raise ValueError("reasoning_effort: none, low, medium or high")
+        elif key == "temperature":
+            if not number or not 0 <= value <= 2:
+                raise ValueError("temperature: 0..2")
+        elif key == "top_p":
+            if not number or not 0 < value <= 1:
+                raise ValueError("top_p: 0 < top_p <= 1")
+        elif key == "top_k":
+            if not number or value != int(value) or not 1 <= value <= 64:
+                raise ValueError("top_k: an integer 1..64")
+            value = int(value)
+        elif key in ("seed", "max_tokens"):
+            if not number or value != int(value) or value <= 0:
+                raise ValueError(f"{key}: a positive integer")
+            value = int(value)
+        elif key == "reasoning_budget_tokens":
+            if not number or value != int(value) or value < 0:
+                raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
+            value = int(value)
+        elif key == "experimental_speed_projection":
+            if not isinstance(value, bool):
+                raise ValueError("experimental_speed_projection: true or false")
+        else:
+            raise ValueError(f"unknown setting {key!r}")
+        out[key] = float(value) if key in ("temperature", "top_p") else value
+    return out
+
+def split_joined_args(cfg: dict) -> None:
+    args = cfg.get("args")
+    if not isinstance(args, list):
+        return
+    out, changed = [], []
+    for a in args:
+        m = re.match(r"^(--[A-Za-z0-9][A-Za-z0-9-]*)(?:\s+|=)(\S.*)$", a) if isinstance(a, str) else None
+        prev = out[-1] if out else None
+        in_value_place = isinstance(prev, str) and re.match(r"^--[A-Za-z0-9][A-Za-z0-9-]*$", prev) is not None
+        if m is None or in_value_place:
+            out.append(a)
+            continue
+        out += [m.group(1), m.group(2).strip()]
+        changed.append(a)
+    if changed:
+        cfg["args"] = out
+        print("[litor] the config's args hold " + ", ".join(repr(c) for c in changed) + " as one element each: split into the "
+              'flag and its value (write them as two elements, e.g. "--ple-io", "mmap")', flush=True)
+
 def read_config(path) -> dict:
     return parse_config_text(Path(path).read_text(encoding="utf-8-sig"), path)
 
@@ -233,7 +353,123 @@ def lift_reasoning_effort_arg(cfg: dict) -> None:
 
 SAMPLING_ALIASES = {"repeat_penalty": "repetition_penalty", "repeat_last_n": "penalty_last_n"}
 
+def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
+    if os.environ.get("LITOR_NO_PRESET"):
+        return cfg
+    say = say or (lambda line: print(line, flush=True))
+    try:
+        from litor_ctl import presets as _presets
+        out, applied = _presets.overlay(cfg)
+        if applied.get("applied"):
+            changes = {**(applied.get("args") or {}), **(applied.get("env") or {})}
+            note = applied.get("notice") or ""
+            say(f"[litor] saved tuning '{applied['preset']['name']}' applied: "
+                f"{' '.join(f'{k} {v}' for k, v in changes.items()) or 'the standard settings (nothing to change)'}"
+                f"{'; ' + note if note and 'identical' not in note else ''}")
+            for warning in applied.get("warnings") or []:
+                say(f"[litor] warning: {warning}")
+            if applied.get("state") == "soft":
+                say("[litor] this PC or engine changed since it was saved (" + "; ".join(applied["reasons"]) +
+                    "): a short re-check is available (litor presets recheck)")
+        elif applied.get("why_not"):
+            say(f"[litor] saved tuning '{applied['preset']['name']}' {applied['why_not']}; re-tune with litor tune auto")
+        return out
+    except Exception as e:
+        say(f"[litor] saved tuning could not be read ({type(e).__name__}); starting with the configuration as it is")
+        return cfg
+
+def sampling_defaults_from_config(cfg: dict) -> dict:
+    out = {}
+    block = dict(cfg.get("sampling") or {})
+    for alias, canon in SAMPLING_ALIASES.items():
+        if block.get(alias) is not None:
+            if block.get(canon) is not None:
+                raise SystemExit(f"[litor] config sampling: both {alias!r} and {canon!r} are set; they are the same "
+                                 f"setting, keep one")
+            block[canon] = block.pop(alias)
+    for key, value in block.items():
+        if value is None:
+            continue
+        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if key == "temperature":
+            if not number or value < 0:
+                raise SystemExit(f"[litor] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
+            out[key] = float(value)
+        elif key == "top_p":
+            if not number or not 0 < value <= 1:
+                raise SystemExit(f"[litor] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
+            out[key] = float(value)
+        elif key == "min_p":
+            if not number or not 0 <= value <= 1:
+                raise SystemExit(f"[litor] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
+            out[key] = float(value)
+        elif key == "top_k":
+            if not number or value != int(value) or not 1 <= value <= 64:
+                raise SystemExit(f"[litor] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            out[key] = int(value)
+        elif key == "presence_penalty":
+            if not number or value < 0:
+                raise SystemExit(f"[litor] config sampling.presence_penalty={value!r}: expected a number >= 0")
+            out[key] = float(value)
+        elif key == "frequency_penalty":
+            if not number or value < 0:
+                raise SystemExit(f"[litor] config sampling.frequency_penalty={value!r}: expected a number >= 0")
+            out[key] = float(value)
+        elif key == "repetition_penalty":
+            if not number or value <= 0:
+                raise SystemExit(f"[litor] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
+            out[key] = float(value)
+        elif key == "penalty_last_n":
+            if not number or value != int(value) or value < 0:
+                raise SystemExit(f"[litor] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
+            out[key] = int(value)
+        elif key == "seed":
+            if not number or value != int(value) or value <= 0:
+                raise SystemExit(f"[litor] config sampling.seed={value!r}: expected a positive integer")
+            out[key] = int(value)
+        elif key == "litor_tune":
+            if not isinstance(value, dict):
+                raise SystemExit(f"[litor] config sampling.litor_tune={value!r}: expected an object")
+            out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus")}
+        elif key == "experimental_speed_projection":
+            if not isinstance(value, bool):
+                raise SystemExit(f"[litor] config sampling.experimental_speed_projection={value!r}: expected true or "
+                                 "false (the default for requests that leave it out, when the engine has the vector)")
+            out[key] = value
+        else:
+            print(f"[litor] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
+    return out
+
 SPLIT_KEYS = ("split_fallback", "split_engine_note")
+
+def check_request_sampling(req) -> None:
+    if isinstance(req, dict):
+        if req.get("repeat_penalty") is not None and req.get("repetition_penalty") is None:
+            req["repetition_penalty"] = req["repeat_penalty"]
+        rl = req.get("repeat_last_n")
+        if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
+            req["penalty_last_n"] = rl
+    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
+                         ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
+                         ("penalty_last_n", True), ("seed", True)):
+        value = (req or {}).get(key)
+        if value is None:
+            continue
+        if isinstance(value, str) and value.strip():
+            try:
+                num = float(value)
+                num = int(num) if integer and num == int(num) else (num if not integer else None)
+                if integer and num is None:
+                    raise ValueError
+                if not integer and re.fullmatch(r"\s*[+-]?\d+\s*", value):
+                    num = int(value)
+            except (ValueError, OverflowError):
+                raise ValueError(f"{key}: {'an integer' if integer else 'a number'}") from None
+            if num != num or num in (float("inf"), float("-inf")):
+                raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
+            req[key] = value = num
+        if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
+            raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
 
 CARD_PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty")
 
@@ -296,6 +532,45 @@ def with_component_engine(cfg: dict) -> dict:
         cfg = hipblaslt_tuning.apply(cfg, Path(cfg["exe"]).parent, say=lambda line: print(line, flush=True))
     return cfg
 
+def _history_call_names(req) -> list:
+    names = []
+    calls = []
+    results = {}
+    for message in req.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "tool":
+            results[message.get("tool_call_id")] = _result_text(message.get("content"))
+        content = message.get("content")
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                results[block.get("tool_use_id")] = _result_text(block.get("content"))
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            calls.append(((call.get("function") or {}).get("name") if isinstance(call, dict) else None,
+                          call.get("id") if isinstance(call, dict) else None))
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                calls.append((block.get("name"), block.get("id")))
+    items = req.get("input")
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and item.get("type") in ("function_call_output", "custom_tool_call_output"):
+            results[item.get("call_id")] = _result_text(item.get("output"))
+        if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+            name = item.get("name")
+            if isinstance(name, str) and name and isinstance(item.get("namespace"), str) and item["namespace"]:
+                name = f"{item['namespace']}.{name}"
+            calls.append((name, item.get("call_id")))
+    kept = {}
+    for name, call_id in calls:
+        refused = call_id is not None and call_id in results and _refusal(results[call_id])
+        kept[name] = kept.get(name, False) or not refused
+    for name, _ in calls:
+        if kept.get(name) and name not in names:
+            names.append(name)
+    return names
+
 def _result_text(content) -> str:
     if isinstance(content, str):
         return content
@@ -343,3 +618,13 @@ def tool_call_recovery_setting(cfg: dict) -> bool:
 
 FAULTHANDLER_OFF = "LITOR_NO_FAULTHANDLER"
 
+def arm_faulthandler(env: dict | None = None) -> bool:
+    target = os.environ if env is None else env
+    if target.get(FAULTHANDLER_OFF) == "1":
+        return False
+    try:
+        import faulthandler
+        faulthandler.enable(all_threads=True)
+        return True
+    except Exception:
+        return False

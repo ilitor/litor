@@ -36,6 +36,8 @@ ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
 _STARTED_HOSTS: dict[str, subprocess.Popen] = {}
 
+HELPER_GONE = "The helper program that runs this model stopped by itself, or does not answer."
+
 def _is_private(details: os.stat_result, path: Path) -> bool:
     if WINDOWS:
         try:
@@ -239,6 +241,62 @@ def _host_lease_active(name: str) -> bool:
     finally:
         os.close(descriptor)
 
+def _write_new(path: Path, data: bytes) -> int:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+
+        if not _lock_file(descriptor, exclusive=True):
+            raise OSError(errno.EWOULDBLOCK, "the runtime lease is held")
+        with os.fdopen(os.dup(descriptor), "wb") as stream:
+            stream.write(data)
+            stream.flush()
+        os.fsync(descriptor)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        path.unlink(missing_ok=True)
+        raise
+
+def _rpc(name: str, command: str, *, timeout: float = 5, params: dict | None = None) -> dict:
+    state = _read_state(name)
+    if state is None:
+        raise ProfileError("runtime is not managed or is stopped", 3)
+    request = {"token": state["token"], "command": command}
+    if params:
+        request.update(params)
+    raw = (json.dumps(request) + "\n").encode("utf-8")
+
+    try:
+        client = owner_transport.connect(state["socket"], timeout=timeout)
+    except OSError:
+        raise ProfileError(HELPER_GONE, 3) from None
+    try:
+        try:
+            client.sendall(raw)
+            answer = bytearray()
+            while len(answer) <= MAX_MESSAGE:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                answer.extend(chunk)
+                if b"\n" in chunk:
+                    break
+        except socket.timeout:
+            raise ProfileError("runtime operation wait expired; inspect runtime status", 8) from None
+        except OSError:
+            raise ProfileError(HELPER_GONE, 3) from None
+    finally:
+        client.close()
+    if len(answer) > MAX_MESSAGE:
+        raise ProfileError("runtime control response is too large", 6)
+    try:
+        result = json.loads(answer.split(b"\n", 1)[0])
+    except (ValueError, UnicodeError):
+        raise ProfileError("runtime control returned an invalid response", 6) from None
+    if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+        raise ProfileError("runtime control returned an invalid response", 6)
+    return result
+
 def status(name: str) -> dict:
     state = _read_state(name)
     if state is None:
@@ -251,6 +309,12 @@ def status(name: str) -> dict:
         return {"ok": False, "profile": name, "state": "stale", "error": "owner_host_lost",
                 "next_action": "runtime start will recover after the owned child exits", "exit_code": 6}
     return _rpc(name, "status")
+
+def _start_candidate(name: str) -> tuple[dict, str]:
+    from litor_cli.cli import _launch_plan
+    plan, _ = _launch_plan(name)
+    digest = hashlib.sha256(Path(plan["source_config"]).read_bytes()).hexdigest()
+    return plan, digest
 
 def _engine_preflight(plan: dict) -> None:
     try:

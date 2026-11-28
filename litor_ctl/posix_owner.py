@@ -40,3 +40,35 @@ def _owner_name(uid: int) -> str:
     except (ImportError, KeyError):
         return f"user {uid}"
 
+def fix_target(path: str | os.PathLike) -> Path:
+    target = Path(path)
+    home = Path.home()
+    uid = os.getuid()
+    best = target
+    current = target
+    for _ in range(6):
+        parent = current.parent
+        if parent == current or parent == home or parent == Path(parent.anchor):
+            break
+        try:
+            if parent.lstat().st_uid == uid:
+                break
+        except OSError:
+            break
+        best = parent
+        current = parent
+    return best
+
+def owner_only_text(text: str, path: str | os.PathLike) -> str:
+    if not POSIX:
+        return text
+    try:
+        owner = os.lstat(path).st_uid
+    except OSError:
+        return text
+    if owner == os.getuid():
+        return text
+    subject = text.split(" must ")[0].split(" is not ")[0].strip()
+    target = fix_target(path)
+    return (f"{subject} belongs to {_owner_name(owner)}, not to you (usually from running Litor once with sudo). "
+            f"Run this once, then try again: sudo chown -R \"$USER\" {target}")

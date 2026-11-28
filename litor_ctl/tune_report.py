@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 
 FILE_NAME = "last-tune-report.txt"
+NONE_YET = "No tune has been run yet."
+
 POINTER = "Why each setting was or was not chosen: litor tune report"
 
 def _rate(value: Any) -> str | None:

@@ -18,6 +18,13 @@ def wants(argv=None) -> bool:
             return True
     return False
 
+def marker_path(profile: str | None = None, state_base: Path | None = None) -> Path:
+    if state_base is None:
+        from litor_ctl import paths
+        state_base = paths.state_base()
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in (profile or "server"))[:80]
+    return Path(state_base) / f"{MARKER_PREFIX}{safe}.json"
+
 def _token(pid: int) -> str | None:
     try:
         from litor_ctl import procs
@@ -39,6 +46,14 @@ def oomd_killed_since(epoch: float, run=subprocess.run) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0 and any("systemd-oomd killed" in line for line in (done.stdout or "").splitlines())
+
+def previous_end_words(marker: dict | None, *, journal=oomd_killed_since) -> str:
+    if not isinstance(marker, dict) or not _gone(marker):
+        return ""
+    started = marker.get("started")
+    if isinstance(started, (int, float)) and journal(float(started)):
+        return OOMD_WORDS
+    return UNCLEAN_WORDS
 
 def end(path: Path | None) -> None:
     if path is None:

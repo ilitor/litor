@@ -5,6 +5,23 @@
 fn kernel_bench(const model_t &m, state_t &s, cudaStream_t stream) -> void
 {
     const hparams &hp = m.hp;
+    auto run = [&](const char *what, int count, auto body)
+    {
+        core::CapturedGraph g;
+        std::string err;
+        g.begin(stream, err);
+        for (int i = 0; i < count; ++i)
+            body();
+        g.end(stream, err);
+        g.launch(stream, err);
+        cudaStreamSynchronize(stream);
+        const auto t0 = steady::now();
+        for (int r = 0; r < 20; ++r)
+            g.launch(stream, err);
+        cudaStreamSynchronize(stream);
+        std::printf("kbench %-28s %7.2f us a node\n", what,
+                    seconds(t0, steady::now()) * 1e6 / 20 / count);
+    };
     const int n = hp.n_embd;
     s.pos[0] = 5;
     cudaMemcpy(s.pos_dev, s.pos, 4, cudaMemcpyHostToDevice);

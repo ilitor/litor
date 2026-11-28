@@ -1,0 +1,456 @@
+from __future__ import annotations
+
+import argparse
+import atexit
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+from litor_ctl import atomic as _atomic_mod
+from pathlib import Path
+from typing import Any
+
+def add_presets(sp: argparse._SubParsersAction) -> None:
+    pr = sp.add_parser("presets", help="saved tuning presets: list, apply, rename, delete, undo, re-check")
+    psp = pr.add_subparsers(dest="presets_command", required=True)
+
+    def common(x: argparse.ArgumentParser) -> argparse.ArgumentParser:
+        x.add_argument("--output", choices=("human", "json"), default="human")
+        return x
+
+    l = common(psp.add_parser("list", help="every saved preset (or those for one model/configuration)"))
+    l.add_argument("--model", default=None, help="only presets whose model or quant contains this text")
+    s = common(psp.add_parser("status", help="which preset a configuration would start with, and whether it is still valid"))
+    s.add_argument("target", help="a saved profile name or a run configuration (JSON)")
+    sh = common(psp.add_parser("show", help="one preset in full"))
+    sh.add_argument("preset")
+    ap = common(psp.add_parser("apply", help="make a preset the active one for its choices (the previous one is kept for undo)"))
+    ap.add_argument("preset")
+    rn = common(psp.add_parser("rename", help="give a preset another name"))
+    rn.add_argument("preset")
+    rn.add_argument("name")
+    de = common(psp.add_parser("delete", help="delete a preset"))
+    de.add_argument("preset")
+    un = common(psp.add_parser("undo", help="go back to the preset that was active before (or the standard settings)"))
+    un.add_argument("preset", help="a preset, or a configuration target with --config")
+    un.add_argument("--config", default=None, help="a profile name or run configuration whose slot to undo")
+    ex = common(psp.add_parser("export", help="write a preset to a file (or print it)"))
+    ex.add_argument("preset")
+    ex.add_argument("--file", default=None)
+    im = common(psp.add_parser("import", help="read a preset from a file"))
+    im.add_argument("file")
+    ef = common(psp.add_parser("effective", help="what a start with these choices will actually run: the saved tuning's values on top of the configuration"))
+    ef.add_argument("target", help="a saved profile name or a run configuration (JSON)")
+    of = common(psp.add_parser("off", help="switch the saved tuning off for these choices (back to the standard settings; it is kept and can be switched on again)"))
+    of.add_argument("target", help="a saved profile name or a run configuration (JSON)")
+    rc = common(psp.add_parser("recheck", help="a short check (about 2 minutes) that a preset is still as fast"))
+    rc.add_argument("preset")
+    rc.add_argument("target", help="the profile name or run configuration the preset belongs to")
+    rc.add_argument("--gpu-lock", default=os.environ.get("LITOR_TUNE_GPU_LOCK"))
+    rc.add_argument("--serve-dir", default=None)
+    rc.add_argument("--work-dir", default=None)
+    rc.add_argument("--status-file", default=None)
+    rc.add_argument("--boot-timeout", type=float, default=900.0)
+    rc.add_argument("--no-quiet-check", action="store_true")
+
+def _print(payload: dict[str, Any], machine: bool, human: str) -> int:
+    if machine:
+        print(json.dumps({"schema_version": 1, "ok": True, **payload}, ensure_ascii=False, default=str))
+    else:
+        print(human)
+    return 0
+
+def _fail(message: str, code: int, machine: bool) -> int:
+    if machine:
+        print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": code, "message": message}}))
+    else:
+        print(f"litor: {message}", file=sys.stderr)
+    return code
+
+def _load_target(target: str) -> tuple[Path, dict[str, Any]]:
+    from litor_ctl import profiles
+    path = Path(target).expanduser()
+    if path.suffix.lower() == ".json" or path.is_absolute() or path.exists():
+        path, _profile, _rev = profiles.resolve(target)
+        return path, profiles.read_run_config(path)
+    try:
+        saved = profiles._path(target).is_file()
+    except profiles.ProfileError:
+        saved = False
+    if saved:
+        path, _profile, _rev = profiles.resolve(target)
+        return path, profiles.read_run_config(path)
+    try:
+        found = installed_model_config(target)
+    except profiles.ProfileError as miss:
+        try:
+            profiles.resolve(target)
+        except profiles.ProfileError as old:
+            raise profiles.ProfileError(str(miss), old.exit_code) from None
+        raise
+    return found, profiles.read_run_config(found)
+
+def installed_model_config(name: str, catalog=None) -> Path:
+    from litor_ctl import profiles
+    if catalog is None:
+        from litor_cli.launch.catalog import Catalog
+        catalog = Catalog()
+    fam, _, size = name.partition("/") if "/" in name else (None, "", name)
+    try:
+        f, m = catalog.resolve(size.strip(), (fam or "").strip() or None)
+        path = catalog.installed_config(catalog.tag_of(f, m))
+        if path is not None:
+            return Path(path)
+    except (ValueError, KeyError):
+        pass
+    rows = [c for c in catalog.installed_configs() if c.get("path")]
+    names = {str(c["path"]): str(c.get("model_name") or Path(c["path"]).stem.removeprefix("litor-")) for c in rows}
+    want = name.strip().lower().replace("/", "-")
+    hits = sorted({p for p, n in names.items() if want and (want in n.lower() or want in Path(p).stem.lower())})
+    if len(hits) == 1:
+        return Path(hits[0])
+    if hits:
+        raise profiles.ProfileError(f"'{name}' fits {len(hits)} installed models: " + ", ".join(sorted(names[h] for h in hits))
+                                    + ". Give more of the name.", 2)
+    known = ", ".join(sorted(set(names.values()))) or "none"
+    raise profiles.ProfileError(f"No saved profile or installed model is called '{name}'. Installed models: {known}.", 5)
+
+def _engine_exe(cfg: dict[str, Any]) -> str:
+    from litor_ctl import engine_component
+    ref = cfg.get("exe")
+    if engine_component.is_reference(ref):
+        return engine_component.expand(ref, cfg, full=False)
+    p = Path(ref)
+    return str(p if p.is_absolute() else Path(cfg.get("cwd") or ".") / p)
+
+def _serve_dir(a: argparse.Namespace) -> Path:
+    if getattr(a, "serve_dir", None):
+        return Path(a.serve_dir)
+    return Path(__file__).resolve().parent.parent
+
+def _lock_factory(a: argparse.Namespace, log):
+    if not getattr(a, "gpu_lock", None):
+        return None
+    from litor_ctl.tune_session import FileLock
+    return lambda: FileLock(a.gpu_lock, log=log)
+
+def _parse_goal(text: str) -> tuple[str, int]:
+    if text in ("speed", "full"):
+        return "speed", 0
+    if text == "room":
+        return "room", 0
+    if text.startswith("room:"):
+        return "room", max(0, int(text[5:]))
+    raise ValueError("goal is speed, room or room:MiB")
+
+FAILED_LOG_NOTE = "The engine's own log of the failed start is kept at {path}."
+
+def _keep_failed_log(session: Any) -> Path | None:
+    src = getattr(session, "failed_log", None)
+    if not src:
+        return None
+    try:
+        from litor_ctl import presets
+        data = Path(src).read_bytes()[-262144:]
+        dest = presets.preset_dir() / "last-failed-engine.log"
+        presets._atomic(dest, data)
+        from litor_ctl import private_files
+        private_files.restrict_to_current_user(dest)
+        return dest
+    except OSError:
+        return None
+
+def run_words(p: dict[str, Any]) -> str:
+    planned = int(p.get("runs_planned") or 0)
+    return f"run {min(int(p.get('runs_done') or 0) + 1, planned)} of {planned}" if planned else ""
+
+def report(a: argparse.Namespace) -> int:
+    from litor_ctl import tune_report
+    text = tune_report.read()
+    if a.output == "json":
+        return _print({"report": text}, True, "")
+    print(text if text else tune_report.NONE_YET, end="" if text else "\n")
+    return 0
+
+def _write_status(path: str | None, payload: dict[str, Any]) -> None:
+    if not path:
+        return
+    try:
+        tmp = path + ".tmp"
+        Path(tmp).write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+        _atomic_mod.replace(tmp, path)
+    except OSError:
+        pass
+
+def minutes_text(seconds: float | None) -> str:
+    if seconds is None:
+        return ""
+    m = max(1, int(round(seconds / 60.0)))
+    return f"about {m} min left"
+
+def _hw_hash(identity: dict[str, Any]) -> str:
+    from litor_ctl import tune_machine
+    return tune_machine.stable_hash((identity.get("hardware") or {}).get("hard"))
+
+def auto(a: argparse.Namespace) -> int:
+    from litor_ctl import autotune, engine_component, presets, tune_knobs, tuning
+    from litor_ctl.tune_session import WorkerSession
+
+    machine = a.output == "json"
+    try:
+        goal, reserve = _parse_goal(a.goal)
+        cfg_path, cfg = _load_target(a.target)
+    except Exception as e:
+        return _fail(str(e), getattr(e, "exit_code", 2), machine)
+    if not 0 <= a.leave_ram <= 50:
+        return _fail("--leave-ram is a percentage from 0 to 50", 2, machine)
+    if a.leave_ram and goal == "speed":
+        goal = "room"
+    concurrency = getattr(a, "concurrency", 1)
+    concurrency = 1 if concurrency is None else int(concurrency)
+    if concurrency != 1 and not 2 <= concurrency <= 8:
+        return _fail("--concurrency is a number of requests from 2 to 8", 2, machine)
+    exe = _engine_exe(cfg)
+    if not Path(exe).exists():
+        return _fail(f"no engine was found at {exe}", 5, machine)
+    identity = presets.current_identity(cfg, exe=exe)
+    backend = (identity.get("engine") or {}).get("backend") or engine_component.detect_backend()[0] or "cpu"
+    flags = tuning.engine_flag_inventory(Path(exe), wanted=tuning.dimension_flags() | tune_knobs.arm_flags())
+    opts = autotune.Options(mode=a.mode, goal=goal, reserve_mib=reserve, ram_wish_pct=a.leave_ram, use=a.use,
+                            allow_placement=a.allow_small_differences, allow_nonrepeatable=a.allow_not_repeatable,
+                            budget_s=(a.minutes * 60.0 if a.minutes else None), check_busy=not a.no_quiet_check, concurrency=concurrency)
+    ctx = autotune.context_from_config(cfg, engine_backend=backend, opts=opts, engine_flags=flags)
+    hw = _hw_hash(identity)
+    digest = (identity.get("model") or {}).get("sha256_shard1")
+    bad = presets.bad_signatures(hw_hash=hw, model_digest=digest, engine_sha=(identity.get("engine") or {}).get("sha256"))
+    if getattr(a, "plan", False):
+        plan = autotune.preview(ctx, opts, history_bad=bad)
+        plan["model"] = presets.choices_from_config(cfg).get("model")
+        plan["config"] = str(cfg_path)
+        return _print({"plan": plan}, machine, _plan_words(plan))
+
+    cancel = threading.Event()
+    state: dict[str, Any] = {"stage": "start", "message": "Starting", "state": "running"}
+
+    def say(line: str) -> None:
+        if not machine:
+            print(line, file=sys.stderr, flush=True)
+
+    def progress(p: dict[str, Any]) -> None:
+        state.update(p)
+        state["minutes_left"] = None if p.get("eta_s") is None else max(1, int(round(p["eta_s"] / 60.0)))
+        state["text"] = (f"Finding the fastest settings for your PC… {minutes_text(p.get('eta_s'))}"
+                         if p.get("eta_s") is not None else "Finding the fastest settings for your PC…")
+        _write_status(a.status_file, state)
+        brackets = ", ".join(x for x in (run_words(p), minutes_text(p["eta_s"]) if p.get("eta_s") else "") if x)
+        say(f"[{p.get('elapsed_s', 0) // 60:>3d}m] {p['message']}" + (f"  ({brackets})" if brackets else ""))
+
+    workdir = Path(a.work_dir) if a.work_dir else Path(tempfile.mkdtemp(prefix="litor-tune-"))
+    if not a.work_dir:
+        atexit.register(shutil.rmtree, workdir, True)
+    worker_cfg = {**cfg, "parallel": concurrency} if concurrency > 1 else cfg
+    session = WorkerSession(base_config=worker_cfg, python=sys.executable, serve_dir=_serve_dir(a), workdir=workdir,
+                            boot_timeout_s=a.boot_timeout, lock=_lock_factory(a, say), log=say)
+    base_args = [str(x) for x in cfg.get("args") or []]
+
+    if goal == "room" and reserve and "--vram-reserve-mib" not in base_args and ctx.family == "flash-next" \
+            and backend in ("cuda", "hip") and (flags is None or "--vram-reserve-mib" in flags):
+        base_args += ["--vram-reserve-mib", str(reserve)]
+        ctx.base_args = list(base_args)
+    tuner = autotune.Tuner(session, base_args, dict(cfg.get("env") or {}), ctx, opts, progress=progress, cancel=cancel,
+                           history_bad=bad, quiet=None)
+    say(f"Tuning {presets.choices_from_config(cfg).get('model')} ({a.mode}); engine {exe}")
+    try:
+        result = tuner.run()
+    except KeyboardInterrupt:
+        cancel.set()
+        result = tuner.result
+        result.outcome, result.message = "cancelled", "Stopped. Your settings were not changed."
+    kept = _keep_failed_log(session)
+    if kept and result.outcome == "base_failed":
+        result.notes.append(FAILED_LOG_NOTE.format(path=kept))
+    out = result.to_dict()
+    choices = presets.choices_from_config(cfg, use=a.use)
+    choices["goal"], choices["reserve_mib"] = goal, reserve
+    if concurrency > 1:
+        choices["concurrency"] = concurrency
+    if a.leave_ram:
+        choices["leave_ram_pct"] = a.leave_ram
+    saved = None
+    try:
+        presets.record_trials(result.trials, hw_hash=hw, model_digest=digest,
+                              engine_sha=(identity.get("engine") or {}).get("sha256"))
+    except OSError:
+        pass
+    if result.outcome in ("improved", "default_confirmed") and not a.no_save:
+        try:
+            saved = presets.create(out, choices=choices, identity=identity, name=a.name, mode=a.mode)
+        except presets.PresetError as e:
+            result.notes.append(str(e))
+    out["preset"] = ({"id": saved["id"], "name": saved["name"]} if saved else None)
+    autotune.Tuner.finalize(result)
+    out.update({"code": result.code, "reason_code": result.reason_code, "values": result.values})
+    out["values"]["preset_name"] = saved["name"] if saved else None
+    from litor_ctl import tune_report
+    account_saved = tune_report.save(tune_report.build(out, saved["name"] if saved else None))
+    state.update({"state": "done", "result": out, "stage": "done"})
+    _write_status(a.status_file, state)
+    if machine:
+        print(json.dumps({"schema_version": 1, "ok": True, "result": out}, ensure_ascii=False, default=str))
+    else:
+        print(_human_result(out, saved) + (f"\n  {tune_report.POINTER}" if account_saved else ""))
+    return {"improved": 0, "default_confirmed": 0, "cancelled": 130}.get(result.outcome, 6)
+
+def _plan_words(p: dict[str, Any]) -> str:
+    lines = [f"Tuning plan for {p.get('model') or p['config']} ({p['mode']}, up to {p['budget_minutes']} minutes). Nothing was started."]
+    if p["try"]:
+        lines.append("Would try, in this order:")
+        lines += [f"  {t['label']}" for t in p["try"]]
+    else:
+        lines.append("No other setting is worth trying on this PC; the tune would only measure your current settings.")
+    if p["left_out"]:
+        lines.append("Left out:")
+        lines += [f"  {t['label']}: {t['reason']}" for t in p["left_out"]]
+    over = p["minutes"] > p["budget_minutes"]
+    lines.append(f"About {p['engine_runs']} engine runs of about {p['run_minutes']:g} minutes each, about {p['minutes']} minutes"
+                 + (f", more than the {p['mode']} tune's {p['budget_minutes']}, so the last settings may not be reached. " if over else ". ")
+                 + "The first run measures your current settings; a setting that depends on what it measures may still be left out then.")
+    return "\n".join(lines)
+
+def _human_result(r: dict[str, Any], saved: dict[str, Any] | None) -> str:
+    lines = [""]
+    if r["outcome"] == "improved":
+        lines.append(f"Done in {r['seconds'] / 60:.0f} min: +{r['gain_pct']:.0f}% faster answers"
+                     + (f", saved as '{saved['name']}'." if saved else "."))
+        s = r["settings"]
+        shown = {**{k: v for k, v in s["args"].items()}, **s["env"], **{f"per request {k}": v for k, v in s["per_request"].items()}}
+        lines.append("  Changed: " + ", ".join(f"{k} {v}" for k, v in shown.items()))
+        if (r.get("concurrency") or 1) > 1:
+            lines.append(f"  Measured with {r['concurrency']} requests at once.")
+        lines.append(f"  Measured: {r['base'].get('decode_tok_s')} -> {r['chosen'].get('decode_tok_s')} tok/s "
+                     f"({r['faster_pairs']} of {r['pairs']} pairs faster)")
+        from litor_ctl.tune_knobs import ANSWER_NOTICE
+        from litor_ctl.tune_knobs import ANSWER_NOTICE_UNSTEADY
+        unsteady = r["answers"].get("default_repeatable") is False and r["answers"]["class"] in ANSWER_NOTICE_UNSTEADY
+        lines.append("  " + (ANSWER_NOTICE_UNSTEADY if unsteady else ANSWER_NOTICE).get(r["answers"]["class"], ""))
+    else:
+        lines.append(r["message"] or r["outcome"])
+        if saved:
+            lines.append(f"  Saved as '{saved['name']}' so it is not tuned again on reopen.")
+    for n in r.get("notes") or []:
+        lines.append(f"  note: {n}")
+    return "\n".join(lines)
+
+def _summary(p: dict[str, Any]) -> dict[str, Any]:
+    from litor_ctl import presets
+    m = p.get("measured") or {}
+    return {"id": p["id"], "name": p["name"], "active": bool(p.get("active")), "created": p.get("created"),
+            "choices": p.get("choices"), "settings": p.get("settings"), "answers": p.get("answers"),
+            "notice": presets.notice(p), "gain_pct": m.get("gain_pct"), "decode_tok_s": m.get("decode_tok_s"),
+            "baseline_decode_tok_s": (p.get("baseline") or {}).get("decode_tok_s"), "tuner": p.get("tuner"),
+            "recheck": p.get("recheck"), "slot": p.get("slot")}
+
+def _effective(a: argparse.Namespace, machine: bool) -> int:
+    from litor_ctl import presets, tune_knobs
+    _path, cfg = _load_target(a.target)
+    merged, info = presets.overlay(cfg)
+    before = [str(x) for x in cfg.get("args") or []]
+    after = [str(x) for x in merged.get("args") or []]
+    changed = []
+    for flag in sorted({x for x in before + after if x.startswith("--")}):
+        was, now = tune_knobs._current(before, flag), tune_knobs._current(after, flag)
+        if was != now:
+            changed.append({"flag": flag, "was": was, "now": now})
+    from litor_ctl import arg_layers
+    where = arg_layers.sources({**cfg, "args": after}, [c["flag"] for c in changed])
+    payload = {"applied": bool(info.get("applied")), "preset": info.get("preset"), "state": info.get("state"), "reasons": info.get("reasons", []),
+               "why_not": info.get("why_not"), "warnings": info.get("warnings") or [], "notice": info.get("notice"),
+               "args": merged.get("args"), "env": merged.get("env") or {},
+               "sampling": merged.get("sampling") or {}, "changed": changed, "per_request": info.get("per_request") or {}, "sources": where}
+    human = (f"Using your tuning '{info['preset']['name']}'" if info.get("applied") else "No saved tuning is applied; the standard settings run.")
+    if not info.get("applied") and info.get("why_not"):
+        human += f"\n  {info['why_not']}"
+    human += "\n" + _sources_words(where, after)
+    return _print(payload, machine, human)
+
+SOURCE_WORDS = {"launch": "set in this start", "yours": "your own setting", "calibrated": "from your calibration", "tuned": "from your saved tuning"}
+
+def _sources_words(where: dict[str, str], args: list[str]) -> str:
+    from litor_ctl import tune_knobs
+    if not where:
+        return "Every setting is chosen automatically."
+    lines = ["Where your settings come from (everything not listed is chosen automatically):"]
+    shown = [(f"{flag} {tune_knobs._current(args, flag) or ''}".rstrip(), SOURCE_WORDS[key]) for flag, key in where.items()]
+    width = max(len(s) for s, _w in shown)
+    lines += [f"  {s.ljust(width)}  {w}" for s, w in shown]
+    return "\n".join(lines)
+
+def _off(a: argparse.Namespace, machine: bool) -> int:
+    from litor_ctl import presets
+    _path, cfg = _load_target(a.target)
+    ident = presets.current_identity(cfg)
+    slot = presets.slot_key(presets.choices_from_config(cfg), (ident.get("model") or {}).get("sha256_shard1"))
+    presets.deactivate_slot(slot)
+    return _print({"active": None}, machine, "Back to the standard settings. Your tuning is kept and can be switched on again.")
+
+def _status(a: argparse.Namespace, machine: bool) -> int:
+    from litor_ctl import presets
+    _path, cfg = _load_target(a.target)
+    ident = presets.current_identity(cfg)
+    choices = presets.choices_from_config(cfg)
+    slot = presets.slot_key(choices, (ident.get("model") or {}).get("sha256_shard1"))
+    idx = presets._index().get(slot) or {}
+    items = [p for p in presets.list_presets() if p.get("slot") == slot]
+    active = next((p for p in items if p["id"] == idx.get("active")), None)
+    stale = presets.staleness(active, ident) if active else None
+    default = presets.default_name(choices)
+    return _print({"slot": slot, "suggested_name": default, "choices": choices,
+                   "active": _summary(active) if active else None, "state": stale["state"] if stale else None,
+                   "reasons": stale["reasons"] if stale else [], "presets": [_summary(p) for p in items],
+                   "can_undo": bool(idx.get("history")) or bool(active),
+                   "switched_off": bool(not active and idx.get("history")),
+                   "last_active": next((_summary(p) for p in items if p["id"] == (idx.get("history") or [None])[-1]), None) if not active else None},
+                  machine, (f"Active: '{active['name']}' ({stale['state']})" if active else "No saved tuning for these choices yet."))
+
+def _recheck(a: argparse.Namespace, machine: bool) -> int:
+    from litor_ctl import autotune, presets, tune_knobs, tuning
+    from litor_ctl.tune_session import WorkerSession
+    preset = presets.find(a.preset)
+    _path, cfg = _load_target(a.target)
+    exe = _engine_exe(cfg)
+    ident = presets.current_identity(cfg, exe=exe)
+    stale = presets.staleness(preset, ident)
+    if stale["state"] == "hard":
+        return _fail("this PC changed too much for a re-check (" + "; ".join(stale["reasons"]) + "): tune again with litor tune auto", 5, machine)
+    engine_changed = int((preset.get("identity", {}).get("engine") or {}).get("tuning_epoch") or 0) != \
+        int((ident.get("engine") or {}).get("tuning_epoch") or 0)
+    opts = autotune.Options(use=(preset.get("choices") or {}).get("use", "chat"))
+    ctx = autotune.context_from_config(cfg, engine_backend=(ident.get("engine") or {}).get("backend"), opts=opts,
+                                       engine_flags=tuning.engine_flag_inventory(
+                                           Path(exe), wanted=tuning.dimension_flags() | tune_knobs.arm_flags()))
+    say = (lambda s: None) if machine else (lambda s: print(s, file=sys.stderr, flush=True))
+    workdir = Path(a.work_dir) if a.work_dir else Path(tempfile.mkdtemp(prefix="litor-recheck-"))
+    if not a.work_dir:
+        atexit.register(shutil.rmtree, workdir, True)
+    session = WorkerSession(base_config=cfg, python=sys.executable, serve_dir=_serve_dir(a), workdir=workdir,
+                            boot_timeout_s=a.boot_timeout, lock=_lock_factory(a, say), log=say)
+    state: dict[str, Any] = {"state": "running"}
+
+    def progress(p: dict[str, Any]) -> None:
+        state.update(p)
+        _write_status(a.status_file, state)
+        say(p["message"])
+
+    out = autotune.recheck(session, [str(x) for x in cfg.get("args") or []], preset, ctx=ctx, engine_changed=engine_changed,
+                           progress=progress)
+    out["identity"] = ident
+    updated = presets.record_recheck(preset["id"], out)
+    state.update({"state": "done", "result": {k: v for k, v in out.items() if k != "identity"}})
+    _write_status(a.status_file, state)
+    human = {"keep": "Still as fast as when it was saved. Kept.",
+             "retune": "Not as fast as before: " + str(out.get("reason")) + "\nYou can tune again with: litor tune auto",
+             "inconclusive": "Could not tell (the PC was busy). Kept; try again later."}[out["verdict"]]
+    return _print({"verdict": out["verdict"], "reason": out.get("reason"), "result": {k: v for k, v in out.items() if k != "identity"},
+                   "preset": _summary(updated)}, machine, human)

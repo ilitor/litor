@@ -17,6 +17,7 @@ from litor_ctl.childenv import quiet_crash_env
 TURBO_SIGMAS = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"
 TURBO_STEPS = 8
 MODEL_NAME = "qwen-image-2.1-turbo"
+POLICIES = ("auto", "keep", "shrink", "unload")
 NOISES = ("sdcpp", "litor")
 
 NOISE_MISSING = ("Image generation is set to use Litor's own noise (\"noise\": \"litor\" in the images settings), but "
@@ -41,6 +42,34 @@ class ImageRequestError(ValueError):
 class ImageJobFailed(RuntimeError):
     pass
 
+def parse_size(value, max_side: int) -> tuple[int, int]:
+    if value is None or value == "auto":
+        return 1024, 1024
+    if not isinstance(value, str):
+        raise ImageRequestError("size: a string WIDTHxHEIGHT, e.g. \"1024x1024\"")
+    m = re.fullmatch(r"\s*(\d{2,5})\s*[xX×]\s*(\d{2,5})\s*", value)
+    if not m:
+        raise ImageRequestError(f"size: WIDTHxHEIGHT, e.g. \"1024x1024\", not {value!r}")
+    w, h = int(m.group(1)), int(m.group(2))
+    for side in (w, h):
+        if side < MIN_SIDE or side > max_side or side % SIZE_STEP:
+            raise ImageRequestError(f"size {w}x{h}: each side a multiple of {SIZE_STEP} from {MIN_SIDE} to {max_side}")
+    return w, h
+
+def _int_field(req: dict, key: str, lo: int, hi: int, default):
+    v = req.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise ImageRequestError(f"{key}: a whole number from {lo} to {hi}")
+    return v
+
+def write_prompt(work: Path, prompt: str) -> Path:
+    path = work / "prompt.txt"
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8", newline="") as f:
+        f.write(prompt)
+    return path
+
 def image_env(cfg: dict, base: dict | None = None) -> dict:
     env = quiet_crash_env(dict(os.environ if base is None else base))
     dirs = [str(d) for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
@@ -60,6 +89,7 @@ def image_env(cfg: dict, base: dict | None = None) -> dict:
         env[str(k)] = str(v)
     return env
 
+BACKGROUNDS = ("auto", "opaque", "transparent")
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 FLATTEN_ZLIB_LEVEL = 6
 
@@ -138,6 +168,37 @@ def _rgba_pixels(data: bytes, w: int, h: int, cs):
 def png_has_alpha(data: bytes) -> bool:
     return len(data) > 25 and data[:8] == PNG_SIG and data[12:16] == b"IHDR" and data[25] in (4, 6)
 
+def flatten_png(data: bytes) -> bytes:
+    import struct
+    import zlib
+
+    import numpy as np
+    cs = _png_chunks(data)
+    w, h, depth, ctype, comp, filt, inter = struct.unpack(">IIBBBBB", cs[0][1][8:21])
+    if ctype != 6 or depth != 8:
+        return data
+    if comp or filt or inter:
+        raise ValueError("unsupported PNG layout")
+    rgba = _rgba_pixels(data, w, h, cs)
+    a = rgba[..., 3:4].astype(np.float64) / 255.0
+    rgb = np.floor(rgba[..., :3].astype(np.float64) * a + 255.0 * (1.0 - a) + 0.5)
+    rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+    raw = np.concatenate([np.zeros((h, 1), np.uint8), rgb.reshape(h, w * 3)], axis=1).tobytes()
+
+    def chunk(t: bytes, d: bytes) -> bytes:
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    out, idat_done = [PNG_SIG], False
+    for t, c in cs:
+        if t == b"IHDR":
+            out.append(chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)))
+        elif t == b"IDAT":
+            if not idat_done:
+                out.append(chunk(b"IDAT", zlib.compress(raw, FLATTEN_ZLIB_LEVEL)))
+                idat_done = True
+        else:
+            out.append(c)
+    return b"".join(out)
+
 TIMING = re.compile(r"(get_learned_condition|sampling|decode_first_stage) completed, taking ([0-9]+(?:\.[0-9]+)?) ?(ms|s)\b")
 
 def log_figures(log: str) -> dict:
@@ -161,6 +222,22 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
     work = (2 << 30) + int(4 * (1 << 30) * width * height / (1024 * 1024))
     return (files + work) >> 20
 
+def resolve_policy(svc, gen: ImageGen, need: int) -> str:
+    eng = svc.engine
+    running = not hasattr(eng, "alive") or eng.alive()
+    if not running or not hasattr(eng, "unload"):
+        return "keep"
+    if gen.policy != "auto":
+        return gen.policy
+    if gen.cfg.get("uma"):
+        return "keep"
+    free = svc.free_vram_mib()
+    if free is None or free >= need:
+        return "keep"
+    if engine_elastic(eng):
+        return "shrink"
+    return "unload"
+
 def engine_elastic(eng) -> bool:
     if not hasattr(eng, "vram"):
         return False
@@ -173,6 +250,50 @@ def engine_elastic(eng) -> bool:
 def _client_gone(svc) -> Exception:
     import sys
     return getattr(sys.modules.get(type(svc).__module__), "ClientGone", RuntimeError)()
+
+def _make_room(svc, gen: ImageGen, policy: str, need: int):
+    eng = svc.engine
+    if policy == "shrink":
+        try:
+            out = eng.vram(need)
+            gen._say(f"image job: the engine's expert cache gave VRAM back ({out.get('vram_free_mib')} MiB free)")
+            return "shrunk"
+        except Exception as e:
+            gen._say(f"image job: the engine could not give VRAM back ({e}); the job runs with what is free")
+            return None
+    if policy == "unload":
+        saved = None
+        if hasattr(eng, "session_file") and not getattr(eng, "batch", 0):
+            path = str(gen.dir / f"llm-session-{secrets.token_hex(6)}.bin")
+            try:
+                r = eng.session_file("save", path)
+                saved = path
+                gen._say(f"image job: the conversation ({r.get('tokens')} tokens) saved; unloading the model")
+            except Exception as e:
+                gen._say(f"image job: the conversation could not be saved ({e}); unloading the model")
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+        eng.unload()
+        if svc.vision is not None and hasattr(svc.vision, "unload"):
+            svc.vision.unload()
+        return saved or "unloaded"
+    return None
+
+def _give_back(svc, gen: ImageGen, policy: str, restore) -> None:
+    eng = svc.engine
+    if restore == "shrunk":
+        try:
+            eng.vram(svc.vram_reserve)
+        except Exception as e:
+            gen._say(f"image job: the expert cache did not grow back ({e}); POST /v1/vram can retry")
+    elif policy == "unload" and restore:
+        if restore != "unloaded":
+            svc.restore_after_load = restore
+        if gen.reload == "eager":
+            try:
+                svc.ensure_loaded()
+            except Exception as e:
+                gen._say(f"image job: the model did not load again yet ({e}); the next request loads it")
 
 def restore_session(svc) -> None:
     path = getattr(svc, "restore_after_load", None)

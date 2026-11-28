@@ -1117,6 +1117,13 @@ namespace litor::kernels
             const float w0 = w[4 * c], w1 = w[4 * c + 1], w2 = w[4 * c + 2],
                         w3 = w[4 * c + 3];
             const int h = c / (channels / heads), p0 = pos[0];
+
+            auto before = [&](int back)
+            {
+                return p0 >= back
+                           ? ring[(size_t)((p0 - back) % ink_conv_ring) * channels + c]
+                           : 0.0f;
+            };
             float s0 = before(3), s1 = before(2), s2 = before(1);
         }
 
@@ -1133,6 +1140,13 @@ namespace litor::kernels
                 return;
             const int t = (int)(i / channels), c = (int)(i % channels), p0 = pos[0],
                       h = c / (channels / heads);
+            auto in = [&](int back)
+            {
+                if (back <= t)
+                    return x[(size_t)(t - back) * channels + c];
+                const int p = p0 + t - back;
+                return p >= 0 ? ring[(size_t)(p % ink_conv_ring) * channels + c] : 0.0f;
+            };
             const float scale = 1.0f / sqrtf((taps ? 2.0f : 1.0f) * 4.0f + 1.0f);
             const float xt = in(0), s2 = in(1), s1 = in(2), s0 = in(3);
         }
@@ -1294,6 +1308,18 @@ namespace litor::kernels
             {
                 float xt, s1, s2, s3;
                 float4 w;
+            };
+
+            auto load = [&](const float *x, const float *ring, const float *w, int ch)
+            {
+
+                auto at = [&](int back)
+                {
+                    return p0 >= back
+                               ? ring[(size_t)((p0 - back) % ink_conv_ring) * kv_dim + ch]
+                               : 0.0f;
+                };
+                return in_t{x[ch], at(1), at(2), at(3), ((const float4 *)w)[ch]};
             };
             in_t ik[4], iv[4];
 #pragma unroll
@@ -1715,6 +1741,11 @@ namespace litor::kernels
         cx int dec_hd = 4 * lanes;
 
         cx int dec_min_groups = 1;
+        __device__ __forceinline__ fn decode_chunk(int keys, int n_chunks) -> int
+        {
+            const int groups = (keys + lanes - 1) / lanes;
+            return max(dec_min_groups, (groups + n_chunks - 1) / n_chunks) * lanes;
+        }
 
         __global__ fn __launch_bounds__(dec_warps *lanes)
             attn_decode_kernel(ink_attn a, const i32 *__restrict__ pos, int n_chunks,
@@ -1737,6 +1768,9 @@ namespace litor::kernels
                               a.kv_eps, hk, lane);
                 __syncwarp();
             }
+            const int keys = attn_keys(a, p), chunk = decode_chunk(keys, n_chunks),
+                      j0 = ic * chunk;
+            const int count = min(chunk, keys - j0);
             if (count <= 0)
                 return;
             const float tau = a.tau ? a.tau[0] : 1.0f;
@@ -1884,6 +1918,46 @@ namespace litor::kernels
                     }
                 }
             }
+
+            if (keys <= chunk)
+            {
+#pragma unroll
+                for (int g = 0; g < attn_group; ++g)
+                {
+                    if (g >= group)
+                        continue;
+                    const int h = hk * group + g;
+                    const float top = fmaxf(0.0f, m[g]), w = expf(m[g] - top),
+                                all = w * l[g] + expf(-top);
+                    float out[4], amax = 0.0f, sum = 0.0f;
+#pragma unroll
+                    for (int u = 0; u < 4; ++u)
+                    {
+                        const size_t at = (size_t)h * dec_hd + 4 * lane + u;
+                        out[u] =
+                            w * o[g][u] / all * (a.gate ? sigmoidf(a.gate[at]) : 1.0f);
+                        a.out[at] = out[u];
+                        amax = fmaxf(amax, fabsf(out[u]));
+                        sum += out[u];
+                    }
+                    if (!a.out_q)
+                        continue;
+
+                    for (int s = 1; s < 8; s <<= 1)
+                    {
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, s));
+                        sum += __shfl_xor_sync(0xffffffffu, sum, s);
+                    }
+                    const float d = q8_1_finite(q81_div(amax, 127.0f));
+                    q81 *q = (q81 *)a.out_q + (size_t)h * (dec_hd / 32) + lane / 8;
+#pragma unroll
+                    for (int u = 0; u < 4; ++u)
+                        q->qs[(lane % 8) * 4 + u] = q8_1_quant(out[u], d, amax);
+                    if (lane % 8 == 0)
+                        q->ds = q8_1_ds(d, sum);
+                }
+                return;
+            }
             for (int g = 0; g < group; ++g)
             {
                 float *partial =
@@ -1898,6 +1972,7 @@ namespace litor::kernels
             unsigned ticket = 0;
             if (lane == 0)
                 ticket = atomicAdd(done + hk, 1u);
+            const int used = (keys + chunk - 1) / chunk;
             if (__shfl_sync(0xffffffffu, ticket, 0) != (unsigned)used - 1)
                 return;
             __threadfence();
@@ -2016,6 +2091,9 @@ namespace litor::kernels
             const int hk = blockIdx.x % a.n_head_kv, b = blockIdx.x / a.n_head_kv;
             const int group = group_t ? group_t : a.n_head / a.n_head_kv;
             const int kv_dim = a.n_head_kv * dec_hd, p = pos[0];
+            const int keys = attn_keys(a, p), chunk = decode_chunk(keys, max_chunks);
+            const int n_chunk = (keys + chunk - 1) / chunk,
+                      n_block = (n_chunk + d2_warps - 1) / d2_warps;
             if (b >= n_block)
                 return;
             if (warp < group)
@@ -2062,6 +2140,7 @@ namespace litor::kernels
             }
             __syncthreads();
             const size_t row_bytes = kv_dim + a.n_head_kv * sizeof(float);
+            const int j0 = (b * d2_warps + warp) * chunk, count = min(chunk, keys - j0);
             const int nr4 = a.n_rel >> 2;
             float m[gr], l[gr], o[gr][4];
 #pragma unroll
@@ -2299,6 +2378,7 @@ namespace litor::kernels
             const int hk = blockIdx.x % a.n_head_kv, b = blockIdx.x / a.n_head_kv;
             const int group = group_t ? group_t : a.n_head / a.n_head_kv;
             const int p = pos[0];
+            const int keys = attn_keys(a, p), kp_min = p - keys + 1;
             const int tile_lo = kp_min >> 5, tile_hi = p >> 5;
             const int n_tiles = tile_hi - tile_lo + 1;
             const int t_chunk = max(1, (n_tiles + max_chunks - 1) / max_chunks);
@@ -2611,6 +2691,7 @@ namespace litor::kernels
             const int hk = blockIdx.x % a.n_head_kv, b = blockIdx.x / a.n_head_kv;
             const int group = group_t ? group_t : a.n_head / a.n_head_kv;
             const int p = pos[0];
+            const int keys = attn_keys(a, p), n_tiles = (keys + lanes - 1) >> 5;
             const int t_chunk = max(1, (n_tiles + max_chunks - 1) / max_chunks);
             const int n_chunk = (n_tiles + t_chunk - 1) / t_chunk,
                       n_block = (n_chunk + d2_warps - 1) / d2_warps;
@@ -2771,6 +2852,8 @@ namespace litor::kernels
             __shared__ int s_cnt;
             const int hk = blockIdx.x, tid = threadIdx.x, warp = tid >> 5,
                       lane = tid & 31;
+            const int p = pos[0], keys = attn_keys(a, p),
+                      n_tiles = (keys + lanes - 1) >> 5;
             if (tid < gr)
                 s_gm[tid] = __uint_as_float((unsigned)a.q4_gm[hk * 4 + tid]);
             if (tid == 0)
@@ -3944,6 +4027,11 @@ namespace litor::kernels
 
             const int n_rows = f.c.n * f.rank;
             __shared__ float gpart[mix_threads / front_group][front_group / 32][4];
+            auto stamp = [&](int k)
+            {
+                if (f.stamps && blockIdx.x == 0 && tid == 0)
+                    f.stamps[k] = clock64();
+            };
             stamp(0);
 
             if cx (nq > 0)
@@ -4360,6 +4448,10 @@ namespace litor::kernels
         const int threads = std::min(mix_threads, (n / 4 + 31) / 32 * 32);
         const ink_residual res = first ? *first : ink_residual{};
         const bool small = states.n <= 6;
+        auto launch = [&](auto kernel)
+        {
+            kernel<<<dim3(n_tokens, n_sets), threads, 0, (cudaStream_t)stream>>>(states, query, n_q, out, n, n_tokens, res, q_stride, o_stride);
+        };
         switch (n_q)
         {
         case 1:
@@ -4399,6 +4491,10 @@ namespace litor::kernels
         const bool small = states.n <= 6;
         const int threads = n / 4;
         const ink_residual res = first ? *first : ink_residual{};
+        auto go = [&](auto k)
+        {
+            k<<<1, threads, 0, (cudaStream_t)stream>>>(states, query, norms, n, eps, exact_sum, res);
+        };
         if (n_q == 1)
         {
             if (small)
@@ -4476,6 +4572,8 @@ namespace litor::kernels
             acc[0][i][0] = acc[0][i][1] = acc[0][i][2] = acc[0][i][3] = 0.0f;
             acc[1][i][0] = acc[1][i][1] = acc[1][i][2] = acc[1][i][3] = 0.0f;
         }
+        auto f16 = [](float v)
+        { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
         for (int k0 = 0; k0 < n; k0 += cm_k)
         {
 #pragma unroll
@@ -4593,6 +4691,8 @@ namespace litor::kernels
         const __half *group_n = (const __half *)c.gain[m] + (size_t)i0 * cm_rank;
         const __half *forget_rows =
             (const __half *)c.forget[m] + (size_t)i0 * cm_rank;
+        auto f16 = [](float v)
+        { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
 #pragma unroll
 
         for (int i = 0; i < 8; ++i)
@@ -4886,9 +4986,99 @@ namespace litor::kernels
             throw std::runtime_error("ink_attention: at most 4 query heads a KV "
                                      "head, even heads of at most 128, 32 "
                                      "relative dims");
+
+        const int keys = a.window > 0 ? std::min(a.window, a.max_keys) : a.max_keys;
+        const int chunk = (keys + attn_chunks * attn_block - 1) / (attn_chunks * attn_block) * attn_block;
+        const int n_chunks = (keys + chunk - 1) / chunk;
         const size_t smem = (size_t)(group + 1) * chunk * sizeof(float);
 
+        if (a.warp_decode && n_tokens == 1)
+        {
+            if (a.head_dim != dec_hd || !a.done || a.n_rel % 4 != 0)
+                throw std::runtime_error("ink_attention: warp_decode takes heads "
+                                         "of 128, done counters, n_rel in fours");
+            if (a.store && group >= d2_warps)
+                throw std::runtime_error("ink_attention: warp_decode stores with "
+                                         "fewer than 4 query heads a KV head");
+            const int max_blocks = std::min(
+                d2_blocks,
+                std::max(1, ((keys + lanes - 1) / lanes + d2_warps - 1) / d2_warps));
+            const int max_chunks = max_blocks * d2_warps;
+            if (a.kv_q4)
+            {
+                static const float vskip = []
+                {
+                    const char *v = std::getenv("LITOR_INK_Q4_VSKIP");
+                    return v ? std::strtof(v, nullptr) : 6.5f;
+                }();
+                static const float wskip = []
+                {
+                    const char *v = std::getenv("LITOR_INK_Q4_WSKIP");
+                    return v ? std::strtof(v, nullptr) : 7.5f;
+                }();
+                static const float vfloor = []
+                {
+                    const char *v = std::getenv("LITOR_INK_Q4_VFLOOR");
+                    return v ? std::strtof(v, nullptr) : 2.5f;
+                }();
+                static const bool two_pass = []
+                {
+                    const char *v = std::getenv("LITOR_INK_Q4_2PASS");
+                    return !(v && *v == '0');
+                }();
+                const int max_tiles = std::min((keys + lanes - 1) >> 5, 8192);
+                if (two_pass && a.window == 0 && a.q4_gm && a.q4_lg16 && group == 3 && vskip > 0.0f)
+                {
+                    static const int q4k_cap = []
+                    {
+                        if (const char *v = std::getenv("LITOR_INK_Q4K_BLOCKS"))
+                            return std::clamp(std::atoi(v), 1, d2_blocks);
+                        int dev = 0, sms = 0;
+                        cudaGetDevice(&dev);
+                        cudaDeviceGetAttribute(&sms,
+                                               cudaDevAttrMultiProcessorCount, dev);
+                        return sms > 0 ? std::min(d2_blocks, sms) : d2_blocks;
+                    }();
+                    const int k_blocks = std::min(max_blocks, q4k_cap);
+                    attn_q4_k_kernel<3><<<a.n_head_kv * k_blocks, d2_warps * lanes, 0,
+                    (cudaStream_t)stream>>>(a, pos, k_blocks * d2_warps,
+                                              max_tiles, vskip);
+                    attn_q4_prep_kernel<3><<<a.n_head_kv, d2_warps * lanes, 0,
+                    (cudaStream_t)stream>>>(a, pos, max_tiles, vskip, wskip,
+                                              vfloor);
+                    attn_q4_v_kernel<3><<<a.n_head_kv * q4v_blocks, d2_warps * lanes, 0,
+                    (cudaStream_t)stream>>>(a, pos, max_tiles, a.done);
+                }
+                else if (group == 3)
+                    attn_decode2_q4_kernel<3><<<a.n_head_kv * max_blocks, d2_warps * lanes, 0,
+                    (cudaStream_t)stream>>>(a, pos, max_chunks, a.done);
+                else
+                    attn_decode2_q4_kernel<0><<<a.n_head_kv * max_blocks, d2_warps * lanes, 0,
+                    (cudaStream_t)stream>>>(a, pos, max_chunks, a.done);
+            }
+            else if (group == 3)
+                attn_decode2_kernel<3><<<a.n_head_kv * max_blocks, d2_warps * lanes, 0,
+                (cudaStream_t)stream>>>(a, pos, max_chunks, a.done);
+            else
+                attn_decode2_kernel<0><<<a.n_head_kv * max_blocks, d2_warps * lanes, 0,
+                (cudaStream_t)stream>>>(a, pos, max_chunks, a.done);
+            check("ink_attention");
+            return;
+        }
+
         static size_t smem_set = 40 * 1024;
+        if (smem > smem_set)
+        {
+            if (cudaFuncSetAttribute(attn_chunk_kernel,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     (int)smem) != cudaSuccess)
+            {
+                cudaGetLastError();
+                throw std::runtime_error(
+                    "ink_attention: too many keys for one chunk");
+            }
+            smem_set = smem;
+        }
         if (a.done)
         {
             if (n_tokens != 1 || a.head_dim != attn_block)
@@ -5121,6 +5311,31 @@ namespace litor::kernels
             float *sc = scores + (size_t)blockIdx.x * n_keys;
             s_q[j] = q[(size_t)blockIdx.x * draft_hd + j];
             __syncthreads();
+
+            auto key = [&](const float *ctx, const float *blk, int i)
+            {
+                return (i < n_ctx ? ctx + (size_t)(lo + i) * kv
+                                  : blk + (size_t)(i - n_ctx) * kv) +
+                       (size_t)kvh * draft_hd;
+            };
+            auto reduce = [&](float val, bool is_max)
+            {
+#pragma unroll
+                for (int o = lanes / 2; o > 0; o /= 2)
+                {
+                    const float other = __shfl_xor_sync(0xffffffffu, val, o);
+                    val = is_max ? fmaxf(val, other) : val + other;
+                }
+                if (j % lanes == 0)
+                    s_red[j / lanes] = val;
+                __syncthreads();
+                float all = s_red[0];
+#pragma unroll
+                for (int w = 1; w < draft_hd / lanes; ++w)
+                    all = is_max ? fmaxf(all, s_red[w]) : all + s_red[w];
+                __syncthreads();
+                return all;
+            };
             float top = -INFINITY;
             for (int i = j; i < n_keys; i += draft_hd)
             {
@@ -6149,6 +6364,11 @@ namespace litor::kernels
                   w = threadIdx.x / 32;
         float bv = neg_inf;
         int bi = 0x7fffffff;
+        auto take = [&](float v, int i)
+        {
+            if (v > bv || (v == bv && i < bi))
+                bv = v, bi = i;
+        };
         for (int k = threadIdx.x; k < count; k += blockDim.x)
         {
             const int i = aux[hp_cand + k];

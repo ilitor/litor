@@ -58,6 +58,30 @@ def _unlock(descriptor: int) -> None:
         import fcntl
         fcntl.flock(descriptor, fcntl.LOCK_UN)
 
+@contextmanager
+def _worker_lease(profile: str, job_id: str):
+    descriptor = _open_lease(profile, create=True)
+    if descriptor is None:
+        raise ProfileError("calibration worker lease directory is unavailable", 5)
+    try:
+        try:
+            _try_lock(descriptor)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES) or getattr(exc, "winerror", None) == 33:
+                raise ProfileError("another calibration worker is running for this profile", 6) from None
+            raise
+        try:
+            os.ftruncate(descriptor, 0)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            if os.write(descriptor, job_id.encode("ascii")) != 32:
+                raise ProfileError("cannot record calibration worker identity", 5)
+            os.fsync(descriptor)
+            yield
+        finally:
+            _unlock(descriptor)
+    finally:
+        os.close(descriptor)
+
 def _activity(profile: str, job_id: str) -> str:
     descriptor = _open_lease(profile, create=False)
     if descriptor is None:
@@ -101,6 +125,55 @@ def _cancel_requested(profile: str, job_id: str) -> bool:
     finally:
         os.close(descriptor)
     return True
+
+@contextmanager
+def _cancel_watcher(profile: str, job_id: str):
+    requested = threading.Event()
+    stop = threading.Event()
+
+    def watch():
+        while not stop.wait(0.2):
+            try:
+                if _cancel_requested(profile, job_id):
+                    requested.set()
+                    return
+            except (OSError, ProfileError):
+                requested.set()
+                return
+
+    thread = threading.Thread(target=watch, name="litor-calibration-cancel", daemon=True)
+    thread.start()
+    try:
+        yield requested
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+def _progress_path(profile: str, job_id: str) -> Path:
+    return _directory(profile) / f"{job_id}.progress.json"
+
+def _load_progress(profile: str, job_id: str) -> dict | None:
+    path = _progress_path(profile, job_id)
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1 or details.st_size > 1024 or \
+            (os.name == "posix" and
+             (posix_owner.owner_only_wrong(path, details))):
+        raise ProfileError(posix_owner.owner_only_text("calibration progress file must be owner-only", path), 5)
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        raise ProfileError("calibration progress file is invalid", 5) from None
+    if not isinstance(value, dict) or set(value) != {"schema_version", "job_id", "stage",
+                                                 "completed", "total", "updated_at"} or \
+            value["schema_version"] != 1 or value["job_id"] != job_id or \
+            value["stage"] not in STAGES or type(value["completed"]) is not int or \
+            type(value["total"]) is not int or not 0 <= value["completed"] <= value["total"] <= 1000 or \
+            type(value["updated_at"]) not in (int, float) or not math.isfinite(value["updated_at"]):
+        raise ProfileError("calibration progress file is invalid", 5)
+    return value
 
 def _intent(params: dict) -> dict:
     return {"report_path": params["path"], "exclusive_ack": True,
@@ -161,4 +234,72 @@ def _run_owned(profile: str, action: str, job_id: str, work) -> tuple[str, dict]
                             "exit_code": exc.exit_code if isinstance(exc, ProfileError) else
                             130 if unknown else 6})
         raise
+
+def execute(profile: str, action: str, params: dict) -> dict:
+    from litor_ctl import management
+
+    def work() -> dict:
+        if action == "measure":
+            try:
+                _save_progress(profile, params["job_id"], "preflight", 0, 1)
+            except (OSError, ProfileError):
+                pass
+        revision, digest = management._calibration_expected_source(profile, params)
+        if management._boolean(params["exclusive_ack"], "exclusive_ack") is not True:
+            raise ProfileError("calibration requires exclusive-access acknowledgement")
+        path = management._local_report_path(params["path"], "calibration report path")
+        if action == "measure":
+            with _cancel_watcher(profile, params["job_id"]) as cancel_event:
+                def progress(stage: str, completed: int, total: int):
+                    try:
+                        _save_progress(profile, params["job_id"], stage, completed, total)
+                    except (OSError, ProfileError):
+                        pass
+
+                progress("preflight", 1, 1)
+                report = calibration.measure(profile, path, exclusive_ack=True, say=lambda _: None,
+                                             expected_profile_revision=revision,
+                                             expected_source_sha256=digest, job_id=params["job_id"],
+                                             progress=progress, cancel_event=cancel_event)
+            return {"ok": True, "report_path": str(path), "report": report}
+        _, report = management._calibration_report(profile, str(path), "calibration report path")
+        expected = management._optional_revision(params["if_report_sha256"], "if_report_sha256")
+        if expected is None or report["body_sha256"] != expected:
+            raise ProfileError("calibration report changed after review; review again", 6)
+        if action == "apply":
+            return {"ok": True, "application": calibration.apply_result(
+                profile, path, exclusive_ack=True, expected_report_sha256=expected)}
+        return {"ok": True, "rollback": calibration.rollback_result(
+            profile, path, exclusive_ack=True, expected_report_sha256=expected)}
+
+    operation_id, outcome = run(profile, action, params, work)
+    if action == "measure":
+        report = outcome["report"]
+        return {"ok": True, "operation_id": operation_id, "path": params["path"],
+                "report_id": report["report_id"], "applicable": report["applicable"],
+                "settings": report["settings"]}
+    return {"ok": True, "operation_id": operation_id,
+            "application" if action == "apply" else "rollback":
+            outcome["application" if action == "apply" else "rollback"]}
+
+def cancel(profile: str, job_id: str) -> dict:
+    status(profile, job_id)
+    record = _record(profile, job_id)
+    if record["kind"] != KINDS["measure"]:
+        raise ProfileError("only calibration measurement can be cancelled", 6)
+    if record["state"] != "running" or _activity(profile, job_id) != "active":
+        raise ProfileError("the exact calibration measurement is not active", 6)
+    path = _cancel_path(profile, job_id)
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                             getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        _cancel_requested(profile, job_id)
+    else:
+        try:
+            os.write(descriptor, b"1")
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    return {"ok": True, "job_id": job_id, "state": "cancel_requested"}
 

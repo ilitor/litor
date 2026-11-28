@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+PLACEHOLDER_KEY = "litor-local"
+OUTPUT_CAP = 4096
+TESTED_CONTEXT = 32768
+COMPACT_AT = 15000
+
+@dataclass
+class Target:
+
+    url: str
+    key: str
+    model: str
+    context: int = 32768
+
+    @property
+    def base(self) -> str:
+        return self.url.rstrip("/") + "/v1"
+
+    @property
+    def input_limit(self) -> int:
+        return max(1024, self.context - OUTPUT_CAP)
+
+    @property
+    def output_cap(self) -> int:
+        return max(OUTPUT_CAP, self.context // 8)
+
+def compact_at(t: Target) -> int:
+    tested_limit = TESTED_CONTEXT - OUTPUT_CAP
+    return max(COMPACT_AT, int(t.input_limit * COMPACT_AT / tested_limit))
+
+@dataclass
+class FileSpec:
+    path: str
+    kind: str
+    make: Callable[[Target], str]
+    merge: bool = False
+
+@dataclass
+class Harness:
+    id: str
+    title: str
+    speaks: str
+    tested: str = ""
+    files: list[FileSpec] = field(default_factory=list)
+    env: Callable[[Target], dict[str, str]] | None = None
+    limits: Callable[[Target], list[str]] | None = None
+    run: str = ""
+    install: str = ""
+    built_in: bool = False
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def status(self) -> str:
+        if self.built_in:
+            return "built into the Litor app (tested)"
+        return f"tested ({self.tested})" if self.tested else "not tested yet"
+
+def _j(obj) -> str:
+    return json.dumps(obj, indent=2)
+
+def opencode_file(t: Target) -> str:
+    return _j({"$schema": "https://opencode.ai/config.json", "model": f"litor/{t.model}", "small_model": f"litor/{t.model}",
+               "autoupdate": False,
+               "compaction": {"auto": True, "buffer": max(1024, t.input_limit - compact_at(t))},
+               "share": "disabled",
+               "provider": {"litor": {"npm": "@ai-sdk/openai-compatible", "name": "Litor (local)",
+                                       "options": {"baseURL": t.base, "apiKey": t.key},
+                                       "models": {t.model: {"name": "Qwen3.8-Flash-Next (local)", "tool_call": True, "reasoning": True,
+                                                            "limit": {"context": t.context, "input": t.input_limit, "output": t.output_cap}}}}}})
+
+def codex_file(t: Target) -> str:
+    return (f'model = "{t.model}"\nmodel_provider = "litor"\nmodel_context_window = {t.context}\n'
+            f"model_auto_compact_token_limit = {compact_at(t)}\nmodel_reasoning_summary = \"auto\"\napproval_policy = \"never\"\n"
+            'sandbox_mode = "workspace-write"\ncheck_for_update_on_startup = false\n\n[model_providers.litor]\n'
+            f'name = "Litor (local)"\nbase_url = "{t.base}"\nwire_api = "responses"\nenv_key = "LITOR_API_KEY"\n'
+            "stream_idle_timeout_ms = 600000\n")
+
+def claude_env(t: Target) -> dict[str, str]:
+    return {"ANTHROPIC_BASE_URL": t.url.rstrip("/"), "ANTHROPIC_AUTH_TOKEN": t.key, "ANTHROPIC_MODEL": t.model,
+            "ANTHROPIC_SMALL_FAST_MODEL": t.model, "ANTHROPIC_DEFAULT_SONNET_MODEL": t.model, "ANTHROPIC_DEFAULT_OPUS_MODEL": t.model,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": t.model, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+            "DISABLE_TELEMETRY": "1", "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(t.context),
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(t.output_cap)} | ({"CLAUDE_CODE_SIMPLE": "1"} if t.context <= 40960 else {})
+
+def claude_file(t: Target) -> str:
+    return _j({"env": claude_env(t)})
+
+def omp_models(t: Target) -> str:
+    return ("providers:\n  litor:\n    baseUrl: " + t.base + "\n    api: openai-completions\n    auth: none\n    compat:\n"
+            "      supportsDeveloperRole: false\n    models:\n      - id: " + t.model + "\n        name: Qwen3.8-Flash-Next (Litor, local)\n"
+            "        reasoning: true\n        input: [text]\n        contextWindow: " + str(t.context) + "\n        maxTokens: " + str(t.output_cap) +
+            "\n        thinking:\n          mode: effort\n          efforts: [minimal, low, medium, high]\n          defaultLevel: medium\n"
+            "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}\n")
+
+def omp_config(t: Target) -> str:
+    return ("modelRoles:\n  default: litor/" + t.model + "\ndefaultThinkingLevel: medium\ncompaction:\n  enabled: true\n  thresholdTokens: "
+            + str(compact_at(t)) + "\n  keepRecentTokens: 4000\n  methodOrder:\n    - soft\n  idleEnabled: false\nsetupVersion: 2\n")
+
+def pi_models(t: Target) -> str:
+    return _j({"providers": {"litor": {"baseUrl": t.base, "api": "openai-completions", "apiKey": t.key,
+                                        "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
+                                        "models": [{"id": t.model, "name": "Qwen3.8-Flash-Next (Litor, local)", "reasoning": True,
+                                                    "input": ["text"], "contextWindow": t.context, "maxTokens": t.output_cap,
+                                                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}})
+
+def pi_settings(t: Target) -> str:
+    return _j({"defaultProvider": "litor", "defaultModel": t.model, "defaultThinkingLevel": "medium",
+               "compaction": {"enabled": True, "reserveTokens": max(1024, t.context - compact_at(t)), "keepRecentTokens": 4000}})
+
+def hermes_file(t: Target) -> str:
+    return ("model:\n  default: " + t.model + "\n  provider: lmstudio\n  base_url: " + t.base + "\n  context_length: " + str(t.context) +
+            "\ncompression:\n  enabled: true\n  threshold_tokens: " + str(compact_at(t)) + "\nauxiliary:\n  compression:\n    context_length: 65536\n")
+
+def openclaw_file(t: Target) -> str:
+    return _j({"models": {"mode": "merge", "providers": {"litor": {
+        "baseUrl": t.base, "apiKey": t.key, "api": "openai-completions",
+        "models": [{"id": t.model, "name": f"{t.model} (Litor)", "contextWindow": t.context,
+                    "contextTokens": int(t.context * 23192 / 32768), "maxTokens": t.output_cap, "reasoning": True, "input": ["text"],
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}},
+        "agents": {"defaults": {"model": {"primary": f"litor/{t.model}"},
+                                "compaction": {"enabled": True, "notifyUser": True, "keepRecentTokens": 4000}}}})
+
+def _limits_opencode(t: Target) -> list[str]:
+    return ["The setup needs limit.input (litor connect sets it to %d); without it OpenCode never compacts its conversation." % t.input_limit,
+            "Its first start downloads a plug-in from npm (internet needed once; the first run can take over a minute).",
+            "In a script or over ssh, run it as: opencode run \"...\" < /dev/null (it waits for typing otherwise).",
+            "Its system prompt and tools take about 7.4K tokens of the window."]
+
+def _limits_codex(t: Target) -> list[str]:
+    return ["Codex prints \"Model metadata ... not found\" on every start: harmless, it does not know the model.",
+            "It will not send without LITOR_API_KEY set; any text works when the server has no key.",
+            "Where the sandbox cannot start (no bubblewrap), use --dangerously-bypass-approvals-and-sandbox only in a throwaway folder.",
+            "Its system prompt and tools take about 8.6K tokens of the window."]
+
+def _limits_claude(t: Target) -> list[str]:
+    out = ["ANTHROPIC_BASE_URL is the server address %s without /v1: Claude Code adds /v1/messages itself (with /v1 in it the requests go to /v1/v1/messages)." % t.url,
+           "Set CLAUDE_CODE_MAX_CONTEXT_TOKENS to the served context (%d here) and CLAUDE_CODE_MAX_OUTPUT_TOKENS=%d: without them Claude Code "
+           "assumes a 100K window and never compacts, or compacts on every turn." % (t.context, t.output_cap),
+           "No Anthropic login or credential is used; the token is only checked by your own server.",
+           "The notice [claude-code:unrecognized_model] on stderr is harmless."]
+    if t.context <= 40960:
+        out.append("Its full prompt is 15.6K tokens (20 tools): with a 32K window use CLAUDE_CODE_SIMPLE=1 (3 tools, 1.25K tokens), as set here.")
+    return out
+
+def _limits_omp(t: Target) -> list[str]:
+    return ["Its system prompt and tools take about 7.5K tokens of the window.",
+            "One small title/summary request may come back empty because the model spent its 512 tokens thinking; omp carries on."]
+
+def _limits_pi(t: Target) -> list[str]:
+    return ["pi has the smallest prompt of the eight (1.5K tokens): the most room for the conversation.",
+            "It compacts after the turn that crosses the line, so one turn can reach about %dK tokens before it summarises."
+            % round(compact_at(t) / 1000)]
+
+def _limits_hermes(t: Target) -> list[str]:
+    out = ["Hermes refuses a window under 64,000 tokens unless the provider is lmstudio with an explicit context_length: the config uses "
+           "that, and auxiliary.compression.context_length 65536 for its summariser (the same floor).",
+           "Its system prompt and 20 tools take about 12.9K tokens (40% of a 32K window): about 19K is left for the conversation.",
+           "Its own 64K minimum floors the compaction threshold, so it compacts later than the value above (around 20K on a 32K window); it still fits 32K."]
+    if t.context < 65536:
+        out.insert(0, "WARNING: Hermes is built for 64K or more. At %dK it works only through the workaround above." % (t.context // 1024))
+    return out
+
+def _limits_openclaw(t: Target) -> list[str]:
+    return ["OpenClaw needs Node 24.16 or newer. On older Node, npm install -g openclaw quietly installs an empty 0.0.1 placeholder.",
+            "Its own token count runs 10-30% above the server's, so keep contextTokens (set here) below the window.",
+            "The embedded agent writes notes into its workspace folder: give it a scratch folder.",
+            "Harmless on exit: 'SQLite reclamation Worker failed' and 'semantic vector embeddings unavailable'."]
+
+def _limits_dsh(t: Target) -> list[str]:
+    return ["DeepSeek Harness is Litor's own coding harness inside the Litor app: nothing to write here.",
+            "Its package default compaction headroom (64K) is larger than a 32K window; the app's bridge sets it for you."]
+
+HARNESSES: list[Harness] = [
+    Harness("opencode", "OpenCode", "chat + tools", tested="opencode 1.19.3",
+            files=[FileSpec("~/.config/opencode/opencode.json", "json", opencode_file, merge=True)], limits=_limits_opencode,
+            run='opencode run "your task"', install="npm i -g opencode-ai"),
+    Harness("codex", "Codex CLI", "responses + tools", tested="codex-cli 0.163.0",
+            files=[FileSpec("~/.codex/config.toml", "toml", codex_file)], env=lambda t: {"LITOR_API_KEY": t.key}, limits=_limits_codex,
+            run='codex exec --skip-git-repo-check "your task"', install="npm i -g @openai/codex"),
+    Harness("claude-code", "Claude Code", "messages + tools", tested="Claude Code 2.1.302",
+            files=[FileSpec("~/.claude/settings.json", "json", claude_file, merge=True)], env=claude_env, limits=_limits_claude,
+            run='claude -p "your task"', install="npm i -g @anthropic-ai/claude-code", aliases=("claude",)),
+    Harness("omp", "oh-my-pi (omp)", "chat + tools", tested="omp 18.11.2",
+            files=[FileSpec("~/.omp/agent/models.yml", "yaml", omp_models), FileSpec("~/.omp/agent/config.yml", "yaml", omp_config)],
+            limits=_limits_omp, run='omp -p "your task"', install="curl -fsSL https://omp.sh/install | sh", aliases=("oh-my-pi",)),
+    Harness("pi", "pi (pi.dev)", "chat + tools", tested="pi 0.74.2",
+            files=[FileSpec("~/.pi/agent/models.json", "json", pi_models, merge=True),
+                   FileSpec("~/.pi/agent/settings.json", "json", pi_settings, merge=True)],
+            env=lambda t: {"PI_SKIP_VERSION_CHECK": "1"}, limits=_limits_pi, run='pi -p "your task"',
+            install="npm install -g @earendil-works/pi-coding-agent"),
+    Harness("hermes", "Hermes Agent", "chat + tools", tested="Hermes Agent 2026.9.24",
+            files=[FileSpec("~/.hermes/config.yaml", "yaml", hermes_file)], env=lambda t: {"OPENAI_API_KEY": t.key},
+            limits=_limits_hermes, run='hermes chat -Q --yolo -q "your task"', aliases=("hermes-agent",)),
+    Harness("openclaw", "OpenClaw", "chat + tools", tested="OpenClaw 2026.10.4",
+            files=[FileSpec("~/.openclaw/openclaw.json", "json", openclaw_file, merge=True)], limits=_limits_openclaw,
+            run='openclaw agent --local --agent main --session-id demo --thinking low -m "your task"', install="npm install -g openclaw (Node 24.16+)"),
+    Harness("deepseek-harness", "DeepSeek Harness", "the Litor app", tested="DSH 0.2.1-alpha.3", built_in=True,
+            limits=_limits_dsh, aliases=("deepseek", "dsh")),
+]
+
+def find(name: str) -> Harness | None:
+    key = name.strip().lower()
+    for h in HARNESSES:
+        if key == h.id or key in h.aliases or key == h.title.lower():
+            return h
+    return None
+
+def closest_name(name: str) -> str | None:
+    from litor_cli.launch.settings import closest
+    return closest(name, [h.id for h in HARNESSES])
+
+def server_root(url: str) -> str:
+    root = url.strip().rstrip("/")
+    return root[:-3].rstrip("/") if root.lower().endswith("/v1") else root
+
+def target(url: str, key: str | None, model: str, context: int | None = None) -> Target:
+    return Target(url=server_root(url), key=key or PLACEHOLDER_KEY, model=model or "litor", context=int(context or 32768))
+
+def render(h: Harness, t: Target) -> dict:
+    files = [{"path": f.path, "kind": f.kind, "merge": f.merge, "text": f.make(t)} for f in h.files]
+    return {"harness": h.id, "title": h.title, "speaks": h.speaks, "status": h.status, "files": files,
+            "env": h.env(t) if h.env else {}, "limits": h.limits(t) if h.limits else [], "run": h.run, "install": h.install,
+            "tested": h.tested}
+
+def expand(path: str) -> Path:
+    return Path(os.path.expanduser(path))
+
+def _keep_output_cap(old, merged) -> None:
+    if not (isinstance(old, dict) and isinstance(merged, dict)):
+        return
+    models = ((old.get("provider") or {}).get("litor") or {}).get("models")
+    new_models = ((merged.get("provider") or {}).get("litor") or {}).get("models")
+    if isinstance(models, dict) and isinstance(new_models, dict):
+        for name, entry in models.items():
+            was = ((entry or {}).get("limit") or {}).get("output") if isinstance(entry, dict) else None
+            limit = (new_models.get(name) or {}).get("limit") if isinstance(new_models.get(name), dict) else None
+            if isinstance(was, int) and not isinstance(was, bool) and was != OUTPUT_CAP and isinstance(limit, dict):
+                limit["output"] = was
+    was_env = (old.get("env") or {}).get("CLAUDE_CODE_MAX_OUTPUT_TOKENS") if isinstance(old.get("env"), dict) else None
+    if isinstance(merged.get("env"), dict) and was_env is not None and str(was_env) != str(OUTPUT_CAP):
+        merged["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = was_env
+
+def _merge(old, new):
+    if isinstance(old, dict) and isinstance(new, dict):
+        out = dict(old)
+        for k, v in new.items():
+            out[k] = _merge(old[k], v) if k in old else v
+        return out
+    return new
+
+def mask(text: str, key: str) -> str:
+    return text.replace(key, key[:10] + "•" * 8) if key and key != PLACEHOLDER_KEY else text

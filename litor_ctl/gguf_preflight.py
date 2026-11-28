@@ -77,6 +77,53 @@ class _Reader:
         self.skip(SCALAR_BYTES[kind])
         return None
 
+def real_model_file(path: Path) -> Path:
+    try:
+        target = Path(os.path.realpath(path))
+        info = target.stat()
+    except OSError:
+        if os.path.islink(path):
+            raise ProfileError(f"{Path(path).name} is a link to a file that is not there", 5) from None
+        raise ProfileError(f"{Path(path).name} is missing", 5) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise ProfileError("GGUF shard must be a regular file", 5)
+    return target
+
+def tensor_types(path: Path) -> dict[str, int]:
+    try:
+        path = real_model_file(Path(path))
+        descriptor = os.open(path, os.O_RDONLY)
+        with os.fdopen(descriptor, "rb") as stream:
+            details = os.fstat(stream.fileno())
+            if not stat.S_ISREG(details.st_mode):
+                raise ProfileError("GGUF shard must be a regular file", 5)
+            reader = _Reader(stream, details.st_size)
+            if reader.take(4) != b"GGUF":
+                raise ProfileError("file does not begin with a GGUF header", 5)
+            version, tensors, keys = reader.u32(), reader.u64(), reader.u64()
+            if version != 3:
+                raise ProfileError("Litor metadata preflight requires GGUF v3", 5)
+            if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
+                raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
+            for _ in range(keys):
+                if reader.string() is not None:
+                    pass
+                reader.value(reader.u32())
+            out: dict[str, int] = {}
+            for _ in range(tensors):
+                name = reader.string(capture=True)
+                if not name or len(name) > 256:
+                    raise ProfileError("GGUF tensor name is invalid or too long", 5)
+                dimensions = reader.u32()
+                if not 1 <= dimensions <= 8:
+                    raise ProfileError("GGUF tensor dimension count is invalid", 5)
+                reader.skip(8 * dimensions)
+                out[name] = reader.u32()
+                reader.skip(8)
+            return out
+    except OSError:
+        raise ProfileError("GGUF metadata could not be read", 5) from None
+
 _RESULT_TYPES = {"architecture": (str, type(None)), "projector_type": (str, type(None)), "tokenizer_model": (str, type(None)),
                  "tokenizer_tokens_present": bool, "tokenizer_merges_present": bool, "tensor_count_reported": int,
                  "tensor_count_scanned": int, "tensor_types": dict, "expert_tensor_types": dict, "header_bytes_scanned": int,
@@ -96,3 +143,107 @@ def _valid_result(value: object) -> bool:
             return False
     return value["tensor_count_scanned"] == value["tensor_count_reported"] and value["payload_extent_valid"] is True
 
+def _native_inspect(path: Path) -> dict | None:
+    from litor_ctl import native_helpers
+    if not native_helpers.enabled("gguf-preflight"):
+        return None
+    target = real_model_file(Path(path))
+    try:
+        return native_helpers.call("gguf-preflight", "inspect", [str(target)], validate=_valid_result)
+    except native_helpers.Rejected as exc:
+        raise ProfileError(exc.message, exc.code if exc.code in (5, 6) else 5) from None
+    except native_helpers.Unavailable:
+        return None
+
+def inspect_metadata(path: Path) -> dict:
+    native = _native_inspect(path)
+    if native is not None:
+        return native
+    try:
+        path = real_model_file(Path(path))
+        descriptor = os.open(path, os.O_RDONLY)
+        with os.fdopen(descriptor, "rb") as stream:
+            details = os.fstat(stream.fileno())
+            if not stat.S_ISREG(details.st_mode):
+                raise ProfileError("GGUF shard must be a regular file", 5)
+            reader = _Reader(stream, details.st_size)
+            if reader.take(4) != b"GGUF":
+                raise ProfileError("file does not begin with a GGUF header", 5)
+            version, tensors, keys = reader.u32(), reader.u64(), reader.u64()
+            if version != 3:
+                raise ProfileError("Litor metadata preflight requires GGUF v3", 5)
+
+            if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
+                raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
+            found: dict[str, object] = {}
+            for _ in range(keys):
+                key = reader.string(capture=True)
+                if key is None or len(key) > 256:
+                    raise ProfileError("GGUF metadata key is invalid or too long", 5)
+                value_type = reader.u32()
+                if key in CAPTURE_STRINGS and value_type != 8:
+                    raise ProfileError("GGUF architecture or tokenizer model is not a string", 5)
+                value = reader.value(value_type, capture=key in CAPTURE_STRINGS or
+                                     key == "general.alignment")
+                if key in CAPTURE_STRINGS:
+                    found[key] = value
+                elif key in PRESENCE_KEYS:
+                    found[key] = value_type == 9 and isinstance(value, tuple) and \
+                        value[0] == 8 and value[1] > 0
+                elif key == "general.alignment":
+                    found[key] = value
+            alignment = found.get("general.alignment", 32)
+            if type(alignment) is not int or not 1 <= alignment <= 4096 or \
+                    alignment & (alignment - 1):
+                raise ProfileError("GGUF tensor alignment is invalid", 5)
+            tensor_types: dict[str, int] = {}
+            expert_types: dict[str, int] = {}
+            required_payload_bytes = 0
+            extents: list[tuple[int, int]] = []
+            for _ in range(tensors):
+                name = reader.string(capture=True)
+                if not name or len(name) > 256:
+                    raise ProfileError("GGUF tensor name is invalid or too long", 5)
+                dimensions = reader.u32()
+                if not 1 <= dimensions <= 8:
+                    raise ProfileError("GGUF tensor dimension count is invalid", 5)
+                elements = 1
+                for _ in range(dimensions):
+                    size = reader.u64()
+                    if size == 0 or size > 1_000_000_000 or elements > (1 << 63) // size:
+                        raise ProfileError("GGUF tensor shape is invalid", 5)
+                    elements *= size
+                type_id, offset = reader.u32(), reader.u64()
+                type_name = GGML_TYPES.get(type_id)
+                geometry = BLOCK_GEOMETRY.get(type_name) if type_name else None
+                if geometry is None or elements % geometry[0]:
+                    raise ProfileError("GGUF tensor has an unsupported encoding or shape", 5)
+                if offset % alignment:
+                    raise ProfileError("GGUF tensor offset is not aligned", 5)
+                needed = offset + elements // geometry[0] * geometry[1]
+                required_payload_bytes = max(required_payload_bytes, needed)
+                extents.append((offset, needed))
+                tensor_types[type_name] = tensor_types.get(type_name, 0) + 1
+                if "_exps" in name or ".experts." in name:
+                    expert_types[type_name] = expert_types.get(type_name, 0) + 1
+            data_start = (reader.used + alignment - 1) // alignment * alignment
+            extents.sort()
+            if any(next_start < end for (_, end), (next_start, _) in zip(extents, extents[1:])):
+                raise ProfileError("GGUF tensor byte ranges overlap", 5)
+            if tensors and data_start + required_payload_bytes > details.st_size:
+                raise ProfileError("GGUF tensor payload is shorter than its directory requires", 5)
+            if tensors == 1 and details.st_size - (data_start + required_payload_bytes) >= 64:
+                raise ProfileError("single-tensor GGUF shard has unexplained trailing bytes", 5)
+            return {"architecture": found.get("general.architecture"),
+                    "projector_type": found.get("clip.projector_type"),
+                    "tokenizer_model": found.get("tokenizer.ggml.model"),
+                    "tokenizer_tokens_present": found.get("tokenizer.ggml.tokens") is True,
+                    "tokenizer_merges_present": found.get("tokenizer.ggml.merges") is True,
+                    "tensor_count_reported": tensors, "tensor_count_scanned": tensors,
+                    "tensor_types": dict(sorted(tensor_types.items())),
+                    "expert_tensor_types": dict(sorted(expert_types.items())),
+                    "header_bytes_scanned": reader.used,
+                    "payload_bytes_required": required_payload_bytes,
+                    "payload_extent_valid": True}
+    except OSError:
+        raise ProfileError("GGUF metadata could not be read", 5) from None

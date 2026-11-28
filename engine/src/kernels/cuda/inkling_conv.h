@@ -15,6 +15,10 @@ namespace litor::kernels
                                                     int n, int p0)
         -> ink_residual_in
     {
+        auto before = [&](int back)
+        {
+            return p0 >= back ? r.ring[(size_t)((p0 - back) % ink_conv_ring) * n + c] : 0.0f;
+        };
         ink_residual_in o;
         o.w = ((const float4 *)r.w)[c];
         o.s0 = before(3);

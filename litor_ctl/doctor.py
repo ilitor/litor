@@ -104,6 +104,43 @@ def _selected_indices(value: object) -> list[int] | None:
         raise ValueError("GPU selection repeats a device index")
     return result
 
+def _nvidia_cards() -> tuple[list[dict] | None, str | None]:
+    tool = shutil.which("nvidia-smi")
+    if tool is None:
+        return None, "nvidia-smi is not installed or is not on PATH"
+    try:
+        result = subprocess.run(
+            [tool, "--query-gpu=index,name,uuid,memory.total,driver_version",
+             "--format=csv,noheader,nounits"], capture_output=True, text=True, errors="replace", timeout=5, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None, "nvidia-smi could not complete within five seconds"
+    if result.returncode != 0:
+        return None, "nvidia-smi returned an error"
+    if len(result.stdout) > 65536:
+        return None, "nvidia-smi output exceeded the size limit"
+    cards = []
+    try:
+        for row in csv.reader(io.StringIO(result.stdout)):
+            if len(row) != 5 or len(cards) >= 64:
+                raise ValueError("invalid field count")
+            index_raw, name, uuid, memory_raw, driver = [part.strip() for part in row]
+            unified = memory_raw == "[N/A]" and sysinfo.machine().lower() in ("aarch64", "arm64")
+            if not (re.fullmatch(r"[0-9]{1,4}", index_raw)
+                    and (unified or re.fullmatch(r"[0-9]{1,9}", memory_raw))
+                    and 0 <= int(index_raw) <= 1023 and (unified or int(memory_raw) > 0)
+                    and 1 <= len(name) <= 128 and 1 <= len(uuid) <= 128
+                    and 1 <= len(driver) <= 64
+                    and all(part.isprintable() for part in (name, uuid, driver))):
+                raise ValueError("invalid card fields")
+            cards.append({"index": int(index_raw), "name": name, "uuid": uuid,
+                          "memory_mib": None if unified else int(memory_raw), "driver_version": driver})
+    except (csv.Error, ValueError):
+        return None, "nvidia-smi returned an unrecognized card list"
+    if not cards or len({card["index"] for card in cards}) != len(cards):
+        return None, "nvidia-smi returned no cards or duplicate device indices"
+    return cards, None
+
 def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
     try:
         selected = _selected_indices(cfg.get("gpu"))
@@ -130,6 +167,116 @@ def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
     return ({"status": "missing_selected" if missing else ("ok" if selected is not None else "selection_unverified"),
              "selected_indices": selected, "cards": cards,
              "scope": "host card inventory only; engine execution, CUDA compatibility and topology unverified"}, issues)
+
+def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bool = False) -> dict:
+    report = {"schema_version": 1, "profile": profile_id, "source_config": str(config_path) if config_path else None,
+              "components": [], "issues": [], "backend": None, "devices_selected": None,
+              "live_gpu_probe": None}
+    components: list[dict] = report["components"]
+    if config_path is None:
+        report["issues"].append({"code": "PROFILE_NOT_SELECTED", "severity": "info",
+                                 "message": "select a run config or saved profile for model-specific checks"})
+        components.append({"name": "terminal_cli", "status": "ok", "kind": "python_module", "required": True})
+        components.append(_monitor_component())
+        if live:
+            report["issues"].append({"code": "PROFILE_NOT_SELECTED_FOR_LIVE_PROBE", "severity": "error",
+                                     "message": "select a profile to compare its chosen devices with the host"})
+        report["ok"] = not live
+        return report
+
+    cfg = read_run_config(config_path)
+    report["backend"] = cfg.get("backend") or "cuda_or_cpu_unverified"
+    report["devices_selected"] = cfg.get("gpu")
+    exe = _location(cfg["exe"], cfg, config_path)
+    components.append(_item("engine", exe, "file"))
+    if components[-1]["status"] != "ok":
+        folder, why = _engine_integrity_failure(cfg["exe"], cfg)
+        if why:
+            components[-1]["reason"] = why
+            if folder is not None:
+                components[-1]["path"] = str(folder)
+    if components[-1]["status"] == "ok" and os.name != "nt" and not os.access(exe, os.X_OK):
+        components[-1]["status"] = "invalid"
+        components[-1]["reason"] = "engine file is not executable"
+    try:
+        from litor_ctl import engine_component as _ec
+        if _ec.read_manifest(exe.parent).local:
+            components[-1]["local_build"] = True
+            report["issues"].append({"code": "LOCAL_ENGINE_BUILD", "severity": "info",
+                                     "message": "the engine is a local build from this computer, not signed by Litor "
+                                                "(`litor components use newest` goes back to the released engines)"})
+    except (_ec.ComponentProblem, OSError):
+        pass
+    build = exe.parent / "BUILD.json"
+    if build.is_file():
+        try:
+            value = json.loads(build.read_text(encoding="utf-8"))
+            if isinstance(value, dict):
+                components[-1]["version"] = value.get("version")
+        except (OSError, ValueError):
+            components[-1]["build_metadata"] = "invalid"
+    else:
+        components[-1]["build_metadata"] = "unavailable"
+
+    tokenizer = _location(cfg["tokenizer"], cfg, config_path)
+    for child in ("vocab.json", "merges.txt", "token_type.json"):
+        components.append(_item(f"tokenizer/{child}", tokenizer / child, "file"))
+
+    args = cfg["args"]
+    for index, arg in enumerate(args):
+        kind = PATH_FLAGS.get(arg)
+        if kind is None:
+            continue
+        if index + 1 >= len(args):
+            components.append({"name": arg, "status": "invalid", "kind": kind,
+                               "required": True, "reason": "missing argument value"})
+            continue
+        raw = args[index + 1]
+        if arg == "--mtp" and str(raw).isdigit():
+            continue
+        if kind == "file_with_scale":
+            candidate, separator, scale = raw.rpartition(":")
+            if separator:
+                try:
+                    float(scale)
+                    raw = candidate
+                except ValueError:
+                    pass
+            kind = "file"
+
+        components.append(_item(arg.lstrip("-"), _location(raw, cfg, config_path), kind, required=not (arg == "--mtp" and not _drafter_needs_mtp(cfg))))
+
+    vision = cfg.get("vision")
+    if isinstance(vision, dict):
+        for key in ("exe", "mmproj", "model"):
+            raw = vision.get(key)
+            if isinstance(raw, str) and raw:
+                components.append(_item(f"vision/{key}", _location(raw, cfg, config_path), "file"))
+            else:
+                components.append({"name": f"vision/{key}", "status": "invalid", "kind": "file",
+                                   "required": True, "reason": "missing path"})
+
+    components.append(_monitor_component())
+    driver_name = "rocminfo" if cfg.get("backend") == "hip" else "nvidia-smi"
+    components.append({"name": "gpu_driver_probe", "status": "unverified", "kind": "external_tool",
+                       "required": False, "tool": shutil.which(driver_name),
+                       "reason": "device/driver compatibility needs a live probe on the target host"})
+    for item in components:
+        if item["status"] in ("missing", "invalid") and item["required"]:
+            report["issues"].append({"code": "COMPONENT_" + item["status"].upper(), "severity": "error",
+                                     "component": item["name"], "message": item.get("reason") or "required component unavailable"})
+    access = _device_access_issue(cfg.get("backend"))
+    if access:
+        report["issues"].append(access)
+    cpu_pack = _cpu_pack_issue(cfg, config_path)
+    if cpu_pack:
+        report["issues"].append(cpu_pack)
+    if live:
+        report["live_gpu_probe"], live_issues = _live_probe(cfg, report["backend"])
+        report["issues"].extend(live_issues)
+    report["ok"] = not any(issue["severity"] == "error" for issue in report["issues"])
+    report["integrity"] = "unverified_no_manifest_hashes"
+    return report
 
 def _device_access_issue(backend: str | None, dev_root: str = "/dev") -> dict | None:
     if backend not in ("sycl", "hip") or not sys.platform.startswith("linux"):

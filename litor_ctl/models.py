@@ -40,6 +40,18 @@ def _has_configs(directory: Path) -> bool:
     except (ProfileError, OSError):
         return False
 
+def resolve_install(override: str | None = None) -> tuple[Path, str]:
+    raw = override or os.environ.get("LITOR_INSTALL_DIR")
+    if raw is not None:
+        path = Path(raw).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise ProfileError("install directory must be an existing absolute directory", 5)
+        return path.resolve(), "explicit"
+    return discovery.find_install(here=ROOT)
+
+def install_dir(override: str | None = None) -> Path:
+    return resolve_install(override)[0]
+
 def _model_id(path: Path) -> str | None:
     if not path.name.startswith("litor-") or not path.name.endswith(".json") or \
             path.name.endswith(".shared-settings.json"):
@@ -135,6 +147,24 @@ def _inspect_one(model_id: str, path: Path) -> tuple[dict, dict]:
         raise ProfileError("run config changed during inspection; retry", 6)
     return _summary(model_id, path, raw, cfg, report), report
 
+def inspect(model_id: str, override: str | None = None) -> dict:
+    if not isinstance(model_id, str) or not MODEL_ID.fullmatch(model_id):
+        raise ProfileError("model ID must be a setup config name without a path")
+    directory, path = None, None
+    for place, _src in all_installs(override):
+        try:
+            choices = dict(_paths(place)) if place.is_dir() else {}
+        except ProfileError:
+            continue
+        if model_id in choices:
+            directory, path = place, choices[model_id]
+            break
+    if path is None:
+        raise ProfileError(f"model {model_id!r} is not configured in this installation", 5)
+    summary, report = _inspect_one(model_id, path)
+    return {"scope": "local_run_config", "install_dir": str(directory), "model": summary,
+            "components": report}
+
 def _gguf_header(path: Path) -> dict:
     real = real_model_file(path)
     try:
@@ -194,6 +224,34 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
                 "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
     return None
 
+def known_set_by_header(first_shard: Any) -> str | None:
+    try:
+        path = Path(first_shard)
+        match = SHARD.match(path.name)
+        if match:
+            total = int(match.group(3))
+            if not 1 <= total <= MAX_IMPORT_SHARDS:
+                return None
+            shards = [path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf") for i in range(1, total + 1)]
+            if not all(p.is_file() for p in shards):
+                return None
+        else:
+            shards = [path]
+        tensors = payload = 0
+        experts: set[str] = set()
+        for number, item in enumerate(shards):
+            inspected = inspect_metadata(item)
+
+            if inspected["architecture"] != "qwen4exp" and (number == 0 or inspected["architecture"] is not None):
+                return None
+            experts.update(inspected["expert_tensor_types"])
+            tensors += inspected["tensor_count_scanned"]
+            payload += int(inspected.get("payload_bytes_required") or 0)
+        found = _candidate_by_header(shards, tensors, payload, experts)
+        return f"{found['family']}/{found['model']}" if found else None
+    except Exception:
+        return None
+
 def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
     try:
         catalog = json.loads((ROOT / "data" / "gguf_fingerprints.json").read_text(encoding="utf-8"))
@@ -227,6 +285,15 @@ def _already_set_up(shards: list[Path], candidate: dict | None) -> dict | None:
         return {"config": None, "data_dir": str(beside["data_dir"]) if beside.get("data_dir") else None, "pack": None, "mtp": None, "mmproj": None}
     return {"config": str(cfg) if cfg else None, **{k: (str(v) if v else None) for k, v in beside.items()}}
 
+ISSUE_WORDS = {
+    "multiple_model_groups": "the folder holds more than one model",
+    "incomplete_or_invalid_shard_set": "some parts of the model are missing",
+    "unrecognized_or_unsupported_model_variant": "this is not a model size Litor knows",
+    "unsupported_or_missing_architecture": "this model type is not supported by the Litor engine (add it as a Custom model API with llama-server instead)",
+    "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
+    "missing_or_unexpected_expert_quantization": "its quantization is not one Litor knows",
+}
+
 _REASON_WORDS = (
     ("not a nonempty regular file", "the file is empty or is not a file"),
     ("unreadable", "the file cannot be read (is it open in another program, or on a drive that is gone?)"),
@@ -248,6 +315,17 @@ _REASON_WORDS = (
     ("symlink", "this is a shortcut (symbolic link) that cannot be followed"),
 )
 
+def plain_issue(code: str) -> str:
+    code = str(code)
+    if code in ISSUE_WORDS:
+        return ISSUE_WORDS[code]
+    name, sep, reason = code.partition(": ")
+    if not (sep and name.lower().endswith(".gguf")):
+        name, reason = "", code
+    low = reason.lower()
+    words = next((w for key, w in _REASON_WORDS if key in low), reason.replace("_", " "))
+    return f"{name}: {words}" if name else words
+
 def missing_words(missing: list | None) -> str:
     names = [str(n) for n in missing or []]
     if not names:
@@ -257,6 +335,33 @@ def missing_words(missing: list | None) -> str:
     if len(names) == 2:
         return f"{names[0]} and {names[1]} are missing"
     return f"{names[0]}, {names[1]} and {len(names) - 2} more files are missing"
+
+def problem_words(issues: list, limit: int = 3, missing: list | None = None) -> str:
+    codes = [str(x) for x in issues or []]
+    named = missing_words(missing)
+    if named:
+        codes = [x for x in codes if x != "incomplete_or_invalid_shard_set"]
+    if "multiple_model_groups" in codes:
+        codes = [x for x in codes if x != "unrecognized_or_unsupported_model_variant"]
+    by_reason: dict[str, list[str]] = {}
+    for code in codes:
+        words = plain_issue(code)
+        name, sep, reason = words.partition(": ")
+        if sep and name.lower().endswith(".gguf"):
+            by_reason.setdefault(reason, []).append(name)
+        else:
+            by_reason.setdefault(words, [])
+    parts = [named] if named else []
+    for reason, names in by_reason.items():
+        if not names:
+            parts.append(reason)
+        elif len(names) <= 2:
+            parts.append(f"{' and '.join(names)}: {reason}")
+        else:
+            parts.append(f"{names[0]}, {names[1]} and {len(names) - 2} more files: {reason}")
+    if len(parts) > limit:
+        parts = parts[:limit] + [f"and {len(parts) - limit} more problem" + ("s" if len(parts) - limit > 1 else "")]
+    return "; ".join(parts)
 
 UNSUPPORTED_MODEL_TYPE = ("This model type isn't supported by the Litor engine. "
                           "Add it as a Custom model API (llama-server) instead.")
@@ -387,4 +492,34 @@ def _holds(groups_by_place: list) -> list[dict]:
 
 def absolute(picked: str) -> str:
     return os.path.abspath(os.path.expanduser(str(picked)))
+
+def import_target(picked: str, plan: dict) -> str:
+    picked = absolute(picked)
+    try:
+        if Path(picked).is_file():
+            return picked
+    except OSError:
+        pass
+    return plan.get("model_dir") or picked
+
+def own_path_problem(picked: str) -> tuple[str, str] | None:
+    path = Path(absolute(picked))
+    kind = "file" if path.name.lower().endswith(".gguf") else "folder"
+    try:
+        if not path.exists():
+            if path.is_symlink():
+                return (f"This {kind} is a shortcut to something that is not there any more: {path}.",
+                        "Point it at the real folder, or at the .gguf file itself. Nothing was downloaded or changed.")
+            return (f"This {kind} does not exist: {path}.",
+                    "Check the spelling, and that the drive or folder is connected (in Docker or a virtual machine it has to be shared with it). "
+                    "Nothing was downloaded or changed.")
+        if path.is_dir():
+            has_files = any(entry.name.lower().endswith(".gguf") for entry in os.scandir(path))
+            if not has_files and not _folders_with_models(path):
+                return (f"There are no .gguf model files in {path}, nor in the folders inside it.",
+                        "Point it at the folder that holds the model's .gguf files (names like ...-00001-of-00002.gguf), or at one of the files. "
+                        "Nothing was downloaded or changed.")
+    except OSError:
+        return None
+    return None
 

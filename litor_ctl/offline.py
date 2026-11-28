@@ -75,6 +75,24 @@ def child_environment(*, offline: bool, base: Mapping[str, str] | None = None) -
             env.pop(key, None)
     return env
 
+def profile_requirements(cfg: Mapping[str, Any]) -> list[str]:
+    needs: list[str] = []
+    servers = cfg.get("mcp_servers") or cfg.get("mcpServers")
+    if servers:
+        count = len(servers) if hasattr(servers, "__len__") else 1
+        needs.append(f"the profile declares {count} MCP server(s), which are started as subprocesses "
+                     "and may fetch tools")
+    for key in ("before_load", "beforeLoad"):
+        if cfg.get(key):
+            needs.append(f"the profile declares a {key} command, which runs before the model loads")
+    for key in ("images", "vision"):
+        section = cfg.get(key)
+        if isinstance(section, dict):
+            for field in ("remote_sources", "allowed_hosts", "url"):
+                if section.get(field):
+                    needs.append(f"the profile's {key}.{field} permits network sources")
+    return needs
+
 def ensure_strictly_offline(cfg: Mapping[str, Any]) -> list[str]:
     return profile_requirements(cfg)
 

@@ -69,12 +69,61 @@ class Decision:
     message: str
     level: str = "info"
 
+def mode(environ=None, cfg: dict | None = None) -> str:
+    environ = os.environ if environ is None else environ
+    word = str(environ.get(SWITCH, "")).strip().lower()
+    if word in OFF_WORDS:
+        return "off"
+    if word in ON_WORDS:
+        return "on"
+    if word in ("", "auto"):
+        value = (cfg or {}).get("hipblaslt_table")
+        return "off" if value is False else "on" if value is True else "auto"
+    return "auto"
+
+def switched_off(environ=None, cfg: dict | None = None) -> bool:
+    return mode(environ, cfg) == "off"
+
 def package_version(folder) -> int | None:
     try:
         value = json.loads((Path(folder) / "BUILD.json").read_text(encoding="utf-8-sig")).get("hipblaslt_version")
     except (OSError, ValueError, AttributeError):
         return None
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+def resolve(folder, archs_present, *, environ=None, cfg: dict | None = None) -> Decision:
+    folder = Path(folder)
+    if switched_off(environ, cfg):
+        return Decision(None, f"hipBLASLt tuning table: off ({SWITCH}=off); the prompt's dense matrix products use plain hipBLAS")
+    chosen = user_choice(environ, cfg)
+    if chosen:
+        return Decision(None, f"hipBLASLt tuning table: {chosen} (set by you; the engine checks it against this GPU and hipBLASLt)")
+    tuning = folder / TABLE_DIR
+    if not tuning.is_dir():
+        return Decision(None, "")
+    version = package_version(folder)
+    archs = [a for a in archs_present if isinstance(a, str)]
+    if version is None:
+        return Decision(None, "hipBLASLt tuning table: not used, this engine package does not say which hipBLASLt it carries "
+                              "(BUILD.json hipblaslt_version); the prompt's dense matrix products use plain hipBLAS", "warn")
+    if not archs:
+        return Decision(None, "hipBLASLt tuning table: not used, this PC's AMD GPU architecture could not be read; plain hipBLAS", "warn")
+    tables = tables_in(tuning)
+    for arch in dict.fromkeys(archs):
+        path = tables.get((arch, version))
+        if path is None:
+            continue
+        if not header_ok(path, arch, version):
+            return Decision(None, f"hipBLASLt tuning table: {path.name} is not used, its header does not match its name; plain hipBLAS", "warn")
+        if mode(environ, cfg) == "auto" and not (AUTO_USES_TABLE or arch in AUTO_ARCHS):
+            return Decision(None, f"hipBLASLt tuning table: {path.name} is in this package and not used by default (faster prompts, but answers can differ "
+                                  f"in the last digits); {SWITCH}=on uses it")
+        return Decision(path, f"hipBLASLt tuning table: {path.name} (faster prompts; {SWITCH}=off turns it off)")
+    other = sorted({v for (a, v) in tables if a in archs})
+    if other:
+        return Decision(None, f"hipBLASLt tuning table: not used, this engine carries hipBLASLt {version} and the tables for {', '.join(dict.fromkeys(archs))} "
+                              f"are for {', '.join(str(v) for v in other)} (solution ids are valid for one version only); plain hipBLAS", "warn")
+    return Decision(None, f"hipBLASLt tuning table: none for {', '.join(dict.fromkeys(archs))} with hipBLASLt {version}; plain hipBLAS")
 
 def apply(cfg: dict, folder, archs_present=None, *, environ=None, say=print) -> dict:
     if cfg.get("backend") not in (None, "hip"):

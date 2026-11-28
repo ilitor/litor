@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+MODES = ("auto", "mtp", "dflash2", "off")
+DEFAULT_MODE = "auto"
+LABELS = {"auto": "Auto (recommended)", "mtp": "MTP", "dflash2": "DFlash2", "off": "Off"}
 DRAFTERS = ("mtp", "dflash2", "off")
 
 DFLASH2_BACKENDS = ("cuda", "hip", "metal", "sycl")
@@ -89,6 +92,26 @@ def hardware_for(engine_backend: str | None) -> tuple[str | None, list[str]]:
     if not prefix:
         return backend, archs
     return want, [a for a in archs if str(a).lower().startswith(prefix)]
+
+def hardware_support(backend: str | None, archs: Any = None, model_name: str | None = None) -> Support:
+    make = str(backend or "").strip().lower()
+    if make not in DFLASH2_BACKENDS:
+        return Support(False, "none", "")
+    first = ([archs] if isinstance(archs, str) else list(archs or []))
+    arch = str(first[0]).strip().lower() if first else ""
+    if (make, arch) in AUTO_MTP:
+        return Support(True, "tested", LINE_AUTO_MTP)
+    if make == "metal":
+        entry = default_for(make, model_name)
+        if entry is not None and entry.drafter == "dflash2":
+            return Support(True, "tested", LINE_METAL)
+    if (make, arch) in _TESTED:
+        return Support(True, "tested", LINE_TESTED)
+    if (make, arch) in _SLOWER and any(k[0] == make and k[1] == set_of(model_name) and v.drafter == "dflash2" for k, v in CLASS_DEFAULTS.items()):
+        return Support(True, "tested", LINE_TESTED)
+    if (make, arch) in _SLOWER:
+        return Support(True, "slower", LINE_SLOWER)
+    return Support(True, "untested", LINE_UNTESTED)
 
 REPO = "incoai/Qwen3.8-Flash-Next-DFlash2"
 REVISION = "a22a1744e85c17364dcc54a6a420af7135d4c7f6"
@@ -186,7 +209,13 @@ CLASS_DEFAULTS = {
     ("cuda", "iq3_s", "streaming"): SetDefault("mtp", where="streaming"),
     ("cuda", "unsloth-ud-iq4_xs-v31", "streaming"): SetDefault("dflash2", True, None, "streaming"),
 }
+MODEL_PREFIX = "qwen3.8-flash-next-"
+
 AUTO_MTP = {("hip", "gfx1201"): "the DFlash2 prompt stall (11 of 50 engines on 0.2.11); PE-RDNA4's fix is pending"}
+
+def set_of(model_name: str | None) -> str:
+    name = str(model_name or "").strip().lower()
+    return name[len(MODEL_PREFIX):] if name.startswith(MODEL_PREFIX) else name
 
 def default_for(backend: str | None, model_name: str | None) -> SetDefault | None:
     return SET_DEFAULTS.get((str(backend or "").strip().lower(), set_of(model_name)))
@@ -250,10 +279,17 @@ SLOT_BASE_MIB = 3800
 SLOT_RESERVE_MIB = 700
 DEFAULT_CONTEXT = 131072
 
+SUPPORTED_FAMILIES = ("qwen", "gyro", "unsloth")
+
 _SUPPORTED_NAME = re.compile(r"^qwen3\.8-flash-next(-gyro-[a-z0-9._-]+|-unsloth-[a-z0-9._-]+|-(q|iq|tq)\d[a-z0-9_.]*)?$", re.IGNORECASE)
 
 NAMED_ONLY_FAMILIES = ("coder",)
 _NAMED_ONLY_NAME = re.compile(r"^qwen3\.8-flash-next-coder-[a-z0-9._-]+$", re.IGNORECASE)
+
+def supported_model(model_name: str | None = None, family: str | None = None, *, named: bool = False) -> bool:
+    if family is not None:
+        return family.lower() in SUPPORTED_FAMILIES or (named and family.lower() in NAMED_ONLY_FAMILIES)
+    return bool(model_name and (_SUPPORTED_NAME.match(str(model_name)) or (named and _NAMED_ONLY_NAME.match(str(model_name)))))
 
 TARGET_ARCH = "qwen4exp"
 
@@ -318,6 +354,23 @@ def gguf_facts(path: Any) -> dict[str, Any] | None:
 
 _SET_NAME_PREFIX = {"qwen": "qwen3.8-flash-next", "unsloth": "qwen3.8-flash-next-unsloth", "gyro": "qwen3.8-flash-next-gyro"}
 _known_names: dict[tuple[str, int, int], str | None] = {}
+
+def known_name_of_file(args: list[Any]) -> str | None:
+    path = _flag_value(args, "--native")
+    if not path:
+        return None
+    try:
+        stat = Path(path).stat()
+        key = (str(path), stat.st_size, stat.st_mtime_ns)
+        if key not in _known_names:
+            from litor_ctl import models
+            found = models.known_set_by_header(path)
+            prefix = _SET_NAME_PREFIX.get(found.split("/", 1)[0]) if found else None
+            name = f"{prefix}-{found.split('/', 1)[1].lower()}" if prefix and found else None
+            _known_names[key] = name if name and supported_model(name) else None
+        return _known_names[key]
+    except Exception:
+        return None
 
 def pack_target(data_dir: str | Path | None = None) -> dict[str, Any]:
     want = dict(PACK_TARGET)
@@ -439,8 +492,22 @@ def uses_selector_q4(data_dir: str | Path | None, engine: str | os.PathLike[str]
         return False
     return True
 
+def engine_has_selector_q4() -> bool:
+    return engine_reads_selector_q4(installed_engine_exe())
+
 def vram_gb(data_dir: str | Path | None = None, engine: str | os.PathLike[str] | None = None) -> float:
     return DRAFTER_GB["dflash2_selq4" if uses_selector_q4(data_dir, engine) else "dflash2"]
+
+def installed_engine_exe(backend: str | None = None) -> Path | None:
+    try:
+        from litor_ctl import engine_component as ec
+        found, _ = ec.scan(None)
+        backend = (backend or detect_hardware()[0] or "").lower()
+        best = [c for c in found if not backend or str(c.backend).split(":")[0].lower() == backend] or list(found)
+        best.sort(key=lambda c: ec._version_key(c.version), reverse=True)
+        return best[0].exe if best and best[0].exe.is_file() else None
+    except Exception:
+        return None
 
 def pack_path(data_dir: str | Path, engine: str | os.PathLike[str] | None = None, *, model_name: str | None = None, backend: str | None = None, tuned: bool | None = None) -> Path:
     if tuned is None:
@@ -468,6 +535,37 @@ def pack_ready(data_dir: str | Path | None) -> bool:
 
 IGPU_ARCHS = ("gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx90c")
 
+def card_vram_mib(cfg: dict[str, Any], backend: str | None, archs: Any = None) -> float | None:
+    try:
+        arch = first_arch(archs)
+        if arch == "sm_121" or arch in IGPU_ARCHS:
+            return None
+        from litor_ctl import gpu_roles
+        roles, _ = gpu_roles.saved_roles(cfg)
+        raw = cfg.get("gpu")
+        numbers = [int(str(x).strip()) for x in (raw if isinstance(raw, (list, tuple)) else str(raw).split(",")) if raw not in (None, "") and str(x).strip() != ""]
+        indices = numbers if (roles is None or numbers) else list(gpu_roles.engine_order(roles))
+        if len(indices) > 1:
+            return None
+        from server.telemetry import gpu_reader
+        reader = gpu_reader((indices or [0])[0], amd=(backend == "hip"))
+        if not reader.ok():
+            return None
+        from server import telemetry as _tm
+        if isinstance(reader, _tm._Metal):
+            total = _tm.metal_working_set()
+            return float(int(total) >> 20) if total else None
+        total = reader.read().get("mem_total")
+        return float(int(total) >> 20) if total else None
+    except Exception:
+        return None
+
+def drafter_ready(data_dir: str | Path | None, model_name: str | None = None, backend: str | None = None) -> bool:
+    try:
+        return pack_ready(data_dir) or (bool(data_dir) and uses_tuned(backend, model_name) and tuned_ok(data_dir, tuned_variant(backend, model_name)))
+    except OSError:
+        return False
+
 @dataclass
 class Decision:
     asked: str
@@ -479,6 +577,8 @@ class Decision:
 def normalize(value: Any) -> str:
     text = str(value if value is not None else DEFAULT_MODE).strip().lower()
     return text if text in MODES else DEFAULT_MODE
+
+ENGINE_SERVES_DFLASH2 = True
 
 DIDNT_FIT = "DFlash2 didn't fit"
 NOT_HERE = "DFlash2 isn't available in this mode"
@@ -502,6 +602,43 @@ def line(drafter: str, reason: str = "") -> str:
         return f"Drafting: {NONE_IN_SLOTS}"
     word = {"mtp": "MTP", "dflash2": "DFlash2", "off": "off"}.get(drafter, drafter)
     return f"Drafting: {word} ({reason})" if reason else f"Drafting: {word}"
+
+def merged_args(cfg: dict[str, Any]) -> list[str]:
+    args = [str(a) for a in cfg.get("args") or []]
+    if cfg.get("user_args"):
+        from litor_ctl import user_args
+        args = user_args.merge(args, cfg["user_args"])
+    return args
+
+def slots_draft_nothing(args: list[Any], slots: int | float | None = 0) -> bool:
+    items = [str(a) for a in args or []]
+    if request_count(items, slots) < 2 or "--batch-mtp" in items or "--pipeline-windows" in items:
+        return False
+    return os.environ.get("LITOR_BATCH_MTP", "0") in ("", "0")
+
+def batch_mtp_dropped(args: list[Any], slots: int | float | None = 0, stages: int = 1) -> bool:
+    items = [str(a) for a in args or []]
+    if "--batch-mtp" not in items and os.environ.get("LITOR_BATCH_MTP", "0") in ("", "0"):
+        return False
+    n = request_count(items, slots)
+    if stages < 2 or n < 2 or "--pipeline-windows" in items:
+        return False
+    if os.environ.get("LITOR_PIPED_MTP", "") not in ("", "0"):
+        return False
+    given = _flag_value(items, "--batch-groups")
+    if given is not None:
+        return given.strip().lower() != "1"
+    if max([d for d in range(2, min(stages, n) + 1) if n % d == 0] or [1]) < 2:
+        return False
+    if os.environ.get("LITOR_BATCH_MTP_SERIAL", "0") not in ("", "0") or _flag_value(items, "--adapt-async") == "1":
+        return False
+    return True
+
+def slot_drafts_run(args: list[Any], slots: int | float | None = 0, split: bool = False) -> bool:
+    items = [str(a) for a in args or []]
+    if split or request_count(items, slots) < 2 or "--layer-split" in items or "--pipeline-windows" in items:
+        return False
+    return os.environ.get("LITOR_BATCH_DF2", "") != "0"
 
 def mtp_line(reason: str) -> str:
     return line("mtp", reason)
@@ -571,6 +708,21 @@ def conf_for_slots(slots: int | float | None) -> float:
             return conf
     return CONF_STEPS[-1][1]
 
+def expected_slots(vram_mib: float, args: list[Any]) -> int:
+    from litor_ctl import vram_fit
+    ctx = _flag_value(args, "--max-context")
+    ctx = int(ctx) if ctx and ctx.isdigit() else DEFAULT_CONTEXT
+    kv = _flag_value(args, "--kv") or "int8"
+    reserve = _flag_value(args, "--vram-reserve-mib")
+    reserve = int(reserve) if reserve and reserve.isdigit() else SLOT_RESERVE_MIB
+    prefill = _flag_value(args, "--prefill")
+
+    chunk = vram_fit.chunk_of(prefill if prefill else "auto")
+
+    free = (float(vram_mib) - vram_fit.GAP_OTHER_MIB - SLOT_BASE_MIB - vram_fit.session_mib(ctx, kv) - vram_fit.HEAD_MIB - reserve
+            - (vram_fit.PROMPT_BASE_MIB + vram_fit.PROMPT_PER_TOKEN_MIB * chunk))
+    return max(0, min(MAX_SLOTS, int(free / pack_slot_mib(args))))
+
 _NATIVE_TOTAL = re.compile(r"\bn_expert (\d+), total (\d+)")
 
 def slots_of(args: list[Any], vram_mib: float | None = None) -> int | None:
@@ -580,6 +732,39 @@ def slots_of(args: list[Any], vram_mib: float | None = None) -> int | None:
     if vram_mib:
         return expected_slots(vram_mib, args)
     return None
+
+SLOT_DRAFT_REQUESTS = (2,)
+
+def request_count(args: list[Any], slots: int | float | None = 0) -> int:
+    n = int(slots) if isinstance(slots, (int, float)) and not isinstance(slots, bool) else 0
+    for flag in ("--batch", "--slots", "--parallel"):
+        value = _flag_value(args, flag)
+        if value is not None and value.isdigit():
+            n = max(n, int(value))
+    return n
+
+def slot_drafts_by_default(mode: Any, *, backend: str | None, archs: Any = None, vram_mib: float | None = None, args: list[Any] | None = None, slots: int | float | None = 0,
+                           split: bool = False, drafter_here: bool = True) -> bool:
+    if normalize(mode) != "auto" or split or not drafter_here:
+        return False
+    items = [str(a) for a in args or []]
+    if any(a in items for a in ("--layer-split", "--batch-mtp", "--pipeline-windows")):
+        return False
+    if os.environ.get("LITOR_BATCH_MTP", "0") not in ("", "0") or os.environ.get("LITOR_BATCH_DF2", "") == "0":
+        return False
+    if request_count(items, slots) not in SLOT_DRAFT_REQUESTS:
+        return False
+    return big_blackwell(backend, archs, vram_mib, slots_of(strip_mtp_flags(strip_draft_flags(items)), vram_mib))
+
+def blocked_by(args: list[Any], *, split: bool = False, slots: int = 0, named: bool = False, backend: str | None = None, slot_drafts: bool = False) -> bool:
+    items = [str(a) for a in args or []]
+    if str(backend or "").lower().split(":")[0] == "sycl":
+
+        return bool(split or slots > 1 or any(a in items for a in ("--batch", "--slots", "--parallel", "--pipeline-windows",
+                                                                     "--layer-split", "--split-device")))
+    if (named or slot_drafts) and str(backend or "").lower() != "metal":
+        return "--pipeline-windows" in items
+    return bool(slots > 1 or any(a in items for a in ("--batch", "--slots", "--pipeline-windows", "--parallel")))
 
 def _sycl_host_path(value: str) -> Path:
     folder = Path(value)
@@ -596,6 +781,19 @@ def _sycl_host_path(value: str) -> Path:
                 continue
         return roots[0] / rest
     return folder
+
+def mtp_ready(args: list[Any]) -> bool | None:
+    items = [str(a) for a in args or []]
+    if "--mtp" not in items:
+        return None
+    value = _flag_value(args, "--mtp")
+    if value is None or value.isdigit():
+        return None
+    folder = _sycl_host_path(value)
+    try:
+        return (folder / "experts.bin").is_file() or (folder.parent / "mtp-q2_0.gguf").is_file()
+    except OSError:
+        return False
 
 VOCAB_NAME = "draft_vocab.bin"
 
@@ -638,6 +836,17 @@ def script_of_language(tag: Any) -> str:
     if lang in _LATIN_LANGS:
         return "latin"
     return ""
+
+def vocab_for_languages(ui: Any = (), region: Any = (), keyboards: Any = ()) -> tuple[str, str]:
+    groups = [[(script_of_language(t), str(t)) for t in (g or ())] for g in (ui, region, keyboards)]
+    seen = {s for g in groups for s, _ in g if s}
+    if not seen or "cjk" in seen:
+        return "cjk", ""
+    for g in groups:
+        for script, tag in g:
+            if script:
+                return script, tag.replace("_", "-").split(".", 1)[0].split("@", 1)[0].split("-", 1)[0].lower()
+    return "cjk", ""
 
 def _windows_names(call) -> list[str]:
     try:
@@ -762,6 +971,27 @@ def _sha256(path: Path) -> str:
 def vocab_target(data_dir: str | Path) -> Path:
     return Path(data_dir) / FOLDER / VOCAB_NAME
 
+def refresh_vocab(data_dir: str | Path | None, choice: str = "cjk") -> Path | None:
+    if not data_dir:
+        return None
+    target = vocab_target(data_dir)
+    try:
+        new = shipped_vocab(choice)
+        if not new.is_file():
+            return provide_vocab(data_dir)
+        if target.is_file() and target.stat().st_size > 0:
+            old = _sha256(target)
+            shipped_hashes = OLD_VOCAB_SHA256 | {_sha256(shipped_vocab(c)) for c in VOCAB_FILES if shipped_vocab(c).is_file()}
+            if old == _sha256(new) or old not in shipped_hashes:
+                return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_bytes(new.read_bytes())
+        tmp.replace(target)
+        return target
+    except OSError:
+        return None
+
 def vocab_path(args: list[Any], data_dir: str | Path | None = None) -> Path | None:
     given = _flag_value(args, "--mtp-draft-vocab")
     if given and Path(given).is_file():
@@ -773,6 +1003,83 @@ def vocab_path(args: list[Any], data_dir: str | Path | None = None) -> Path | No
         return vocab_target(data_dir)
     shipped = shipped_vocab()
     return shipped if shipped.is_file() else None
+
+def can_run_dflash2(model_name: str | None, family: str | None, backend: str | None, archs: Any = None, *, named: bool = False) -> bool:
+    return bool(supported_model(model_name, family, named=named) and ENGINE_SERVES_DFLASH2 and backend is not None and hardware_support(backend, archs).can_run)
+
+def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = None, backend: str | None = None, archs: Any = None,
+              args: list[Any] | None = None, vram_mib: float | None = None) -> str:
+    asked = normalize(mode)
+    if asked == "off":
+        return "off"
+    if asked == "mtp":
+        return "mtp"
+    entry = default_for(backend, model_name)
+    if asked == "auto" and entry is not None and entry.drafter == "mtp":
+        return "mtp"
+    if asked == "auto" and auto_mtp_only(backend, archs):
+        return "mtp"
+    klass = class_entry(backend, model_name, archs, args=args, vram_mib=vram_mib)
+    if asked == "auto" and klass is not None and klass.drafter == "mtp":
+        return "mtp"
+    return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2") else "mtp"
+
+def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
+           backend: str | None = None, archs: Any = None, mtp_here: bool | None = None, blocked: bool = False, vocab_here: bool = True,
+           args: list[Any] | None = None, vram_mib: float | None = None, slots_none: bool = False, pack: str | Path | None = None,
+           mtp_dropped: bool = False) -> Decision:
+    asked = normalize(mode)
+    if asked == "off":
+        return Decision(asked, "off")
+    want = choice_of(asked, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib)
+    have_mtp = mtp_here is not False
+
+    runnable = can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2") and not (asked != "dflash2" and auto_mtp_only(backend, archs))
+
+    if want == "dflash2":
+        ready = _here(Path(pack)) if pack is not None else drafter_ready(data_dir, model_name, backend)
+        reason = NOT_HERE if (blocked or not vocab_here) else NOT_DOWNLOADED if not ready else ""
+        if reason == NOT_HERE and (slots_none or mtp_dropped):
+            reason = NONE_IN_SLOTS
+        if not reason:
+            return Decision(asked, "dflash2", flags=engine_flags(pack if pack is not None else pack_path(data_dir)))
+        return Decision(asked, "mtp", reason) if have_mtp else Decision(asked, "off", NONE_HERE)
+
+    if have_mtp:
+        why = ""
+        if asked == "dflash2":
+            why = NOT_SUPPORTED if not supported_model(model_name, family, named=True) else NOT_SERVED if not ENGINE_SERVES_DFLASH2 else NOT_THIS_CARD
+        elif mtp_dropped:
+            why = NONE_IN_SLOTS
+        return Decision(asked, "mtp", why)
+
+    if runnable and not blocked and vocab_here and (_here(Path(pack)) if pack is not None else drafter_ready(data_dir, model_name, backend)):
+        return Decision(asked, "dflash2", NO_MTP, engine_flags(pack if pack is not None else pack_path(data_dir)))
+    return Decision(asked, "off", NONE_HERE)
+
+MTP_OFFLINE_NOTE = "There is no internet connection, so the draft layer can't be downloaded now. The model starts without it."
+
+def wants_one_request(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, backend: str | None = None,
+                      archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
+
+def needs_conversion(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
+                     backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+    return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2" and bool(data_dir)
+            and _here(Path(data_dir) / FOLDER / PACK_NAME) and not converted_ok(data_dir))
+
+def needs_pack(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
+               backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2" and not drafter_ready(data_dir, model_name, backend)
+
+def needs_tuned(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
+                backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+    return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
+            and tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib) and bool(data_dir) and not tuned_ok(data_dir, tuned_variant(backend, model_name)))
+
+def needs_mtp(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, backend: str | None = None,
+              archs: Any = None, mtp_here: bool | None = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "mtp" and mtp_here is False
 
 DRAFT_FLAGS = {"--draft": True, "--draft-model": True, "--draft-conf": True, "--draft-mtp-spec": True, "--draft-fallback": True, "--draft-cap": True,
                "--draft-rule": True, "--draft-mtp-min-p": True}
@@ -824,6 +1131,21 @@ _ON = re.compile(r"DFlash2 drafter on\b|sfnx: DFlash2 on card 0\b")
 
 RETRY_AFTER_S = 12 * 3600
 MISS_MARK = ".tuned-feed-miss"
+
+def fetch_hint(decision: Decision, *, model_name: str | None, backend: str | None, archs: Any = None, data_dir: str | Path | None, args: list[Any] | None = None,
+               vram_mib: float | None = None) -> str:
+    if decision.drafter != "off" or decision.note != NONE_HERE or normalize(decision.asked) not in ("auto", "dflash2") or not data_dir:
+        return ""
+    if not tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib) or not recent_miss(data_dir):
+        return ""
+    return FETCH_HINT
+
+def summary_line(decision: Decision, engine_note: str = "") -> str:
+    if engine_note:
+        return engine_note
+    if decision.note:
+        return line(decision.drafter, decision.note)
+    return f"Drafting: {LABELS.get(decision.drafter, decision.drafter) if decision.drafter != 'mtp' else 'MTP'}"
 
 _pending_note = ""
 

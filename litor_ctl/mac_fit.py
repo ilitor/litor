@@ -53,6 +53,7 @@ GPU_SHARE = 0.75
 RESIDENT_LEAVE_SHARE = 0.30
 BIG_MAC_GB = 64.0
 GIB_GB = 1.073741824
+CONTEXTS = [8192, 32768, 65536, 131072]
 MAC_ABOUT = {"UD-IQ1_M": "~1-bit (Unsloth Dynamic v3.1), the smallest download",
              "UD-Q2_0": "2-bit (Unsloth Dynamic v3.1)",
              "UD-IQ2_XS": "2-bit i-quant (Unsloth Dynamic v3.1)",
@@ -115,6 +116,13 @@ def mac_problems(info: dict, need_compiler: bool = True) -> list[str]:
                  "`xcode-select --install`, then this setup again")
     return p
 
+def gpu_budget_gb(ram_gb: float) -> float:
+    phys = ram_gb * GIB_GB
+    leave = max(7.0, 0.15 * phys)
+    if ram_gb >= BIG_MAC_GB:
+        leave = max(leave, RESIDENT_LEAVE_SHARE * phys)
+    return min(phys * GPU_SHARE, phys - leave)
+
 APP_FAMILIES = ("qwen", "unsloth", "gyro")
 
 FEED_FAMILIES: list = []
@@ -137,6 +145,9 @@ def install_disk_gb(model: str, download_left_gb: float) -> float:
 def model_need_gb(model: str) -> float:
     return MAC_MODELS[model]["shard1_gb"] + OVERHEAD_GB
 
+def streams(model: str, ram_gb: float) -> bool:
+    return model_need_gb(model) > gpu_budget_gb(ram_gb)
+
 def recommend_model(ram_gb: float) -> tuple[str, list[str]]:
     if not streams("IQ3_S", ram_gb):
         notes = []
@@ -152,6 +163,36 @@ def recommend_model(ram_gb: float) -> tuple[str, list[str]]:
                     f"{STREAM_MEASURED['IQ3_XXS']}; smaller Macs are untested). Recommended: Q2_0, without the MTP "
                     "draft layer (slower when streaming)"]
 
+def model_note(model: str, ram_gb: float) -> list[str]:
+    notes = []
+    if streams(model, ram_gb):
+        notes.append(f"{model} needs ~{model_need_gb(model):.0f} GB of the {gpu_budget_gb(ram_gb):.0f} GB Metal keeps "
+                     "resident on this Mac: its experts stream from the SSD (automatic)"
+                     + (f"; measured on a 32 GB M4: {STREAM_MEASURED[model]}" if model in STREAM_MEASURED else
+                        "; not measured streaming"))
+    if MAC_MODELS[model].get("missing"):
+        notes.append(f"{model} does not run on this Metal engine yet ({MAC_MODELS[model]['missing']} are missing): the "
+                     "engine will stop when it loads; kept as you chose (for testing a newer engine)")
+    elif not MAC_MODELS[model]["tested"]:
+        notes.append(f"{model} has not been measured on a Mac yet")
+    return notes
+
+def recommend_context(ram_gb: float) -> int:
+    return 32768 if ram_gb < 96 else 65536
+
 def stream_mtp(stream: bool, ram_gb: float) -> bool:
     return (not stream) or ram_gb >= STREAM_MTP_FROM_GB
 
+def engine_args(pack: Path, shards: list, rt: Path, ctx: int, stream: bool = False, ram_gb: float = 0.0,
+                profile: Path | str = "data/expert-profile.bin", model: str = "") -> list[str]:
+    mtp = stream_mtp(stream, ram_gb) and not MAC_MODELS.get(model, {}).get("no_mtp")
+    args = ["--pack", str(pack), "--native", str(shards[0]), "--ple-gguf", str(shards[1] if len(shards) > 1 else shards[0])]
+    if shards[0].name.endswith("-metal.gguf"):
+        args += ["--native-dense-gguf", str(shards[0])]
+    args += [
+            "--expert-profile", str(profile), "--expert-cache", "64",
+            "--prefill", "auto", *spec_args(model, stream, mtp)]
+    args += ["--suffix-draft", "0"] if stream else []
+    args += ["--mtp", str(rt)] if mtp else []
+    return args + ["--max-context", str(ctx),
+                   "--mmap-experts"]

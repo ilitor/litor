@@ -62,6 +62,16 @@ def _is_unsafe_member(name: str) -> str | None:
         return "a '..' segment"
     return None
 
+def _check_member_within(destination: Path, member_name: str) -> Path:
+    unsafe = _is_unsafe_member(member_name)
+    if unsafe:
+        raise UnsafeArchive(f"the archive contains {unsafe}: {member_name!r}")
+    target = (destination / member_name.replace("\\", "/")).resolve()
+    root = destination.resolve()
+    if target != root and root not in target.parents:
+        raise UnsafeArchive(f"the archive member {member_name!r} would land outside the destination")
+    return target
+
 def _tar_mode(fmt: str) -> str:
     return {"tar.gz": "r:gz", "tar.xz": "r:xz", "tar.bz2": "r:bz2", "tar": "r:"}[fmt]
 

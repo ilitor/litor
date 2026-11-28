@@ -23,10 +23,17 @@ namespace
             if (!on)
                 return;
             cudaStreamSynchronize(stream);
+            const auto now = std::chrono::steady_clock::now();
             const double ms =
                 std::chrono::duration<double, std::milli>(now - last).count();
             last = now;
             ++marks;
+            for (auto &s : stages)
+                if (s.first == stage)
+                {
+                    s.second += ms;
+                    return;
+                }
             stages.emplace_back(stage, ms);
         }
         fn print(int passes) const -> void
@@ -34,9 +41,14 @@ namespace
             if (!on || passes <= 0)
                 return;
             double total = 0;
+            for (const auto &s : stages)
+                total += s.second;
             std::printf("profile, ms a pass over %d passes (%.1f in all, %lld "
                         "marks a pass):\n",
                         passes, total / passes, marks / passes);
+            for (const auto &s : stages)
+                std::printf("  %-22s %7.2f  %4.1f%%\n", s.first.c_str(),
+                            s.second / passes, 100 * s.second / total);
         }
 
     } g_profile, g_timing;
@@ -82,9 +94,14 @@ namespace
             if (!passes)
                 return;
             double total = 0;
+            for (const auto &s : stages)
+                total += s.second;
             std::printf(
                 "stamps, ms a pass over %d passes (%.2f in all, %zu events):\n",
                 passes, total / passes, events.size());
+            for (const auto &s : stages)
+                std::printf("  %-26s %7.2f  %4.1f%%\n", s.first.c_str(),
+                            s.second / passes, 100 * s.second / total);
         }
     } g_stamps;
 

@@ -10,6 +10,12 @@ ARENA_VAR = "MALLOC_ARENA_MAX"
 ARENA_VALUE = "2"
 M_ARENA_MAX = -8
 
+def arena_env(env: dict | None = None) -> dict:
+    target = os.environ if env is None else env
+    if sys.platform.startswith("linux") and ARENA_VAR not in target:
+        target[ARENA_VAR] = ARENA_VALUE
+    return target
+
 def limit_own_arenas() -> bool:
     if not sys.platform.startswith("linux") or ARENA_VAR in os.environ:
         return False
@@ -19,3 +25,8 @@ def limit_own_arenas() -> bool:
     except (OSError, AttributeError, ValueError):
         return False
 
+def quiet_crash_env(env: dict | None = None) -> dict:
+    target = os.environ if env is None else env
+    if NO_BACKTRACE not in target and not developer_wants_backtrace(target):
+        target[NO_BACKTRACE] = "1"
+    return target

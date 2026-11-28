@@ -5,6 +5,7 @@ import json
 import os
 from litor_ctl import sysinfo
 import uuid
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,26 @@ def incomparable_reasons(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
     if a.get("machine") != b.get("machine"):
         reasons.append("a different machine or driver")
     return reasons
+
+@dataclass
+class HistoryRecord:
+
+    id: str
+    recorded_at: float
+    key: dict[str, Any]
+    outcome: str
+    recommendation_args: dict[str, str] = field(default_factory=dict)
+    median: float | None = None
+    baseline_median: float | None = None
+    metric: str = "tokens_per_s"
+    trials_run: int = 0
+    combinations_total: int = 0
+    engine_path: str = ""
+    model_path: str = ""
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 def summarise_history(store: HistoryStore, key: dict[str, Any]) -> dict[str, Any]:
     usable, unusable = store.comparable(key)

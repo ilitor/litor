@@ -476,6 +476,10 @@ namespace
         model_t m;
         hparams &hp = m.hp;
         const std::string pfx = arch->s + ".";
+        auto key = [&](const char *k)
+        { return meta(file, pfx + k); };
+        auto opt = [&](const char *k, double d)
+        { return file.get(pfx + k) ? key(k) : d; };
         const int blocks = (int)key("block_count");
         hp.n_embd = (int)key("embedding_length");
         hp.n_ff = (int)key("expert_feed_forward_length");
@@ -599,6 +603,141 @@ namespace
                                                              "v_ctrl", "ffn_ctrl"};
         const char *const *module_names =
             loop_fmt ? module_names_v2 : module_names_v1;
+        for (int l = 0; l < hp.n_layer; ++l)
+        {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            layer_t lay;
+            lay.swa = load.has(p + "attn_norm.weight");
+            lay.wq = load.mat(p + "attn_q.weight");
+            lay.wk = load.mat(p + "attn_k.weight");
+            lay.wv = load.mat(p + "attn_v.weight");
+            lay.wo = load.mat(p + "attn_output.weight");
+            lay.gate = load.mat(p + "attn_gate.weight");
+            lay.rel = load.mat(p + "attn_rel.weight");
+            if (l == 0)
+            {
+                hp.n_head = lay.wq.n_out / hp.head_dim;
+                hp.n_head_kv = lay.wk.n_out / hp.head_dim;
+            }
+            if (lay.wq.n_out != hp.q_dim() || lay.wk.n_out != hp.kv_dim() || lay.wv.n_out != hp.kv_dim() || lay.gate.n_out != hp.q_dim() || lay.wo.n_in != hp.q_dim() || lay.rel.n_out != hp.n_rel * hp.n_head || hp.n_head % hp.n_head_kv != 0)
+                throw std::runtime_error(
+                    p + "attention projections do not match the head geometry");
+            lay.q_clip = load.f32(p + "attn_q_clip.weight", (u64)hp.q_dim());
+            lay.sink = load.f32(p + "attn_sink_proj.weight", (u64)hp.n_head * n);
+            lay.extent =
+                (int)(load.info(p + "attn_rel_bias.weight").elements() / hp.n_rel);
+            lay.rel_bias =
+                load.f32(p + "attn_rel_bias.weight", (u64)lay.extent * hp.n_rel);
+            lay.rel_clip =
+                load.f32(p + "attn_rel_clip.weight", (u64)hp.n_rel * hp.n_head);
+            lay.k_conv =
+                load.f32(p + "attn_k_conv.weight", (u64)hp.n_conv * hp.kv_dim());
+            lay.v_conv =
+                load.f32(p + "attn_v_conv.weight", (u64)hp.n_conv * hp.kv_dim());
+            lay.attn_conv =
+                load.f32(p + "attn_post_conv.weight", (u64)hp.n_conv * n);
+            lay.ffn_conv =
+                load.f32(p + "ffn_post_conv.weight", (u64)hp.n_conv * n);
+            if (lay.swa)
+            {
+                lay.norm[0] = lay.norm[1] = lay.norm[2] =
+                    load.f32(p + "attn_norm.weight", n);
+            }
+            else
+            {
+                lay.norm[0] = load.f32(p + "attn_q_inp_norm.weight", n);
+                lay.norm[1] = load.f32(p + "attn_k_inp_norm.weight", n);
+                lay.norm[2] = load.f32(p + "attn_v_inp_norm.weight", n);
+                lay.k_taps = load.f32(p + "attn_k_conv_proj.weight",
+                                      (u64)hp.n_conv * hp.n_head_kv * n);
+                lay.v_taps = load.f32(p + "attn_v_conv_proj.weight",
+                                      (u64)hp.n_conv * hp.n_head_kv * n);
+            }
+            if (l > 0)
+            {
+                lay.n_attn_query = lay.swa ? 1 : 3;
+                lay.attn_query = load.f32(p + "attn_res_query.weight",
+                                          (u64)lay.n_attn_query * n);
+            }
+            lay.ffn_query = load.f32(p + "ffn_res_query.weight", n);
+            lay.ffn_norm = load.f32(p + "ffn_norm.weight", n);
+            lay.router = load.f32(p + "ffn_gate_inp.weight", (u64)hp.n_expert * n);
+            static const bool router16_on = []
+            {
+                const char *v = std::getenv("LITOR_INK_ROUTER16");
+                return !v || *v != '0';
+            }();
+            if (router16_on && g_mma)
+            {
+                void *r16 = nullptr;
+                const size_t cnt = (size_t)hp.n_expert * n;
+                cuda_ok(cudaMalloc(&r16, cnt * sizeof(u16)), "router f16");
+                ink_to_f16(lay.router, r16, cnt, nullptr);
+                lay.router16 = r16;
+                m.vram_bytes += cnt * sizeof(u16);
+                static const bool router8_on = []
+                {
+                    const char *v = std::getenv("LITOR_INK_ROUTER8");
+                    return !v || *v != '0';
+                }();
+                if (router8_on && n % 32 == 0 && n <= 4096)
+                {
+                    void *r8 = nullptr;
+                    const size_t b8 = ink_i8_bytes(hp.n_expert, n, 32);
+                    cuda_ok(cudaMalloc(&r8, b8), "router i8");
+                    ink_quantize_i8(r16, r8, hp.n_expert, n, 32, nullptr);
+                    lay.router8 = r8;
+                    m.vram_bytes += b8;
+                }
+            }
+            if (load.has(p + "exp_probs_b.bias"))
+                lay.router_bias = load.f32(p + "exp_probs_b.bias", hp.n_expert);
+            lay.gate_up = load.experts(p + "ffn_gate_up_exps.weight",
+                                       p + "ffn_gate_up_exps.scale", hp.n_expert);
+            lay.down = load.experts(p + "ffn_down_exps.weight",
+                                    p + "ffn_down_exps.scale", hp.n_expert);
+            if (lay.gate_up.n_in != n || lay.gate_up.n_out != 2 * hp.n_ff || lay.down.n_in != hp.n_ff || lay.down.n_out != n)
+                throw std::runtime_error(
+                    p + "expert matrices do not match the feed-forward geometry");
+            if (hp.n_core() && l >= hp.core_start && l < hp.core_end)
+                for (int k = 0; k < modules; ++k)
+                {
+                    const std::string q = p + "loop_" + module_names[k];
+                    lay.loop_down[k] =
+                        load.f16(q + "_down.weight", (u64)hp.rank * 2 * n);
+                    lay.loop_gain[k] =
+                        load.f16(q + "_gain.weight", (u64)n * hp.rank);
+                    lay.loop_forget[k] =
+                        load.f16(q + "_forget.weight", (u64)n * hp.rank);
+                    static const bool ctrl8 = []
+                    {
+                        const char *v = std::getenv("LITOR_INK_CTRL8");
+                        return !(v && *v == '0');
+                    }();
+
+                    if (ctrl8 && g_mma && hp.rank == 64 && n % 32 == 0)
+                    {
+                        auto make =
+                            [&](const void *f16, int rows, int cols, int group)
+                        {
+                            void *out = nullptr;
+                            cuda_ok(
+                                cudaMalloc(&out, ink_i8_bytes(rows, cols, group)),
+                                q + " int8");
+                            ink_quantize_i8(f16, out, rows, cols, group, nullptr);
+                            m.vram_bytes += ink_i8_bytes(rows, cols, group);
+                            return (const void *)out;
+                        };
+                        lay.loop_down8[k] =
+                            make(lay.loop_down[k], hp.rank, 2 * n, 32);
+                        lay.loop_gain8[k] =
+                            make(lay.loop_gain[k], n, hp.rank, hp.rank);
+                        lay.loop_forget8[k] =
+                            make(lay.loop_forget[k], n, hp.rank, hp.rank);
+                    }
+                }
+            m.layers.push_back(std::move(lay));
+        }
         if (m.head_proxy)
         {
             size_t free_b = 0, total_b = 0;

@@ -314,6 +314,20 @@ namespace
             return false;
         }
 
+        auto log = [&]
+        {
+            if (!logged)
+                return;
+            const int turn = s.log_turn;
+            cuda_ok(cudaMemcpyAsync(s.log_host[turn], s.pull_log,
+                                    hp.n_visit * (pull_row + picks) * sizeof(i32),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "a pass's picks");
+            cuda_ok(cudaEventRecord(s.logged[turn], stream), "a pass's picks");
+            s.log_n_tok[turn] = n_tok;
+            s.log_turn ^= 1;
+        };
+
         if (n_tok == 1 && fed && logits && !g_timing.on && !g_stamps.on && !g_trace && !g_check && s.inject.empty())
         {
             bool all_graph = true;
@@ -361,6 +375,72 @@ namespace
         inject_rows(m, s, stream);
         g_timing.mark("embed", stream);
         cursor c;
+        for (int layer_i = 0; layer_i < hp.n_visit; ++layer_i)
+        {
+            auto full = [&](int v)
+            {
+                if (v < 0 || v >= hp.n_visit)
+                    return false;
+                const residents_t &r = s.residents[hp.layer_of(v)];
+                return r.full || (r.staged_dev && logged);
+            };
+            if (full(layer_i))
+            {
+                const bool starts = !full(layer_i - 1);
+                if (starts)
+                    replay(set.run[layer_i], stream,
+                           [&]
+                           {
+                               cursor cc = c;
+                               for (int v = layer_i; full(v); ++v)
+                               {
+                                   const plan p = plan_visit(hp, cc, v);
+                                   s.ids_dev = s.ids_all + v * picks;
+                                   visit_front(m, s, p, n_tok, false, stream);
+                                   visit_back(m, s, p, n_tok, stream,
+                                              !s.residents[p.ip].full);
+                               }
+                           });
+                plan_visit(hp, c, layer_i);
+                if (starts)
+                    g_timing.mark("resident visits (one graph)", stream);
+                continue;
+            }
+            const plan p = plan_visit(hp, c, layer_i);
+            residents_t &r = s.residents[p.ip];
+            s.ids_dev = s.ids_all + layer_i * picks;
+            replay(set.front[layer_i], stream,
+                   [&]
+                   { visit_front(m, s, p, n_tok, true, stream); });
+            cuda_ok(cudaStreamSynchronize(stream), "the router");
+            g_timing.mark("outer visits: front", stream);
+            const std::vector<i32> picked =
+                r.staged_dev ? std::vector<i32>() : distinct(s.ids, picks);
+
+            if (r.staged_dev)
+            {
+                r.note(s.ids, picks, 0.0f, stream, n_tok);
+                r.tally(s.ids, picks);
+                g_timing.mark("outer visits: uploads", stream);
+                replay(set.back[layer_i], stream,
+                       [&]
+                       { visit_back(m, s, p, n_tok, stream); });
+            }
+            else if ((int)picked.size() <= r.cap)
+            {
+                r.ensure(picked, ++s.clock, stream);
+                g_timing.mark("outer visits: uploads", stream);
+                replay(set.back[layer_i], stream,
+                       [&]
+                       { visit_back(m, s, p, n_tok, stream); });
+            }
+            else
+            {
+                experts_by_runs(m, s, p.ip, n_tok, stream);
+                visit_finish(m, s, p, n_tok, stream);
+            }
+            g_timing.mark("outer visits: back", stream);
+        }
         if (!logits)
         {
             if (g_feat)
@@ -409,6 +489,39 @@ namespace
             const residents_t &r = s.residents[hp.layer_of(v)];
             all_graph = r.full || (r.staged_dev && logged);
         }
+        auto body = [&]
+        {
+            embed(m, s, n_tok, stream, false);
+            cursor c;
+            for (int layer_i = 0; layer_i < hp.n_visit; ++layer_i)
+            {
+                const plan p = plan_visit(hp, c, layer_i);
+                const layer_t &lay = m.layers[p.ip];
+                residents_t &r = s.residents[p.ip];
+                const bool need_host =
+                    path == expert_path::fast && !r.full && !r.staged_dev;
+                s.ids_dev = s.ids_all + (size_t)layer_i * picks;
+                visit_front(m, s, p, n_tok, need_host, stream);
+                if (path == expert_path::ref)
+                {
+                    experts_ref(m, lay, s, s.f, s.moe, n_tok, stream);
+                    visit_finish(m, s, p, n_tok, stream);
+                }
+                else if (r.full || r.staged_dev)
+                {
+                    const bool pull = logged && r.staged_dev && !r.full;
+                    visit_back(m, s, p, n_tok, stream, pull);
+                }
+                else
+                {
+                    cuda_ok(cudaStreamSynchronize(stream), "the router");
+                    experts_by_runs(m, s, p.ip, n_tok, stream);
+                    visit_finish(m, s, p, n_tok, stream);
+                }
+            }
+            final_state(m, s, c, n_tok, stream);
+            quantize(m, s, s.h, hp.n_embd, n_tok, stream);
+        };
         s.batch_ids = slots;
         try
         {

@@ -17,6 +17,50 @@ from litor_ctl import doctor, journal, models, profiles, runtime
 from litor_ctl.profiles import ProfileError
 
 MAX_REQUEST_BYTES = 64 * 1024
+_ACTIONS = {
+    "bench.run.plan": {"path", "suite", "concurrency", "repeat", "request_timeout", "condition"},
+    "bench.run": {"path", "suite", "concurrency", "repeat", "request_timeout", "condition",
+                  "if_profile_revision", "if_source_sha256", "if_owner_id", "if_instance_id"},
+    "bench.job.create": {"job_id", "path", "suite", "concurrency", "repeat", "request_timeout",
+                         "condition", "if_profile_revision", "if_source_sha256",
+                         "if_owner_id", "if_instance_id"},
+    "bench.job": {"job_id"},
+    "bench.progress": {"path"},
+    "bench.cancel": {"path"},
+    "bench.report": {"path"},
+    "bench.compare": {"baseline", "candidate"},
+    "calibration.plan": set(),
+    "calibration.job.create": {"job_id", "action", "path", "exclusive_ack",
+                               "if_profile_revision", "if_source_sha256", "if_report_sha256"},
+    "calibration.job": {"job_id"},
+    "calibration.cancel": {"job_id"},
+    "calibration.measure": {"path", "exclusive_ack", "if_profile_revision", "if_source_sha256"},
+    "calibration.apply.plan": {"path"},
+    "calibration.apply": {"path", "exclusive_ack", "if_profile_revision", "if_source_sha256",
+                          "if_report_sha256"},
+    "calibration.rollback.plan": {"path"},
+    "calibration.rollback": {"path", "exclusive_ack", "if_profile_revision", "if_source_sha256",
+                             "if_report_sha256"},
+    "components.inspect": {"live"},
+    "models.installed": set(),
+    "models.inspect": {"model_id"},
+    "models.import.plan": {"path"},
+    "profile.inspect": set(),
+    "profile.change.plan": {"overrides", "source_config", "if_revision"},
+    "profile.change": {"overrides", "source_config", "if_revision", "if_source_sha256"},
+    "runtime.start.plan": {"shutdown_timeout_s"},
+    "runtime.start": {"wait_s", "shutdown_timeout_s", "if_profile_revision", "if_source_sha256"},
+    "runtime.status": set(),
+    "runtime.verify.plan": {"load"},
+    "runtime.verify": {"wait_s", "load", "if_owner_id", "if_instance_id"},
+    "runtime.stop.plan": set(),
+    "runtime.stop": {"wait_s", "if_owner_id", "if_instance_id"},
+    "runtime.restart.plan": {"allow_source_switch", "allow_source_migration"},
+    "runtime.restart": {"wait_s", "startup_wait_s", "if_profile_revision",
+                        "if_owner_id", "if_instance_id", "allow_source_switch",
+                        "allow_source_migration", "if_source_sha256"},
+}
+
 def _seconds(value: object, low: float, high: float, label: str) -> float:
     if (type(value) not in (int, float) or not math.isfinite(value) or
             not low <= value <= high):
@@ -61,6 +105,17 @@ def _calibration_report(profile: str, value: object, label: str) -> tuple[Path, 
     path = _local_report_path(value, label)
     report = calibration.load_report(path)
     return path, report
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ProfileError("management request has a duplicate field")
+        result[key] = value
+    return result
+
+def _reject_constant(_: str) -> None:
+    raise ProfileError("management request has a nonfinite number")
 
 def main() -> int:
     try:

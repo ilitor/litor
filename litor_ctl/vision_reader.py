@@ -13,6 +13,22 @@ GPU_MIN_VRAM_GB = 23.5
 
 INTEL_GPU_READER_BY_DEFAULT = False
 
+def default_mode(vram_gb: float | None, make: str = "", *, unified: bool = False) -> str:
+    if unified:
+        return "gpu"
+    vram = float(vram_gb or 0.0)
+    if make == "intel" and not INTEL_GPU_READER_BY_DEFAULT:
+        return "cpu"
+    return "cpu" if 0 < vram < GPU_MIN_VRAM_GB else "gpu"
+
+def wanted(asked: str | None, vram_gb: float | None, make: str = "", *, unified: bool = False) -> str:
+    a = (asked or "").lower()
+    if a in ("no", "none", "off"):
+        return "none"
+    if a in ("gpu", "cpu"):
+        return a
+    return default_mode(vram_gb, make, unified=unified)
+
 GFX = re.compile(r"gfx[0-9a-f]+", re.IGNORECASE)
 
 def reader_name(base: str, windows: bool) -> str:

@@ -1,0 +1,671 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+from litor_cli.launch import settings as S
+
+EXAMPLES = """\
+examples:
+  litor launch                                    open the guided screens (saved presets, then set up from the beginning)
+  litor launch --preset "IQ3_XXS 128K"            start a saved preset (opens the monitor)
+  litor launch --model iq3_xxs --context 128k --parallel 4 --vision off --tune quick \\
+                --access lan --port 8080 --save-preset "Office" --no-tui
+                                                   set everything on the command line, serve, print the address
+  litor launch --model-path /data/models/IQ3_XXS --no-tui
+                                                   use model files you already have (a folder or one .gguf)
+  litor launch --preset Office --set prefill=65536 --set LITOR_PIN_BY_NEED=1 --no-tui
+                                                   change one advanced setting for this start
+  litor launch --plan --model q2_0                show what would happen, change nothing
+  litor launch --list-presets | --delete-preset NAME | --status | --stop [--preset NAME]
+  litor connect                                   list the apps Litor can be connected to
+  litor connect opencode --write                  write OpenCode's config for the running server (keeps a backup)
+"""
+
+PICTURE_WORDS = {"off": "off", "on": "on", "cpu": "on (the reader runs on the processor)", "gpu": "on (the reader runs on the graphics card)"}
+
+def _choice(label: str, options: tuple[str, ...]):
+    def convert(value: str) -> str:
+        v = str(value).strip().lower()
+        if v in options:
+            return v
+        near = S.closest(v, list(options))
+        raise argparse.ArgumentTypeError(
+            f"'{value}' is not {label}." + (f" Did you mean '{near}'?" if near else "") + f" Choose one of: {', '.join(options)}.")
+    return convert
+
+def _context(value: str) -> int:
+    try:
+        return S.parse_context(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+def _port(value: str) -> int:
+    try:
+        p = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a port number. Use a number from 1 to 65535, for example 8080.") from None
+    if not 1 <= p <= 65535:
+        raise argparse.ArgumentTypeError(f"port {p} does not exist. Use a number from 1 to 65535, for example 8080.")
+    return p
+
+def _parallel(value: str) -> int:
+    try:
+        p = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a number of requests. Use 1 to 8, or leave it out to fit your card.") from None
+    if not 1 <= p <= 8:
+        raise argparse.ArgumentTypeError(f"{p} requests at once is outside what the engine can do. Use 1 to 8.")
+    return p
+
+def unknown_option_message(command: str, extras: list[str], parser: argparse.ArgumentParser) -> str:
+    sub = None
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            sub = action.choices.get(command)
+    known = sorted({o for act in (sub._actions if sub else []) for o in act.option_strings if o.startswith("--")})
+    lines = []
+    for bad in extras:
+        if not bad.startswith("-"):
+            lines.append(f"'{bad}' was not expected here.")
+            continue
+        name = bad.split("=", 1)[0]
+        near = S.closest(name, known)
+        lines.append(f"'{name}' is not a litor {command} option." + (f" Did you mean '{near}'?" if near else ""))
+    return " ".join(lines) + f" See: litor {command} --help"
+
+def _gpus(text: str | None) -> list[int] | None:
+    if not text:
+        return None
+    try:
+        return [int(x) for x in str(text).replace(" ", "").split(",") if x != ""]
+    except ValueError:
+        raise ValueError(f"'{text}' is not a list of graphics card numbers. Use 0 or 0,1.") from None
+
+def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSettings, list[str]]:
+    from litor_cli.launch import store
+    notices: list[str] = []
+    s = store.load(a.preset) if a.preset else S.LaunchSettings()
+    if a.preset:
+        s.name = s.name or a.preset
+    if a.model_path:
+        s.model_path = str(Path(a.model_path).expanduser())
+        if not a.model:
+            s.family = s.model = None
+    from litor_ctl import retired
+    if any(getattr(a, k, None) for k in ("dsv41_package", "speed", "full_quality", "dspark")):
+        raise ValueError(retired.NOT_OFFERED)
+    if retired.is_name(a.family) or (a.model and retired.is_name(a.model) and (not a.family or retired.is_name(a.family))) or (
+            not a.model and (retired.is_name(s.family) or retired.is_name(s.model))):
+        raise ValueError(retired.NOT_OFFERED)
+    if a.model:
+        if catalog is None:
+            raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
+        s.family, s.model = catalog.resolve(a.model, a.family)
+        if not a.model_path:
+            s.model_path = None
+    elif a.family and s.model:
+        s.family = a.family
+    if a.data_dir:
+        from litor_ctl import folders
+        found = folders.problem(a.data_dir)
+        if found:
+            raise ValueError(folders.words(found))
+        s.data_dir = a.data_dir
+    if a.context:
+        s.context = a.context
+    if a.kv:
+        s.kv = a.kv
+    if a.vision:
+        s.vision = a.vision
+    if a.parallel:
+        s.parallel = a.parallel
+    if a.mtp:
+        s.mtp = a.mtp
+    if a.drafting:
+        s.drafting = a.drafting
+    if a.draft_vocab:
+        s.draft_vocab = a.draft_vocab
+    if getattr(a, "split_engine", None):
+        s.split_engine = a.split_engine
+    if a.gpu and getattr(a, "gpu_roles", None):
+        raise ValueError("Use --gpu (which cards) or --gpu-roles (a role for each card), not both.")
+    if a.gpu:
+        s.gpus = _gpus(a.gpu)
+        s.gpu_roles = None
+    if getattr(a, "gpu_roles", None):
+        from litor_ctl import gpu_roles as GR
+        try:
+            s.gpu_roles = {str(k): v for k, v in GR.parse_roles(a.gpu_roles).items()}
+        except ValueError as e:
+            raise ValueError(f"--gpu-roles: {e}") from None
+        s.gpus = None
+    if a.tune:
+        s.tune = a.tune
+    if a.tune_allow_small:
+        s.tune_allow_small = True
+    if a.access:
+        s.access = a.access
+    if getattr(a, "listen", None):
+        s.access, s.listen = "address", a.listen.strip()
+    elif s.access == "address" and not s.listen:
+        from litor_cli.launch import access
+        found = access.local_addresses()
+        s.listen = found[0] if found else None
+    if a.port:
+        s.port = a.port
+    if a.api_key:
+        s.api_key = a.api_key
+    if a.api_key_env:
+        val = os.environ.get(a.api_key_env)
+        if not val:
+            raise ValueError(f"The environment variable {a.api_key_env} is empty or not set.")
+        s.api_key = val
+    if a.no_api_key:
+        if a.api_key or a.api_key_env:
+            notices.append(S.Notice("warn", "An API key was given as well as --no-api-key, so the key is kept.", ""))
+        else:
+            s.api_key, s.no_key = None, True
+    elif s.api_key:
+        s.no_key = False
+    if a.set:
+        s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+    if a.pool_cores:
+        text = a.pool_cores.replace(" ", "")
+        if not re.fullmatch(r"\d+(-\d+(:\d+)?)?(,\d+(-\d+(:\d+)?)?)*", text):
+            notices.append(S.Notice("warn", f"'{a.pool_cores}' is not a list of logical processor numbers, so --pool-cores is left out.",
+                                    "Write it like 2,4,6,8 or 2-14:2. The CPU workers keep their default placement."))
+        else:
+            s.extra = {**s.extra, "--pool-cores": text}
+    if a.save_preset:
+        s.name = a.save_preset
+    return s, notices
+
+def _parallel_word(plan: dict, s: S.LaunchSettings) -> str:
+    return str(s.parallel or "fit to your card")
+
+def _broken_nvidia_note(comp) -> str | None:
+    try:
+        from litor_ctl import engine_component as ec
+        backend, how = ec.detect_backend()
+        if backend != "cuda" or how in ("environment", "saved choice"):
+            return None
+        if any(str(c.get("vendor")) == "nvidia" for c in comp.gpus) or "cuda" not in ec.gpu_makes_present():
+            return None
+        arc = [c for c in comp.gpus if str(c.get("vendor")) == "intel"]
+        if not arc:
+            return None
+    except Exception:
+        return None
+    return ("This PC has an NVIDIA card, but its driver does not answer (nvidia-smi fails), so the NVIDIA engine cannot start. "
+            f"The Intel Arc card{'s' if len(arc) > 1 else ''} here work: add --backend intel to use {'them' if len(arc) > 1 else 'it'} "
+            "(it is remembered), or repair the NVIDIA driver.")
+
+def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list[S.Notice]]:
+    notices: list[S.Notice] = []
+    comp = catalog.computer()
+    hw = comp.raw
+    if not (s.family and s.model) and not s.model_path:
+        rec = catalog.recommendation(hw)
+        if rec.get("model"):
+            s.family, s.model = rec["family"], rec["model"]
+            notices.append(S.Notice("warn", f"No model was named, so Litor picked {rec['title']} for this computer ({rec['why']}).", ""))
+        else:
+            notices.append(S.Notice("error", "No model fits this computer by Litor's rules, and none was chosen.",
+                                    "Name one with --model (litor launch --help lists them); a bigger one will run slowly."))
+    try:
+        from litor_ctl import engine_component as _ec
+        _b, _how = _ec.detect_backend()
+        if _how == "saved choice":
+            notices.append(S.Notice("warn", f"The engine for {_ec.MAKE_NAMES.get(_b, _b)} cards is used (your saved choice). "
+                                            "`litor launch --backend auto` goes back to the PC's own choice.", ""))
+    except Exception:
+        pass
+    broken = _broken_nvidia_note(comp)
+    if broken:
+        notices.append(S.Notice("warn", broken, ""))
+    if s.family and s.model:
+        if s.context is None:
+            s.context = catalog.max_context(s.family, s.model, hw)
+        from litor_ctl import gpu_fit as _gf
+        _q4 = _gf.strix_q4_stall_note(s.model, comp.gpus)
+        if _q4:
+            notices.append(S.Notice("warn", _q4, ""))
+        rows = [r for r in catalog.rows(hw, own=(s.family, s.model) if s.model_path else None) if r.family == s.family and r.model == s.model]
+        if rows:
+            r = rows[0]
+            if r.verdict == "disk":
+                other = catalog.disk_free(s.data_dir) if s.data_dir else None
+                if other is not None and other >= r.disk_need_gb:
+                    r = r.without_disk()
+            if r.verdict == "no":
+                notices.append(S.Notice("warn", f"{r.title} does not fit this computer.", "It can still start; expect it to be slow or to run out of memory."))
+            elif r.verdict == "slower":
+                notices.append(S.Notice("warn", f"{r.title}: {r.words}.", ""))
+            elif r.verdict == "disk":
+                notices.append(S.Notice("warn", f"{r.title}: {r.sentence}.", "It can still start, but the download is likely to stop; free some space first."))
+            elif r.verdict == "tight" and s.model_path and "disk space" in r.words:
+                pass
+            elif r.verdict == "tight":
+                words = r.words[len("tight:"):].strip() if r.words.startswith("tight:") else r.words
+                notices.append(S.Notice("warn", f"{r.title} is a tight fit: {words}.", "Close other programs before you start."))
+            if s.vision not in (None, "off") and not r.images:
+                notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
+                s.vision = "off"
+            if s.vision is None:
+                s.vision = catalog.picture_default(r.images)
+                if s.vision == "off" and r.images and catalog.reader_state() == "missing":
+                    notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
+                                            "Update the engine to read pictures, or add --vision off to silence this."))
+        notices += S.check_context(s, max_fit_tokens=None)
+    if s.access != "local" and not s.api_key and not s.no_key:
+        from litor_cli.launch import access
+        kept = access.kept_key(s.name or f"{s.model or 'model'} {S.context_label(s.context)}")
+        s.api_key = kept or access.new_key()
+        if kept:
+            notices.append(S.Notice("warn", "The API key from the earlier launch is kept, so apps that use it keep working.",
+                                    "A different one: add --new-key. Show it with: litor launch --show-key"))
+        else:
+            notices.append(S.Notice("warn", "A new API key was made, because the server is shared beyond this computer.",
+                                    "It is saved with the preset; show it with: litor launch --show-key", after_write=True))
+    notices += gpu_notices(s, comp)
+    notices += S.check_access(s)
+    vram = comp.main_vram_gb or None
+    notices += S.check_parallel(s, vram_gb=vram)
+    return s, notices
+
+def _host_platform() -> tuple[str, str]:
+    from litor_ctl import sysinfo
+    return sys.platform, sysinfo.machine()
+
+def roles_line(s: S.LaunchSettings, catalog) -> str | None:
+    if not (s.gpu_roles or s.gpus) or catalog is None:
+        return None
+    try:
+        from litor_ctl import gpu_roles
+        comp = catalog.computer()
+        keep = {int(g) for g in (s.gpus or [])} | {int(k) for k in (s.gpu_roles or {})}
+        cards = gpu_roles.visible_cards(gpu_roles.rows(comp.gpus, comp.engine_vendor), comp.engine_vendor, keep=keep)
+        if s.gpu_roles:
+            named = {int(k): v for k, v in s.gpu_roles.items()}
+            roles = gpu_roles.normalize({int(c.get("index", 0)): named.get(int(c.get("index", 0)), "off") for c in cards}, cards)
+        else:
+            roles = gpu_roles.from_legacy(list(s.gpus), cards)
+        return gpu_roles.describe(roles, cards, card_numbers=True)
+    except Exception:
+        return None
+
+def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
+    from litor_ctl import gpu_fit
+    out: list[S.Notice] = []
+    vendor = comp.engine_vendor
+    if s.gpus and vendor:
+        mine = {int(g.get("index", -1)) for g in comp.usable_gpus}
+        others = [g for g in gpu_fit.for_vendor(comp.gpus, vendor)[1] if gpu_fit.usable_cards([g])[0]]
+        for idx in s.gpus:
+            if int(idx) in mine:
+                continue
+            other = next((g for g in others if int(g.get("index", -2)) == int(idx)), None)
+            make = gpu_fit.VENDOR_NAME.get(vendor, vendor)
+            if other is not None:
+                omake = gpu_fit.VENDOR_NAME.get(str(other.get("vendor")), str(other.get("vendor")))
+                out.append(S.Notice("error", f"Card {idx} is an {omake} card ({other.get('name')}), and this build of Litor drives {make} cards only. "
+                                    f"A model cannot be split across {make} and {omake} cards. {gpu_fit.SECOND_MODEL_SENTENCE}",
+                                    f"Name a {make} card (" + ", ".join(str(g.get("index")) for g in comp.usable_gpus) + f"), or install the {omake} "
+                                    "build of Litor to use that card."))
+    if s.gpu_roles and vendor:
+        from litor_ctl import gpu_roles
+        have = {int(c.get("index", -1)): c for c in gpu_roles.rows(comp.gpus, vendor)}
+        for k in s.gpu_roles:
+            if int(k) not in have:
+                out.append(S.Notice("error", f"There is no card {k} that this build of Litor can use.",
+                                    "Cards: " + (", ".join(str(i) for i in sorted(have)) or "none") + "."))
+        if not any(r != "off" for r in s.gpu_roles.values()) and not out:
+            out.append(S.Notice("warn", gpu_roles.NO_CARD_LINE, ""))
+    note = comp.other_vendor_note
+    if note:
+        out.append(S.Notice("warn", note, ""))
+    new_card = comp.new_card_note
+    if new_card:
+        out.append(S.Notice("warn", new_card[0], new_card[1]))
+    return out
+
+def _engine_log_of(config) -> str:
+    try:
+        from litor_cli.launch.runner import read_config
+        return str(read_config(Path(config)).get("log") or "")
+    except (OSError, ValueError, TypeError):
+        return ""
+
+def _say(line: str = "") -> None:
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+def _interrupted_move_notice() -> None:
+    try:
+        from litor_ctl import discovery, models_move
+        st = models_move.interrupted(discovery.data_dir(Path.home() / "Litor")[0])
+    except Exception:
+        return
+    if st:
+        _say("A move of your models was interrupted. Finish it with `litor models move --resume`, or keep them where they are with `litor models move --leave`.")
+
+def _printer(quiet: bool = False):
+    state = {"last": None, "pct": -10, "stage": None, "key": None}
+    isatty = sys.stdout.isatty()
+
+    def emit(ev) -> None:
+        if quiet:
+            return
+        text = ev.text
+        if ev.pct is not None and ev.stage in ("model", "engine", "tune"):
+            if isatty:
+                sys.stdout.write(f"\r  {text}  {ev.pct:.0f}%   " + ("\n" if ev.pct >= 100 else ""))
+                sys.stdout.flush()
+                return
+            key = text.rsplit(":", 1)[0]
+            if ev.pct < 100 and ev.pct < state["pct"] + 10 and state["stage"] == ev.stage and key == state["key"]:
+                return
+            state["pct"], state["key"] = ev.pct, key
+        if ev.stage == "start" and ev.text.startswith("Loading the model") and state["stage"] == "start" and not isatty:
+            n = int("".join(ch for ch in ev.text.split("…")[-1] if ch.isdigit()) or 0)
+            if n % 15:
+                return
+        if ev.stage != state["stage"] or text != state["last"]:
+            marker = {"warn": "[!] ", "error": "[X] "}.get(ev.level, "    ")
+            _say(f"{marker}{text}")
+        state["last"], state["stage"] = text, ev.stage
+    return emit
+
+def _stop_all(name: str | None) -> int:
+    from litor_cli.launch import access
+    from litor_ctl import profiles, runtime
+    targets = [name] if name else [p["id"] for p in profiles.list_profiles() if p["id"].startswith("launch-")]
+    stopped = failed = 0
+    for prof in targets:
+        prof = prof if prof.startswith("launch-") else "launch-" + S.slug(prof)
+        st = runtime.status(prof)
+        if st.get("state") in ("ready", "starting", "failed", "stale"):
+            r = runtime.stop(prof, timeout=180)
+            _say(f"Stopped {prof[7:]}." if r.get("ok") else f"Could not stop {prof[7:]}: {r.get('error') or r.get('state')}.")
+            stopped += 1 if r.get("ok") else 0
+            failed += 0 if r.get("ok") else 1
+        access.stop_tunnel(prof)
+    if not stopped and not failed:
+        _say("Nothing from `litor launch` is running.")
+    return 1 if failed else 0
+
+def no_screens_words(platform: str | None = None) -> str:
+    platform = platform or ("win32" if os.environ.get("MSYSTEM") else sys.platform)
+    if platform.startswith("win"):
+        return ("This window cannot show Litor's screens (Git Bash and similar windows do not pass the keyboard through). "
+                "For the screens, open Windows Terminal, PowerShell or cmd, or run `winpty litor launch`. Going on with plain questions.")
+    app = "the Terminal app (or iTerm)" if platform == "darwin" else "a normal terminal window"
+    return ("This window cannot show Litor's screens (it does not pass the keyboard through, as a script or an editor panel does not). "
+            f"For the screens, open {app} and run `litor launch` there. Going on with plain questions.")
+
+def _can_ask() -> bool:
+    if sys.stdin is None or sys.stdin.closed:
+        return False
+    if os.environ.get("CI") or os.environ.get("LITOR_NO_PROMPT"):
+        return False
+    try:
+        from litor_cli import noinput
+    except ImportError:
+        return bool(os.environ.get("MSYSTEM") or os.environ.get("TERM_PROGRAM") or os.environ.get("TERM") or os.environ.get("WT_SESSION"))
+    if noinput.stdin_is_no_keyboard():
+        return False
+    return bool(os.environ.get("MSYSTEM") or os.environ.get("TERM_PROGRAM") or os.environ.get("TERM") or os.environ.get("WT_SESSION"))
+
+def _ask_yes(title: str, text: str) -> bool:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return True
+    _say("")
+    _say(f"[!] {text}")
+    try:
+        answer = input("Go on? [Y/n] ").strip().lower()
+    except EOFError:
+        return True
+    return answer in ("", "y", "yes")
+
+def _move_data_choice(a: argparse.Namespace, s: S.LaunchSettings, catalog, machine: bool) -> bool:
+    if not a.data_dir:
+        return False
+    if a.move_data:
+        return True
+    if a.yes or machine or a.plan:
+        return False
+    from litor_cli.launch import library
+    try:
+        gb = library.movable_library(catalog.data_dir(), Path(a.data_dir).expanduser())
+    except Exception:
+        return False
+    if gb <= 0:
+        return False
+    new = Path(a.data_dir).expanduser()
+    if getattr(a, "no_tui", False) or not sys.stdin.isatty():
+
+        size = f"{gb:.0f} GB" if gb >= 10 else f"{gb:.1f} GB"
+        _say(f"Keeping your {size} of models where they are; {new} is used for new downloads. (--move-data moves them instead.)")
+        return False
+    return library.ask_move(gb, new)
+
+def open_page(url: str) -> bool:
+    try:
+        import webbrowser
+        return bool(webbrowser.open(url))
+    except Exception:
+        return False
+
+def _screens_missing() -> str | None:
+    import importlib.util
+    return next((m for m in ("rich", "textual") if importlib.util.find_spec(m) is None), None)
+
+def running_launches() -> list[dict]:
+    from litor_cli.launch import access
+    from litor_ctl import profiles, runtime
+    out = []
+    try:
+        listing = profiles.list_profiles()
+    except Exception:
+        return out
+    for p in listing:
+        if not p["id"].startswith("launch-"):
+            continue
+        try:
+            st = runtime.status(p["id"])
+        except Exception:
+            continue
+        if st.get("state") not in ("ready", "starting"):
+            continue
+        prof: dict = {}
+        try:
+            prof, _rev = profiles.load(p["id"])
+            ov = prof.get("overrides") or {}
+        except Exception:
+            prof, ov = {}, {}
+        port = ov.get("port", S.DEFAULT_PORT)
+        out.append({"name": p["id"][7:], "profile": p["id"], "state": st.get("state"), "port": port,
+                    "url": access.host_url(ov.get("host"), port), "host": ov.get("host", "127.0.0.1"), "config": prof.get("source_config")})
+    return out
+
+def _cfg_context(cfg: dict) -> int | None:
+    args = [str(x) for x in cfg.get("args") or []]
+    if "--max-context" in args and args.index("--max-context") + 1 < len(args):
+        try:
+            return int(args[args.index("--max-context") + 1])
+        except ValueError:
+            return None
+    return None
+
+def launch_info(name: str | None = None) -> dict | None:
+    from litor_cli.launch import store
+    running = running_launches()
+    pick = None
+    if name:
+        pick = next((r for r in running if r["name"] == S.slug(name)), None)
+    elif running:
+        pick = running[0]
+    cfg = {}
+    cfg_path = (pick or {}).get("config")
+    if cfg_path:
+        try:
+            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            cfg = {}
+    preset = store.load(name, missing_ok=True) if name else None
+    if pick is None and preset is None:
+        return None
+    port = (pick or {}).get("port") or (preset.port if preset else S.DEFAULT_PORT)
+    return {"url": (pick or {}).get("url") or f"http://127.0.0.1:{port}", "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
+            "model": cfg.get("model_name") or "litor", "context": _cfg_context(cfg), "running": bool(pick), "name": (pick or {}).get("name") or (preset.name if preset else None),
+            "port": port, "access": preset.access if preset else None}
+
+def _connect_write(harness, out, a, machine: bool):
+    if not out["files"]:
+        return [], 0, "Nothing to write for this app."
+    if not a.yes:
+        if not sys.stdin.isatty():
+            return [], 2, "--write asks first; run it in a terminal or add --yes."
+        ask = "\nWrite these files now? A file that exists is copied to a backup first. [y/N] "
+        if machine:
+            print(ask, file=sys.stderr)
+            ans = sys.stdin.readline().strip().lower()
+        else:
+            try:
+                ans = input(ask).strip().lower()
+            except EOFError:
+                ans = ""
+        if ans not in ("y", "yes"):
+            return [], 0, "Nothing was written."
+
+    results: list[dict] = []
+    for n, f in enumerate(out["files"]):
+        try:
+            results.append(harness.write_file(f, if_unchanged=bool(getattr(a, "if_unchanged", False))))
+        except OSError as exc:
+            path = str(harness.expand(f["path"]))
+            results.append({"path": path, "backup": None, "action": "failed", "error": exc.strerror or str(exc)})
+            results += [{"path": str(harness.expand(g["path"])), "backup": None, "action": "not_written"} for g in out["files"][n + 1:]]
+            return results, 1, f"Could not write {path}: {exc.strerror or exc}."
+    return results, 0, None
+
+def run_connect(a: argparse.Namespace) -> int:
+    from litor_cli.launch import harness
+    machine = a.output == "json"
+    if not a.harness:
+        rows = [{"id": h.id, "title": h.title, "speaks": h.speaks, "status": h.status, "vendor_tested": h.tested or None} for h in harness.HARNESSES]
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": True, "harnesses": rows}))
+        else:
+            _say(f"{'App':<20}{'Works with':<22}Vendor tested")
+            for r in rows:
+                _say(f"{r['id']:<20}{r['speaks']:<22}{r['status']}")
+            _say("")
+            _say("Vendor tested is the app version its maker tested the setup with, not a check of your server.")
+            _say("Check your server: litor connect opencode --check        Show one: litor connect opencode        Write it: litor connect opencode --write")
+        return 0
+    h = harness.find(a.harness)
+    if h is None:
+        near = harness.closest_name(a.harness)
+        msg = f"There is no app called '{a.harness}'." + (f" Did you mean '{near}'?" if near else "") + \
+              " Apps: " + ", ".join(x.id for x in harness.HARNESSES) + "."
+        print(f"litor: {msg}", file=sys.stderr)
+        return 2
+    info = launch_info(a.preset) or {}
+    url = a.url or info.get("url") or f"http://127.0.0.1:{S.DEFAULT_PORT}"
+    key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
+    model = a.model or info.get("model") or "litor"
+    context = a.context or info.get("context") or 32768
+    tgt = harness.target(url, key, model, context)
+    out = harness.render(h, tgt)
+    shown_key = key if a.show_key else None
+    if machine:
+        payload = {"schema_version": 1, "ok": True, **{k: (harness.mask(v, key) if isinstance(v, str) else v) for k, v in out.items()
+                                                       if k != "files"},
+                   "files": [{**f, "text": harness.mask(f["text"], key)} for f in out["files"]],
+                   "vendor_tested": h.tested or None}
+
+        if a.check:
+
+            from litor_cli.launch import check
+            results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
+            passed = all(r.ok for r in results)
+            payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1)} for r in results]
+            payload["checked_server"] = tgt.url
+            payload["ok"] = passed
+            if not passed:
+                reached = any(r.ok for r in results)
+                payload["error"] = {"code": 1, "message": ("The server answered, but the app's prompt or tool call did not work: "
+                                                           + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok))
+                                    if reached else
+                                    "The server could not be reached or did not answer the check: "
+                                    + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok)}
+                if a.write:
+                    payload["write"] = {"written": []}
+                print(json.dumps(payload))
+                return 1
+        if a.write:
+            written, code, message = _connect_write(harness, out, a, True)
+            payload["write"] = {"written": written}
+            if code:
+                payload["ok"] = False
+                payload["error"] = {"code": code, "message": message}
+                print(json.dumps(payload))
+                return code
+            if message:
+                payload["write"]["note"] = message
+        print(json.dumps(payload))
+        return 0
+    _say(f"{h.title}  ({h.speaks}; {h.status})")
+    if not info.get("running") and not a.url:
+        _say("[!] No running Litor server was found, so this uses the default address. Start one with: litor launch")
+    for f in out["files"]:
+        _say("")
+        _say(f"File: {f['path']}" + ("   (merged with the file if it exists)" if f["merge"] else ""))
+        for line in (f["text"] if shown_key else harness.mask(f["text"], key)).splitlines():
+            _say("  " + line)
+    if out["env"]:
+        _say("")
+        _say("Environment:")
+        for k, v in out["env"].items():
+            _say((f"  {k}={v}" if os.name != "nt" else f"  set {k}={v}") if shown_key or v == key and not key else
+                 (f"  {k}={harness.mask(v, key)}" if os.name != "nt" else f"  set {k}={harness.mask(v, key)}"))
+    if key and not shown_key and (any(key in f["text"] for f in out["files"]) or any(key in str(v) for v in out["env"].values())):
+        _say("")
+        _say("The key is hidden here; add --show-key to print it.")
+    if out["limits"]:
+        _say("")
+        _say("Good to know:")
+        for n in out["limits"]:
+            _say(f"  - {n}")
+    if h.install:
+        _say("")
+        _say(f"Install the app (if you have not): {h.install}")
+    if h.run:
+        _say(f"Then try: {h.run}")
+    if a.check:
+        from litor_cli.launch import check
+        _say("")
+        _say("Checking: one prompt and one tool call, sent the way this app sends them (this can take a minute).")
+        results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
+        for r in results:
+            _say(f"{'PASS' if r.ok else 'FAIL'} {r.name}: {r.detail} ({r.seconds:.0f} s)")
+        if not all(r.ok for r in results):
+            return 1
+    if a.write:
+        written, code, message = _connect_write(harness, out, a, False)
+        for r in written:
+            if r["action"] not in ("failed", "not_written"):
+                _say(f"{r['action'].capitalize()} {r['path']}" + (f" (backup: {r['backup']})" if r["backup"] else ""))
+        if message:
+            if code:
+                print(f"litor: {message}", file=sys.stderr)
+            else:
+                _say(message)
+            return code
+    return 0

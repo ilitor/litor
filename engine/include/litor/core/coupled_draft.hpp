@@ -50,6 +50,8 @@ namespace litor::core
 
     LITOR_COUPLED_HD inline int64_t coupled_draft_cell(int64_t p, int a, int j) { return p + a + j; }
 
+    LITOR_COUPLED_HD inline uint64_t coupled_draft_counter(int64_t cell) { return (uint64_t)(cell + 1); }
+
     LITOR_COUPLED_HD inline int coupled_hist_len(int penalty_last_n, int cap)
     {
         return penalty_last_n <= 0 ? 0 : (penalty_last_n < cap ? penalty_last_n : cap);

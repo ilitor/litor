@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from litor_ctl import acquisition, longpath
@@ -14,6 +15,7 @@ SCHEMA_VERSION = 2
 READABLE_SCHEMAS = (1, 2)
 MANIFEST = "engine-component.json"
 COMPONENT_ID = "litor-engine"
+ENV_DIR = "LITOR_COMPONENTS_DIR"
 ENV_BACKEND = "LITOR_ENGINE_BACKEND"
 ENV_REQUIRE_SIGNED = "LITOR_REQUIRE_SIGNED_COMPONENTS"
 
@@ -62,6 +64,45 @@ class ComponentProblem(ValueError):
 class IntegrityProblem(ComponentProblem):
     pass
 
+@dataclass
+class EngineComponent:
+    id: str
+    version: str
+    platform: str
+    backend: str
+    entrypoint: str
+    files: tuple[tuple[str, str, int], ...]
+    root: Path
+    min_runtime: str | None = None
+    archs: tuple[str, ...] = ()
+    notes: str = ""
+    min_driver: dict = field(default_factory=dict)
+    build_id: str = ""
+    variant: str = ""
+    signature: dict | None = None
+    raw: dict = field(default_factory=dict, repr=False)
+    shape: str = ""
+    local: bool = False
+
+    @property
+    def exe(self) -> Path:
+        return self.root / self.entrypoint
+
+    @property
+    def cuda_archs(self) -> tuple[str, ...]:
+        return tuple(item for item in self.archs if item.startswith(("sm_", "compute_")))
+
+    @property
+    def hip_archs(self) -> tuple[str, ...]:
+        return tuple(item for item in self.archs if item.startswith("gfx"))
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "version": self.version, "platform": self.platform, "backend": self.backend,
+                "entrypoint": self.entrypoint, "exe": str(self.exe), "root": str(self.root),
+                "min_runtime": self.min_runtime, "archs": list(self.archs), "min_driver": dict(self.min_driver),
+                "build_id": self.build_id, "variant": self.variant, "signed": bool(self.signature), "local": self.local, "file_count": len(self.files), "bytes": sum(item[2] for item in self.files),
+                **({"shape": self.shape} if self.shape else {})}
+
 def package_lib_dirs(folder) -> list[str]:
     folder = Path(folder)
     dirs = [str(folder)]
@@ -77,6 +118,17 @@ def package_lib_dirs(folder) -> list[str]:
             dirs.append(str(path))
     return dirs
 
+def components_dir(environ=None, *, windows: bool | None = None, home: Path | None = None) -> Path:
+    environ = os.environ if environ is None else environ
+    explicit = environ.get(ENV_DIR)
+    if explicit:
+        return Path(explicit)
+    windows = os.name == "nt" if windows is None else windows
+    home = Path.home() if home is None else home
+    if windows:
+        return Path(environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")) / "Litor" / "components"
+    return Path(environ.get("XDG_DATA_HOME") or str(home / ".local" / "share")) / "litor" / "components"
+
 def engine_dir(root: Path | None = None) -> Path:
     return (root or components_dir()) / "engine"
 
@@ -86,6 +138,11 @@ def newest_installed_version(root: Path | None = None) -> str | None:
     except Exception:
         return None
     return max((item.version for item in found), key=_version_key, default=None)
+
+def cached_notice(root: Path | None = None) -> str | None:
+    offers = cached_offers(root)
+    parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + ([f"app {offers['app']}"] if offers.get("app") else [])
+    return f"update available ({', '.join(parts)}): run `litor update`" if parts else None
 
 def cached_offers(root: Path | None = None) -> dict:
     base = root or components_dir()
@@ -227,6 +284,32 @@ def signing_payload(manifest: dict) -> bytes:
     body = {key: value for key, value in manifest.items() if key != "signature"}
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
+def verify_signature(component: "EngineComponent", environ=None) -> str:
+    environ = os.environ if environ is None else environ
+    required = environ.get(ENV_REQUIRE_SIGNED, "").strip().lower() in ("1", "true", "yes", "on")
+    if not component.signature:
+        if required:
+            raise IntegrityProblem("the package is not signed and this PC requires signed components")
+        return "unsigned"
+    if _verifier is None:
+
+        from litor_ctl import signing
+        try:
+            signing.ensure_component_verifier()
+        except signing.SignatureError as exc:
+            raise IntegrityProblem(f"this PC's update keys cannot be read ({exc})") from None
+    if _verifier is None:
+        if required:
+            raise IntegrityProblem("the package is signed but this build cannot check signatures yet")
+        return "unverified"
+    try:
+        _verifier(signing_payload(component.raw), component.signature, component)
+    except IntegrityProblem:
+        raise
+    except Exception as exc:
+        raise IntegrityProblem(f"the signature does not verify ({type(exc).__name__}: {exc})") from None
+    return "verified"
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -235,6 +318,36 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 _HASHED_OK: set = set()
+
+def verify(component: EngineComponent, *, full: bool = False) -> None:
+
+    folder = longpath.long_path(component.root)
+    root = folder.resolve()
+    for rel, digest, size in component.files:
+        target = folder / rel
+        try:
+            info = target.lstat()
+        except OSError:
+            raise IntegrityProblem(f"{rel} is missing") from None
+        if target.is_symlink() or not target.is_file():
+            raise IntegrityProblem(f"{rel} is not a regular file")
+        if not longpath.same_tree(target.resolve(), root):
+            raise IntegrityProblem(f"{rel} resolves outside the component folder")
+        if info.st_size != size:
+            raise IntegrityProblem(f"{rel} is {info.st_size} bytes, the manifest says {size}")
+        if full or rel == component.entrypoint:
+            seen = (str(target), info.st_size, info.st_mtime_ns, digest)
+            if not full and seen in _HASHED_OK:
+                continue
+            actual = _hash_settled(target, digest)
+            if actual != digest:
+                raise IntegrityProblem(f"{rel} does not match its recorded SHA-256 (expected {digest[:12]}, "
+                                       f"found {actual[:12] if actual else 'unreadable'})")
+            if len(_HASHED_OK) >= 64:
+                _HASHED_OK.clear()
+            _HASHED_OK.add(seen)
+    if os.name != "nt" and not os.access(component.exe, os.X_OK):
+        raise IntegrityProblem(f"{component.entrypoint} is not executable")
 
 def runtime_version() -> str | None:
     try:
@@ -252,6 +365,35 @@ def split_backend(value) -> tuple[str, str]:
 
 BACKEND_ALIASES = {"nvidia": "cuda", "amd": "hip", "intel": "sycl", "arc": "sycl"}
 SAVED_KEY = "engine_backend"
+
+def clean_backend_name(value) -> str:
+    name = str(value or "").strip().lower()
+    name = BACKEND_ALIASES.get(name, name)
+    return name if name in ("cuda", "hip", "sycl") else ""
+
+def saved_backend(environ=None) -> str | None:
+    try:
+        from litor_ctl import discovery
+        value = clean_backend_name(discovery._read_json(discovery.own_settings_file(environ)).get(SAVED_KEY))
+    except Exception:
+        return None
+    if not value:
+        return None
+    here = gpu_makes_present()
+    return value if (not here or value in here) else None
+
+def save_backend(value, environ=None) -> Path | None:
+    from litor_ctl import discovery
+    path = discovery.own_settings_file(environ)
+    data = discovery._read_json(path)
+    name = clean_backend_name(value)
+    if name:
+        data[SAVED_KEY] = name
+    else:
+        data.pop(SAVED_KEY, None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    return path
 
 def _first_make(makes) -> str:
     return next(m for m in ("cuda", "hip", "sycl") if m in makes)
@@ -285,6 +427,18 @@ def _drm_vendor_makes(root: str = "/sys/class/drm") -> set[str]:
     except OSError:
         return set()
     return {backend for vendor, backend in (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl")) if vendor in vendors}
+
+def wsl_amd_note(backend: str | None, dev_root: str = "/dev", wsl: bool | None = None) -> str | None:
+    if backend != "hip":
+        return None
+    if wsl is None:
+        import platform
+        import sys
+        wsl = sys.platform.startswith("linux") and "microsoft" in platform.uname().release.lower()
+    if not wsl or not Path(dev_root, "dxg").exists() or Path(dev_root, "kfd").exists():
+        return None
+    return ("The AMD engines do not run under WSL yet: the driver layer WSL uses for the card never finishes a GPU command, so the engine "
+            "would hang at its first step. Use the Litor app or Terminal for Windows, which run the AMD engine directly.")
 
 INTEGRATED_MAX_VRAM_MIB = 2048
 
@@ -372,6 +526,27 @@ def cuda_archs_present(environ=None) -> list[str]:
             found.append(f"sm_{match.group(1)}{match.group(2)}")
     return found
 
+def hip_archs_present(kfd_root: str | None = None) -> list[str]:
+    if kfd_root is None:
+        if os.name == "nt":
+            return sorted({c["arch"] for c in windows_amd_cards() if c["arch"]})
+        kfd_root = "/sys/class/kfd/kfd/topology/nodes"
+    found = []
+    try:
+        nodes = sorted(Path(kfd_root).iterdir())
+    except OSError:
+        return []
+    for node in nodes:
+        try:
+            for line in (node / "properties").read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition(" ")
+                if key == "gfx_target_version" and value.strip().isdigit() and int(value) > 0:
+                    number = int(value)
+                    found.append(f"gfx{number // 10000}{number // 100 % 100:x}{number % 100:x}")
+        except OSError:
+            continue
+    return found
+
 _SMI_CACHE: dict = {}
 SMI_CACHE_SECONDS = 30.0
 
@@ -400,6 +575,24 @@ def _smi_query_now(field_name: str) -> list[str]:
     except (OSError, subprocess.SubprocessError):
         return []
     return [line.strip() for line in (done.stdout or "").splitlines() if line.strip()] if done.returncode == 0 and done.stdout else []
+
+def _capability(number: str) -> tuple[int, int]:
+    return int(number[:-1] or 0), int(number[-1])
+
+def arch_covers(archs, present: list[str]) -> bool:
+    cards = {item[3:] for item in present if item.startswith("sm_") and item[3:].isdigit()}
+    if not cards:
+        return True
+    for arch in archs:
+        kind, _, number = arch.partition("_")
+        if not number.isdigit():
+            continue
+        if kind == "sm" and any(number == card or (len(number) > 1 and len(card) > 1 and _capability(card)[0] == _capability(number)[0]
+                                                   and _capability(card)[1] >= _capability(number)[1]) for card in cards):
+            return True
+        if kind == "compute" and any(int(card) >= int(number) for card in cards):
+            return True
+    return False
 
 def arch_native(archs, present: list[str]) -> bool:
     cards = {item[3:] for item in present if item.startswith("sm_") and item[3:].isdigit()}

@@ -122,6 +122,7 @@ namespace litor::core
             Outcome o;
             o.advised_behind = advised_bytes().load(std::memory_order_relaxed);
             o.cached_before = meminfo_bytes("Cached");
+            const auto t0 = std::chrono::steady_clock::now();
             std::vector<std::string> seen;
             for (const std::string &p : files)
             {

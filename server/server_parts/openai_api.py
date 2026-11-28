@@ -111,6 +111,54 @@ def _is_json(text: str) -> bool:
     except ValueError:
         return False
 
+def openai_collect(chunks) -> dict:
+    content, reasoning, by_index, last, mcp = [], [], {}, None, []
+    lps = {}
+    for c in chunks:
+        if c is None:
+            continue
+        if c.get("litor_mcp"):
+            mcp.append(c["litor_mcp"])
+        for k, v in (c["choices"][0].get("logprobs") or {}).items():
+            lps.setdefault(k, []).extend(v)
+        d = c["choices"][0]["delta"]
+        content.append(d.get("content") or "")
+        reasoning.append(d.get("reasoning_content") or "")
+        for tc in d.get("tool_calls") or []:
+            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
+                                                                        "function": {"name": "", "arguments": ""}})
+            cur["id"] = tc.get("id") or cur["id"]
+            fn = tc.get("function") or {}
+            cur["function"]["name"] += fn.get("name") or ""
+            cur["function"]["arguments"] += fn.get("arguments") or ""
+        last = c
+    calls = [by_index[i] for i in sorted(by_index)]
+    if last["choices"][0]["finish_reason"] != "tool_calls":
+        calls = [c for c in calls if _is_json(c["function"]["arguments"])]
+
+    msg = {"role": "assistant", "content": "".join(content) or (None if calls else "")}
+    if "".join(reasoning).strip() and "".join(reasoning).strip() == "".join(content).strip():
+        reasoning = []
+    if "".join(reasoning):
+        msg["reasoning_content"] = "".join(reasoning)
+    if calls:
+        msg["tool_calls"] = calls
+    if mcp:
+        msg["litor_mcp"] = mcp
+    out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
+           "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
+           "usage": last["usage"]}
+    if lps:
+        out["choices"][0]["logprobs"] = {"content": lps.get("content", []), "refusal": None, **(
+            {"reasoning_content": lps["reasoning_content"]} if lps.get("reasoning_content") else {})}
+    if last.get("timings"):
+        out["timings"] = last["timings"]
+    if last.get("litor_rejected_tool_calls"):
+        out["litor_rejected_tool_calls"] = last["litor_rejected_tool_calls"]
+    if last.get("litor_unread_tool_markup"):
+        out["litor_unread_tool_markup"] = last["litor_unread_tool_markup"]
+    return out
+
 def logprob_span(text: str, part: str, entries: list):
     if "".join(e["token"] for e in entries) != text:
         return None

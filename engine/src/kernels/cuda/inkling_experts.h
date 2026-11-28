@@ -2183,6 +2183,10 @@ namespace litor::kernels
                       v3 = __float2int_rn(3.0f * r), v4 = __float2int_rn(4.0f * r),
                       v6 = __float2int_rn(6.0f * r), v8 = __float2int_rn(8.0f * r),
                       v12 = __float2int_rn(12.0f * r);
+            auto pack = [](int a, int b, int c, int d) -> u32
+            {
+                return ((u32)(u8)a) | ((u32)(u8)b << 8) | ((u32)(u8)c << 16) | ((u32)(u8)d << 24);
+            };
             t0 = pack(0, v1, v2, v3);
             t1 = pack(v4, v6, v8, v12);
             t2 = pack(0, -v1, -v2, -v3);
@@ -2343,6 +2347,39 @@ namespace litor::kernels
             typename wt_t::dense_raw wr;
             int4 xv;
             __half2 xd0, xd1;
+            auto load = [&](int k0)
+            {
+                wr = wt.load(n0 + tr, k0 + th);
+                xv = xr ? *(const int4 *)(xr + (size_t)(k0 / 2) * x_step)
+                        : make_int4(0, 0, 0, 0);
+                const __half2 zero = __float2half2_rn(0.0f);
+                xd0 = xd1 = zero;
+                if (xdr)
+                {
+                    const __half2 *d = xdr + (size_t)(k0 + dp) * x.rows;
+                    xd0 = d[0];
+                    if (2 * di + 1 < cols)
+                        xd1 = d[1];
+                }
+            };
+            auto store = [&](mq_stage<wt_t::has_bias> &s, int k0)
+            {
+                const part_t p = wt.decode_mmq(wr, s_grid, k0 + th);
+                int4 *dw = (int4 *)&s.w[tr][32 * th];
+                dw[0] = make_int4(p.w[0], p.w[1], p.w[2], p.w[3]);
+                dw[1] = make_int4(p.w[4], p.w[5], p.w[6], p.w[7]);
+                s.ws[tr][th] = p.s0;
+                if cx (wt_t::has_bias)
+                    s.wb[tr][th] = p.bias;
+                *(int4 *)&s.x[ap][16 * aq] = xv;
+                if (me < mq_n)
+                {
+                    const float2 f0 = __half22float2(xd0), f1 = __half22float2(xd1);
+                    s.xd[dp][di] = make_float2(f0.x, f1.x);
+                    if cx (wt_t::has_bias)
+                        s.xs[dp][di] = make_float2(f0.y, f1.y);
+                }
+            };
             float acc[tiles_n][4];
 #pragma unroll
             for (int j = 0; j < tiles_n; ++j)
@@ -2620,6 +2657,20 @@ namespace litor::kernels
             return std::max(1, std::min(want, (units + warps - 1) / warps));
         }
 
+        template <auto kernel_fn>
+
+        fn carveout() -> void
+        {
+            static const bool done = []
+            {
+                cudaFuncSetAttribute(kernel_fn,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+                return true;
+            }();
+            (void)done;
+        }
+
         template <int qtype>
         fn launch_gate_up(const ink_expert_layer &e, const i32 *ids, const void *xq,
                           float *gu, int n_tokens, int n_used, i32 *miss,
@@ -2640,6 +2691,8 @@ namespace litor::kernels
             }
             const bool unrolled =
                 gu_rows * (e.n_embd / QK8_1) == unroll_parts * warp_size && n_out % gu_rows == 0 && unroll_on();
+            auto kernel = unrolled ? gate_up_kernel<qtype, unroll_parts>
+                                   : gate_up_kernel<qtype, 0>;
             if (unrolled)
                 carveout<gate_up_kernel<qtype, unroll_parts>>();
             else
@@ -2673,6 +2726,8 @@ namespace litor::kernels
             const int per_token = blocks_per_token(e.n_embd, n_tokens);
             const bool unrolled =
                 n_used * (e.n_ff / QK8_1) == unroll_parts * warp_size && unroll_on();
+            auto kernel =
+                unrolled ? down_kernel<qtype, unroll_parts> : down_kernel<qtype, 0>;
             if (unrolled)
                 carveout<down_kernel<qtype, unroll_parts>>();
             else

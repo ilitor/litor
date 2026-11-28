@@ -144,5 +144,245 @@ namespace
             std::printf(" batch_slots=%d slot_cache=1", e.s.batch_slots);
         std::printf("\nREADY %d stop\n", n_ctx);
         std::fflush(stdout);
+        auto emit_bt = [](int slot, i32 tok)
+        {
+            std::printf("BT %d %d\n", slot, tok);
+        };
+        auto emit_bdone = [](int slot, int gen, const char *fin, double ms)
+        {
+            std::printf("BDONE %d %d %s %.0f\n", slot, gen, fin, ms);
+        };
+        auto step_active = [&]
+        {
+            if (e.step_batch(slot_stop, emit_bt, emit_bdone))
+                std::fflush(stdout);
+        };
+        for (;;)
+        {
+            std::string line;
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                if (e.active_count() > 0)
+                {
+                    if (!lines.empty())
+                    {
+                        line = std::move(lines.front());
+                        lines.pop_front();
+                    }
+                    else if (eof)
+                    {
+                        return 0;
+                    }
+                }
+                else
+                {
+                    cv.wait(lock, [&]
+                            { return !lines.empty() || eof; });
+                    if (lines.empty())
+                        return 0;
+                    line = std::move(lines.front());
+                    lines.pop_front();
+                }
+            }
+            if (line.empty())
+            {
+                step_active();
+                continue;
+            }
+            if (line == "QUIT")
+                return 0;
+
+            if (line.rfind("BCO ", 0) == 0)
+            {
+                const int b = std::atoi(line.c_str() + 4);
+                std::printf("BCOK %d\n", b);
+                std::fflush(stdout);
+                continue;
+            }
+
+            if (line.rfind("SWAP", 0) == 0)
+            {
+                cuda_ok(cudaStreamSynchronize(e.stream), "swap");
+                const int rows = embed_swap(e.m, line.size() > 5 ? line.substr(5)
+                                                                 : std::string());
+
+                e.reset_all();
+                e.parked.clear();
+                e.park_bytes = 0;
+                if (rows < 0)
+                    std::printf("ERR the swap file %s cannot be read\n",
+                                line.substr(5).c_str());
+                else
+                    std::printf("SWAP rows=%d\n", rows);
+                std::fflush(stdout);
+                continue;
+            }
+
+            if (line.rfind("VRAM", 0) == 0)
+            {
+                const bool given = line.size() > 5;
+                if (!e.s.elastic && given)
+                {
+                    std::printf("ERR the expert caches do not resize here: start "
+                                "with --vram-elastic\n");
+                }
+                else
+                {
+                    if (given)
+                        reserve_vram(
+                            e.m, e.s, e.graphs,
+                            (size_t)std::max(0L, std::atol(line.c_str() + 5))
+                                << 20,
+                            e.stream);
+                    else if (e.s.elastic)
+                        reserve_vram(e.m, e.s, e.graphs, 0, e.stream);
+                    size_t bytes = 0, full = 0;
+                    slots = 0;
+                    for (const residents_t &r : e.s.residents)
+                    {
+                        slots += r.cap;
+                        bytes += r.stride * (size_t)r.cap;
+                        full += r.stride * r.slot_of.size();
+                    }
+                    cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+                    std::printf("VRAM expert_slots=%zu expert_cache_mib=%zu "
+                                "expert_cache_full_mib=%zu vram_free_mib=%zu\n",
+                                slots, bytes >> 20, full >> 20, free_b >> 20);
+                }
+            }
+            else if (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0)
+            {
+                const bool pictures = line[3] == 'I';
+                int max_new = 0, pen_from = -1;
+                sampling sp;
+                std::vector<i32> ids;
+                std::string err, file;
+                if (!parse_gen(line, max_new, sp, ids, err,
+                               pictures ? &file : nullptr, nullptr, &pen_from) ||
+                    (int)ids.size() + 1 > n_ctx)
+                {
+                    std::printf("ERR %s\n",
+                                err.empty() ? "the prompt does not fit the context"
+                                            : err.c_str());
+                }
+                else if (std::any_of(ids.begin(), ids.end(), [&](i32 id)
+                                     { return id < 0 || id >= e.m.hp.n_vocab; }))
+                {
+                    std::printf("ERR a token id is outside the vocabulary\n");
+                }
+                else if (pictures && !(err = e.images(file, ids)).empty())
+                {
+                    std::printf("ERR %s\n", err.c_str());
+                }
+                else
+                {
+                    stop = false;
+                    const auto r = e.generate(
+                        ids, max_new, sp,
+                        [](i32 t)
+                        {
+                            std::printf("T %d\n", t);
+                            std::fflush(stdout);
+                        },
+                        [&]
+                        { return stop.load(); },
+
+                        [total = ids.size(), shown = 0](int pos, int read,
+                                                        double ms) mutable
+                        {
+                            if (read - shown < 64 && (size_t)pos != total)
+                                return;
+                            shown = read;
+                            std::printf("PP %d %zu %.0f %.1f\n", pos, total, ms,
+                                        read / std::max(ms, 1.0) * 1e3);
+                            std::fflush(stdout);
+                        },
+                        [](int reused)
+                        {
+                            std::printf("RESUME %d\n", reused);
+                            std::fflush(stdout);
+                        },
+                        pen_from);
+                    std::printf("DONE %zu %zu %.0f %.0f %s 0 0 %d 0 0 0 0 0 %d\n",
+                                r.tokens.size(), ids.size(), r.prompt_ms,
+                                r.decode_ms, r.finish, r.reused, r.prompt_read);
+                }
+            }
+            else if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0)
+            {
+                const bool pictures = line[4] == 'I';
+                int slot = -1, max_new = 0, pen_from = -1;
+                sampling sp;
+                std::vector<i32> ids;
+                std::string err, file;
+                if (!parse_gen(line, max_new, sp, ids, err,
+                               pictures ? &file : nullptr, &slot, &pen_from) ||
+                    (int)ids.size() + 1 > n_ctx)
+                {
+                    std::printf("ERR %s\n",
+                                err.empty()
+                                    ? "BGEN: the prompt does not fit the context"
+                                    : err.c_str());
+                }
+                else if (slot < 0 || slot >= e.s.batch_slots)
+                {
+                    std::printf("ERR BGEN: slot %d is out of range\n", slot);
+                }
+                else if (e.slots[slot].active)
+                {
+                    std::printf("ERR BGEN: slot %d is busy\n", slot);
+                }
+                else if (std::any_of(ids.begin(), ids.end(), [&](i32 id)
+                                     { return id < 0 || id >= e.m.hp.n_vocab; }))
+                {
+                    std::printf("ERR BGEN: a token id is outside the vocabulary\n");
+                }
+                else if (pictures && !(err = e.images(file, ids)).empty())
+                {
+                    std::printf("ERR BGEN: %s\n", err.c_str());
+                }
+                else
+                {
+                    stop = false;
+                    slot_stop[slot] = false;
+                    const auto adm = e.admit_slot(
+                        slot, ids, max_new, sp, pen_from,
+                        [](i32 t)
+                        {
+                            std::printf("T %d\n", t);
+                            std::fflush(stdout);
+                        },
+                        [&]
+                        { return stop.load() || slot_stop[slot].load(); },
+                        [total = ids.size(), shown = 0](int pos, int read,
+                                                        double ms) mutable
+                        {
+                            if (read - shown < 64 && (size_t)pos != total)
+                                return;
+                            shown = read;
+                            std::printf("PP %d %zu %.0f %.1f\n", pos, total, ms,
+                                        read / std::max(ms, 1.0) * 1e3);
+                            std::fflush(stdout);
+                        },
+                        [](int reused)
+                        {
+                            std::printf("RESUME %d\n", reused);
+                            std::fflush(stdout);
+                        },
+                        step_active);
+                    const auto &r = adm.r;
+                    std::printf("DONE %zu %zu %.0f %.0f %s 0 0 %d 0 0 0 0 0 %d\n",
+                                r.tokens.size(), ids.size(), r.prompt_ms,
+                                r.decode_ms, r.finish, r.reused, r.prompt_read);
+                    std::printf("BADM %d %d\n", slot, adm.cont ? 1 : 0);
+                }
+            }
+            else
+            {
+                std::printf("ERR litor-engine does not run '%s'\n",
+                            line.substr(0, line.find(' ')).c_str());
+            }
+            std::fflush(stdout);
+        }
     }
 }

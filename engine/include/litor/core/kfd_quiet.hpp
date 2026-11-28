@@ -29,6 +29,13 @@ namespace litor::core::kfd_quiet
         return f;
     }
 
+    inline bool switch_on(const char *all, const char *one)
+    {
+        auto off = [](const char *v)
+        { return v != nullptr && v[0] == '0'; };
+        return !off(all) && !off(one);
+    }
+
     inline const char *fix_env(Fix f)
     {
         switch (f)
@@ -260,6 +267,11 @@ namespace litor::core::kfd_quiet
     {
         TeardownResult r;
         const double t0 = now();
+        auto left_ms = [&]
+        {
+            const double l = bound_s - (now() - t0);
+            return l > 0.0 ? (int)(l * 1000.0) : 0;
+        };
         stop();
         r.released = release(left_ms());
         r.drained = drain(left_ms());

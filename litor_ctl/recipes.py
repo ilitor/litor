@@ -110,6 +110,28 @@ def _default(profile: str, name: str, kind: str) -> dict:
     return _validate({"schema_version": 1, "profile": profile, "id": name,
                       "kind": kind, "params": params}, profile, name)
 
+def create(profile: str, name: str, kind: str) -> tuple[dict, str]:
+    profile, name = _identity(profile, name)
+    value = _default(profile, name, kind)
+    path = _path(profile, name, create=True)
+    with profiles._lock(_lock_name(profile)):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            descriptor = os.open(path, flags, 0o600)
+        except FileExistsError:
+            raise ProfileError(f"recipe {name!r} already exists") from None
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(_bytes(value))
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    return load(profile, name)
+
 def initialize(profile: str) -> list[str]:
     profiles.load(profile)
     defaults = (("restart", "runtime.restart"),
@@ -135,6 +157,20 @@ def initialize(profile: str) -> list[str]:
         if saved["kind"] != kind:
             raise ProfileError(f"recipe {name!r} exists with a different kind; choose another name")
     return created
+
+def list_recipes(profile: str) -> list[dict]:
+    directory = _directory(profile)
+    if not directory.exists():
+        return []
+    items = []
+    for path in sorted(directory.glob("*.json")):
+        if profiles.PROFILE_ID.fullmatch(path.stem):
+            try:
+                recipe, revision = load(profile, path.stem)
+                items.append({"id": path.stem, "kind": recipe["kind"], "revision": revision})
+            except ProfileError as exc:
+                items.append({"id": path.stem, "error": str(exc)})
+    return items
 
 def save(profile: str, name: str, proposed: dict, expected_revision: str) -> tuple[dict, str]:
     _validate(proposed, profile, name)
@@ -172,6 +208,79 @@ def history(profile: str, name: str) -> list[dict]:
     return [{"revision": current, "current": True},
             *sorted((item for item in entries if item["revision"] != current),
                     key=lambda item: item["saved_at"], reverse=True)]
+
+def rollback(profile: str, name: str, target_revision: str) -> tuple[dict, str, str]:
+    if not re.fullmatch(r"[0-9a-f]{16}", target_revision):
+        raise ProfileError("rollback target must be a full 16-character revision")
+    _, current_revision = load(profile, name)
+    path = _history_dir(profile, name) / f"{target_revision}.json"
+    try:
+        details = path.lstat()
+        if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_BYTES:
+            raise ProfileError("recipe history must be a regular file under 64 KiB", 5)
+        if os.name == "posix" and (posix_owner.owner_only_wrong(path, details)):
+            raise ProfileError(posix_owner.owner_only_text("recipe history file must be owner-only", path), 5)
+        data = path.read_bytes()
+        if profiles._revision(data) != target_revision:
+            raise ProfileError("recipe history content does not match its revision", 5)
+        proposed = _validate(json.loads(data.decode("utf-8")), profile, name)
+    except FileNotFoundError:
+        raise ProfileError(f"recipe revision {target_revision} was not found", 5) from None
+    except (OSError, UnicodeError, ValueError) as exc:
+        if isinstance(exc, ProfileError):
+            raise
+        raise ProfileError(f"cannot read recipe history ({type(exc).__name__})", 5) from None
+    saved, new_revision = save(profile, name, proposed, current_revision)
+    return saved, current_revision, new_revision
+
+def propose_value(profile: str, name: str, assignment: str) -> tuple[dict, str]:
+    current, revision = load(profile, name)
+    key, separator, raw = assignment.partition("=")
+    if not separator or not raw:
+        raise ProfileError("expected a typed recipe parameter as KEY=VALUE")
+    kind = current["kind"]
+    if kind == "runtime.restart" and key == "startup_wait_s":
+        try:
+            value: object = int(raw)
+        except ValueError:
+            raise ProfileError("startup_wait_s must be a whole number") from None
+    elif kind == "engine.calibrate.measure" and key == "report_dir":
+        value = raw
+    elif kind == "components.verify" and key == "live" and raw in ("true", "false"):
+        value = raw == "true"
+    else:
+        raise ProfileError("parameter is not supported by this recipe kind")
+    proposed = {**current, "params": {**current["params"], key: value}}
+    return _validate(proposed, profile, name), revision
+
+def edit(profile: str, name: str) -> tuple[dict, str, str]:
+    current, revision = load(profile, name)
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if not editor:
+        raise ProfileError("set VISUAL or EDITOR, or use litor ops set")
+    command = shlex.split(editor, posix=os.name != "nt")
+    if not command:
+        raise ProfileError("VISUAL or EDITOR is empty")
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{name}-edit-", suffix=".json", dir=_directory(profile))
+    keep = False
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(_bytes(current))
+        result = subprocess.run([*command, temporary], check=False)
+        if result.returncode:
+            keep = True
+            raise ProfileError(f"editor exited with status {result.returncode}; draft kept at {temporary}", 6)
+        try:
+            proposed = json.loads(Path(temporary).read_text(encoding="utf-8-sig"))
+            saved, new_revision = save(profile, name, proposed, revision)
+        except (OSError, ValueError) as exc:
+            keep = True
+            code = exc.exit_code if isinstance(exc, ProfileError) else 2
+            raise ProfileError(f"invalid recipe edit ({exc}); draft kept at {temporary}", code) from None
+        return saved, revision, new_revision
+    finally:
+        if not keep:
+            Path(temporary).unlink(missing_ok=True)
 
 def plan(profile: str, name: str) -> dict:
     recipe, revision = load(profile, name)

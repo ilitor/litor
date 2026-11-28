@@ -164,6 +164,8 @@ namespace
                     scratch.push_back(i);
             const int count =
                 pull_margin < 0.0f ? 0 : std::min(ink_spares, (int)scratch.size());
+            auto warmth = [&](int at)
+            { return held[at] < 0 ? -1.0f : heat[held[at]]; };
             std::partial_sort(scratch.begin(), scratch.begin() + count,
                               scratch.end(),
                               [&](int a, int b)
@@ -285,6 +287,55 @@ namespace
                     used[slot_of[e]] = clock;
             }
             const u64 before = uploads;
+            for (i32 e : picked)
+            {
+                if (slot_of[e] >= 0)
+                    continue;
+
+                int at = -1;
+                for (int i = 0; i < cap && (at < 0 || held[at] >= 0); ++i)
+                    if (used[i] != clock && (at < 0 || held[i] < 0 || heat[held[i]] < heat[held[at]]))
+                        at = i;
+                if (held[at] >= 0)
+                    slot_of[held[at]] = -1;
+                u8 *dst = arena + (size_t)at * stride;
+                auto bring = [&](u8 *to, const u8 *from, size_t bytes)
+                {
+                    cuda_ok(cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice,
+                                            stream),
+                            "upload an expert");
+                };
+                if (staged)
+                {
+                    bring(dst, staged + (size_t)e * stride, stride);
+                }
+                else
+                {
+                    bring(raw, gu->data + (size_t)e * gu->bytes, gu->bytes);
+                    bring(raw + raw_down_at, down->data + (size_t)e * down->bytes,
+                          down->bytes);
+
+                    if (q8_as_nvfp4_gu)
+                        ink_expert_repack_q8_nvfp4(raw, dst, gu->n_in, gu->n_out,
+                                                   true, 256.0f, stream);
+                    else
+                        ink_expert_repack(gu->type, raw, dst, gu->n_in, gu->n_out,
+                                          true, stream);
+                    if (q8_as_nvfp4_d)
+                        ink_expert_repack_q8_nvfp4(raw + raw_down_at,
+                                                   dst + dev.down_at, down->n_in,
+                                                   down->n_out, false, 256.0f,
+                                                   stream);
+                    else
+                        ink_expert_repack(down->type, raw + raw_down_at,
+                                          dst + dev.down_at, down->n_in,
+                                          down->n_out, false, stream);
+                }
+                held[at] = e;
+                slot_of[e] = at;
+                used[at] = clock;
+                ++uploads;
+            }
             if (uploads != before)
                 send_slots(stream);
         }
@@ -553,6 +604,13 @@ namespace
             g_in_place && elastic_t::supported() && (elastic ? *elastic != '0' : n_ctx > elastic_ctx || g_force_elastic);
         s.kv_rows = n_ctx;
         size_t bytes_extra = 0, floats = 0;
+        auto take = [&](float **f, size_t count)
+        {
+            *f = device_zeros<float>(count);
+            floats += count;
+        };
+        auto align256 = [](size_t b) -> size_t
+        { return (b + 255u) & ~size_t(255); };
         for (float **f : {&s.x, &s.a, &s.prelude, &s.bank_last})
             take(f, win * n);
         for (float **f : {&s.nrm[0], &s.nrm[1], &s.nrm[2]})
@@ -718,6 +776,41 @@ namespace
         s.front_bar = device_zeros<unsigned>(2);
         s.check_worst.assign(hp.n_layer, 0.0);
         s.vram_bytes = floats * sizeof(float) + bytes_extra;
+
+        auto init_visits = [&](std::vector<visit> &vs)
+        {
+            vs.resize(hp.n_visit);
+            for (int layer_i = 0; layer_i < hp.n_visit; ++layer_i)
+            {
+                visit &v = vs[layer_i];
+                v.hist_k = device_zeros<float>(ink_conv_ring * kvdim);
+                v.hist_v = device_zeros<float>(ink_conv_ring * kvdim);
+                v.hist_attn = device_zeros<float>(ink_conv_ring * n);
+                v.hist_ffn = device_zeros<float>(ink_conv_ring * n);
+
+                const bool swa = m.layers[hp.layer_of(layer_i)].swa;
+                const bool q4 = swa ? swa_kv_q4_on(hp) : kv_q4_on(hp);
+                const size_t kv_row =
+                    q4 ? ink_kv_row_bytes_q4(hp.n_head_kv, hp.head_dim)
+                       : ink_kv_row_bytes(hp.n_head_kv, hp.head_dim);
+                const int raw_ring =
+                    swa ? std::min(n_ctx, hp.n_swa + max_window) : n_ctx;
+                v.ring = q4 ? ((raw_ring + 31) & ~31) : raw_ring;
+                s.vram_bytes += 2 * ink_conv_ring * (kvdim + n) * sizeof(float);
+                if (s.elastic && !swa)
+                {
+                    const size_t chunk = q4 ? (kv_chunk / 2) : kv_chunk;
+                    v.k_map.reserve(v.ring * kv_row, chunk);
+                    v.v_map.reserve(v.ring * kv_row, chunk);
+                    v.k_cache = v.k_map.base;
+                    v.v_cache = v.v_map.base;
+                    continue;
+                }
+                v.k_cache = device_zeros<u8>(v.ring * kv_row);
+                v.v_cache = device_zeros<u8>(v.ring * kv_row);
+                s.vram_bytes += 2 * v.ring * kv_row;
+            }
+        };
         init_visits(s.visits);
         if (s.elastic && !kv_map(m, s, 1))
             throw std::runtime_error("no VRAM for the KV caches' first chunk");
@@ -781,6 +874,24 @@ namespace
         }
         if (spent > budget)
             throw std::runtime_error("the expert cache needs at least " + std::to_string((spent >> 20) + 1) + " MiB (" + std::to_string(budget >> 20) + " MiB available)");
+        auto spread = [&](bool core)
+        {
+            for (bool grew = true; grew;)
+            {
+                grew = false;
+                for (int l = 0; l < hp.n_layer; ++l)
+                {
+                    residents_t &r = s.residents[l];
+                    const bool in_core =
+                        hp.n_core() && l >= hp.core_start && l < hp.core_end;
+                    if (in_core != core || r.cap >= hp.n_expert || spent + r.stride > budget)
+                        continue;
+                    ++r.cap;
+                    spent += r.stride;
+                    grew = true;
+                }
+            }
+        };
         spread(true);
         spread(false);
         cudaStream_t stage_s = nullptr;

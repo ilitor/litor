@@ -176,6 +176,18 @@ namespace lfm2
         hparams &hp = m.hp;
         const MetaValue *av = f.get("general.architecture");
         hp.arch = av ? av->s : "";
+        auto req = [&](const std::string &suf) -> double
+        {
+            const MetaValue *v = f.get(hp.arch + "." + suf);
+            if (!v || !v->is_num())
+                throw std::runtime_error("lfm2: missing metadata " + hp.arch + "." + suf);
+            return v->num();
+        };
+        auto opt = [&](const std::string &suf, double def) -> double
+        {
+            const MetaValue *v = f.get(hp.arch + "." + suf);
+            return (v && v->is_num()) ? v->num() : def;
+        };
         hp.n_layer = (int)req("block_count");
         hp.n_embd = (int)req("embedding_length");
         hp.n_ff = (int)opt("feed_forward_length", 0);
@@ -261,6 +273,17 @@ namespace lfm2
         const size_t h_max =
             (size_t)std::max(hp.n_ff, hp.n_ff_exp * std::max(1, hp.n_used));
         const size_t qd = (size_t)hp.n_head * hp.head_dim;
+
+        auto alloc_f = [&](size_t cnt) -> float *
+        {
+            s.vram_bytes += cnt * sizeof(float);
+            return device_zeros<float>(cnt);
+        };
+        auto alloc_u8 = [&](size_t b) -> void *
+        {
+            s.vram_bytes += b;
+            return device_zeros<u8>(b);
+        };
 
         s.x = alloc_f(W * n);
         s.norm = alloc_f(W * n);
@@ -469,6 +492,7 @@ namespace lfm2
         fn capture(int len) const -> std::unique_ptr<checkpoint>
         {
             cuda_ok(cudaStreamSynchronize(stream), "lfm2 checkpoint");
+            auto c = std::make_unique<checkpoint>();
             c->len = len;
             c->state.resize(conv_bytes());
             size_t at = 0;
@@ -545,12 +569,30 @@ namespace lfm2
                     { kv += b; });
             const size_t cb = conv_bytes();
             size_t need = (size_t)len * sizeof(i32) + cb + kv;
+            for (size_t i = parked.size(); i-- > 0;)
+            {
+                const auto &t = parked[i].tokens;
+                if ((int)t.size() > len || !std::equal(t.begin(), t.end(), held.begin()))
+                    continue;
+                park_bytes -= parked[i].bytes;
+                parked.erase(parked.begin() + i);
+            }
             if (need > park_budget)
                 return;
             std::vector<size_t> keep;
             for (size_t i = 0; i < marks.size(); ++i)
                 if (marks[i] && marks[i]->len < len && need + marks[i]->state.size() <= park_budget)
                     need += marks[i]->state.size(), keep.push_back(i);
+            while (!parked.empty() && (park_bytes + need > park_budget || (int)parked.size() >= park_slots))
+            {
+                const auto oldest =
+                    std::min_element(parked.begin(), parked.end(),
+                                     [](const parked_t &a, const parked_t &b)
+                                     { return a.used < b.used; });
+                park_bytes -= oldest->bytes;
+                parked.erase(oldest);
+                ++park_evictions;
+            }
             cuda_ok(cudaStreamSynchronize(stream), "lfm2 park");
             parked_t p;
             p.tokens = held;
@@ -652,6 +694,19 @@ namespace lfm2
                 live_len = marks[live_mi]->len;
 
             const park_match pm = find_parked(prompt);
+            if (pm.len > live_len)
+            {
+                parked_t target = std::move(parked[pm.idx]);
+                parked.erase(parked.begin() + pm.idx);
+                park_bytes -= target.bytes;
+                park();
+                const int len = restore_parked(std::move(target), pm.len, pm.mark_i);
+                std::fprintf(stderr,
+                             "litor serve: resume: reused=%d/%d (unparked; "
+                             "prev_live=%d shared=%d)\n",
+                             len, n, live_was, shared);
+                return len;
+            }
             if (live_len > 0)
             {
                 if (live_mi >= 0)
@@ -757,6 +812,64 @@ namespace lfm2
             double prompt_ms = 0, decode_ms = 0;
             const char *finish = "length";
         };
+
+        template <class emit_fn, class stop_fn, class progress_fn, class resume_fn>
+        fn generate(const std::vector<i32> &prompt, int max_new, const sampling &sp,
+                    emit_fn emit, stop_fn stop, progress_fn progress,
+                    resume_fn on_resume) -> result
+        {
+            result r;
+            const auto t0 = steady::now();
+            const int n = (int)prompt.size(), start = resume(prompt);
+            r.reused = start;
+            r.prompt_read = n - start;
+            on_resume(start);
+            for (int p = start; p < n - 1;)
+            {
+                const int n_tok = std::min(state::max_win, n - 1 - p);
+                pass(prompt.data() + p, p, n_tok, false);
+                p += n_tok;
+                cuda_ok(cudaStreamSynchronize(stream), "lfm2 prompt");
+                progress(p, p - start, 1e3 * seconds(t0, steady::now()));
+                if (stop())
+                {
+                    r.finish = "cancel";
+                    r.prompt_read = p - start;
+                    r.prompt_ms = 1e3 * seconds(t0, steady::now());
+                    return r;
+                }
+            }
+            if (n > 1 && (marks.empty() || marks.back()->len != n - 1))
+                add_mark(n - 1);
+            pass(prompt.data() + n - 1, n - 1, 1, true);
+            i32 last = pick(n - 1, sp, r.tokens);
+            progress(n, n - start, 1e3 * seconds(t0, steady::now()));
+            const auto t1 = steady::now();
+            r.prompt_ms = 1e3 * seconds(t0, t1);
+            r.tokens.push_back(last);
+            emit(last);
+            for (int pos = n;; ++pos)
+            {
+                if (last == m.hp.eos)
+                {
+                    r.finish = "stop";
+                    break;
+                }
+                if ((int)r.tokens.size() >= max_new || pos + 1 > s.n_ctx)
+                    break;
+                if (stop())
+                {
+                    r.finish = "cancel";
+                    break;
+                }
+                pass(&last, pos, 1, true);
+                last = pick(pos, sp, r.tokens);
+                r.tokens.push_back(last);
+                emit(last);
+            }
+            r.decode_ms = 1e3 * seconds(t1, steady::now());
+            return r;
+        }
     };
 
     il fn serve_loop(engine &e, int n_ctx) -> int
@@ -795,11 +908,86 @@ namespace lfm2
                     e.park_budget ? e.park_slots : 0);
         std::printf("READY %d stop\n", n_ctx);
         std::fflush(stdout);
+
+        for (;;)
+        {
+            std::string line;
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait(lock, [&]
+                        { return !lines.empty() || eof; });
+                if (lines.empty())
+                    return 0;
+                line = std::move(lines.front());
+                lines.pop_front();
+            }
+            if (line == "QUIT")
+                return 0;
+            if (line.rfind("SWAP", 0) == 0)
+                std::printf("SWAP rows=0\n");
+            else if (line.rfind("VRAM", 0) == 0)
+            {
+                cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+                std::printf("VRAM expert_slots=0 expert_cache_mib=0 "
+                            "expert_cache_full_mib=0 vram_free_mib=%zu\n",
+                            free_b >> 20);
+            }
+            else if (line.rfind("GEN ", 0) == 0)
+            {
+                int max_new = 0;
+                sampling sp;
+                std::vector<i32> ids;
+                std::string err;
+                if (!parse_gen(line, max_new, sp, ids, err) || (int)ids.size() + 1 > n_ctx)
+                    std::printf("ERR %s\n",
+                                err.empty() ? "the prompt does not fit the context"
+                                            : err.c_str());
+                else if (std::any_of(ids.begin(), ids.end(), [&](i32 id)
+                                     { return id < 0 || id >= e.m.hp.n_vocab; }))
+                    std::printf("ERR a token id is outside the vocabulary\n");
+                else
+                {
+                    stop = false;
+                    const auto r = e.generate(
+                        ids, max_new, sp,
+                        [](i32 t)
+                        {
+                            std::printf("T %d\n", t);
+                            std::fflush(stdout);
+                        },
+                        [&]
+                        { return stop.load(); },
+                        [total = ids.size(), shown = 0](int pos, int read,
+                                                        double ms) mutable
+                        {
+                            if (read - shown < 64 && (size_t)pos != total)
+                                return;
+                            shown = read;
+                            std::printf("PP %d %zu %.0f %.1f\n", pos, total, ms,
+                                        read / std::max(ms, 1.0) * 1e3);
+                            std::fflush(stdout);
+                        },
+                        [](int reused)
+                        {
+                            std::printf("RESUME %d\n", reused);
+                            std::fflush(stdout);
+                        });
+                    std::printf("DONE %zu %zu %.0f %.0f %s 0 0 %d 0 0 0 0 0 %d\n",
+                                r.tokens.size(), ids.size(), r.prompt_ms,
+                                r.decode_ms, r.finish, r.reused, r.prompt_read);
+                }
+            }
+            else
+                std::printf("ERR litor-lfm2 does not run '%s'\n",
+                            line.substr(0, line.find(' ')).c_str());
+            std::fflush(stdout);
+        }
     }
 
     il fn run(const GgufFile &file, const options &o) -> int
     {
         const bool trace = std::getenv("LITOR_LFM2_TRACE") != nullptr;
+        const auto t0 = steady::now();
         if (trace)
             std::fprintf(stderr, "[lfm2] loading weights...\n"),
             std::fflush(stderr);
@@ -834,6 +1022,12 @@ namespace lfm2
         sampling sp;
         sp.temperature = 0.0f;
         std::vector<i32> out;
+        const auto r = e.generate(
+            o.tokens, std::max(1, o.n_predict), sp,
+            [&](i32 t)
+            { out.push_back(t); }, []
+            { return false; },
+            [](int, int, double) {}, [](int) {});
         std::printf("prompt %d tok in %.1f ms (%.1f tok/s), decode %zu tok in %.1f "
                     "ms (%.1f tok/s)\n",
                     r.prompt_read, r.prompt_ms,

@@ -119,6 +119,23 @@ def refused(exc: BaseException | None) -> bool:
 
 REFUSALS = RefusalNote()
 
+def _bounded_getaddrinfo(host: str, port: int, limit: float) -> list:
+    box: dict = {}
+
+    def look() -> None:
+        try:
+            box["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        except BaseException as exc:
+            box["error"] = exc
+    t = threading.Thread(target=look, daemon=True, name=f"dns-{host}")
+    t.start()
+    t.join(limit)
+    if t.is_alive():
+        raise TimeoutError(f"no answer to the name lookup of {host} within {limit:.0f} s")
+    if "error" in box:
+        raise box["error"]
+    return box["infos"]
+
 def _numeric(timeout) -> float | None:
     return float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0 else None
 
@@ -131,6 +148,22 @@ class BoundedHTTPSConnection(_Bounded, http.client.HTTPSConnection):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self._bounded_init()
+
+def _handlers(stall: float):
+    http_cls = type("StallHTTPConnection", (BoundedHTTPConnection,), {"stall": stall})
+    https_cls = type("StallHTTPSConnection", (BoundedHTTPSConnection,), {"stall": stall})
+
+    class Http(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(http_cls, req)
+
+    class Https(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            kw = {"context": self._context}
+            if sys.version_info < (3, 12) and hasattr(self, "_check_hostname"):
+                kw["check_hostname"] = self._check_hostname
+            return self.do_open(https_cls, req, **kw)
+    return Http, Https
 
 def build_opener(*handlers, stall: float | None = None) -> urllib.request.OpenerDirector:
     http_h, https_h = _handlers(STALL_S if stall is None else stall)

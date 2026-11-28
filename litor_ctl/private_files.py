@@ -182,6 +182,23 @@ _ACCOUNT_NAMES = {"WD": "Everyone", "BU": "Users", "AU": "Authenticated Users", 
                   "NU": "Network users", "AN": "Anonymous", "DU": "Domain Users", "S-1-1-0": "Everyone",
                   "S-1-5-32-545": "Users", "S-1-5-11": "Authenticated Users", "S-1-5-4": "Interactive users"}
 
+def _string_sid(trustee: str) -> str:
+    if trustee.upper().startswith("S-1-"):
+        return trustee.upper()
+    pointer = ctypes.c_void_p()
+    if not _advapi.ConvertStringSidToSidW(trustee, ctypes.byref(pointer)):
+        return trustee.upper()
+    try:
+        text = wintypes.LPWSTR()
+        if not _advapi.ConvertSidToStringSidW(pointer.value, ctypes.byref(text)):
+            return trustee.upper()
+        try:
+            return text.value.upper()
+        finally:
+            _kernel.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+    finally:
+        _kernel.LocalFree(pointer)
+
 def _is_privileged_sid(sid: str) -> bool:
     return sid in ("S-1-5-18", "S-1-5-32-544", "S-1-3-4", "S-1-3-0", "S-1-3-1") or \
         re.fullmatch(r"S-1-5-21-[0-9-]+-500", sid) is not None
@@ -200,13 +217,66 @@ def unshared_offenders(sddl: str) -> list[str]:
             out.append(fields[5])
     return out
 
+def account_name(trustee: str) -> str:
+    plain = _ACCOUNT_NAMES.get(trustee.upper()) or _ACCOUNT_NAMES.get(_string_sid(trustee))
+    if plain or not WINDOWS:
+        return plain or trustee
+    pointer = ctypes.c_void_p()
+    if not _advapi.ConvertStringSidToSidW(trustee, ctypes.byref(pointer)):
+        return trustee
+    try:
+        name, domain = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
+        n, d, use = wintypes.DWORD(256), wintypes.DWORD(256), wintypes.DWORD()
+        lookup = _advapi.LookupAccountSidW
+        lookup.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+                           wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
+        if lookup(None, pointer, name, ctypes.byref(n), domain, ctypes.byref(d), ctypes.byref(use)):
+            return f"{domain.value}\\{name.value}" if domain.value else name.value
+        return trustee
+    finally:
+        _kernel.LocalFree(pointer)
+
 def who_can_reach(path: str | os.PathLike) -> list[str]:
     if not WINDOWS:
         return []
     return [account_name(t) for t in unshared_offenders(dacl_sddl(path))]
 
+def _user_psid():
+    global _psid_cache
+    if not WINDOWS:
+        return None
+    if _psid_cache is not None:
+        return _psid_cache
+    pointer = ctypes.c_void_p()
+    if not _advapi.ConvertStringSidToSidW(current_user_sid(), ctypes.byref(pointer)):
+        return None
+    _psid_cache = pointer.value
+    return _psid_cache
+
 _psid_cache = None
 _keep: list = []
+
+def private_mkdir(path: str | os.PathLike, *, parents: bool = False, exist_ok: bool = True) -> Path:
+    target = Path(path)
+    if not WINDOWS:
+        target.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
+        return target
+    missing = []
+    probe = target
+    while not probe.exists() and probe != probe.parent:
+        missing.append(probe)
+        if not parents:
+            break
+        probe = probe.parent
+    if not missing and not exist_ok:
+        raise FileExistsError(str(target))
+    for folder in reversed(missing):
+        folder.mkdir(exist_ok=exist_ok)
+        try:
+            restrict_to_current_user(folder, directory=True)
+        except OSError:
+            pass
+    return target
 
 def adopt_user_defaults() -> bool:
     if not WINDOWS:
@@ -283,6 +353,57 @@ def user_roots() -> list[Path]:
             continue
     return result
 
+def is_users_own(path: str | os.PathLike) -> bool:
+    try:
+        target = Path(path).resolve()
+    except OSError:
+        return False
+    return any(target == root or root in target.parents for root in user_roots())
+
+def repair_access(path: str | os.PathLike, *, tree: bool = True) -> bool:
+    if not WINDOWS or not is_users_own(path):
+        return False
+    _enable_privilege("SeTakeOwnershipPrivilege")
+    _enable_privilege("SeRestorePrivilege")
+    fixed = True
+    target = Path(path)
+    try:
+        restrict_to_current_user(target, directory=target.is_dir())
+    except OSError:
+        fixed = False
+    if tree and fixed and target.is_dir():
+        try:
+            for dirpath, dirnames, filenames in os.walk(target):
+                for name in dirnames + filenames:
+                    child = os.path.join(dirpath, name)
+                    if os.path.islink(child):
+                        continue
+                    try:
+                        restrict_to_current_user(child, directory=os.path.isdir(child))
+                    except OSError:
+                        fixed = False
+        except OSError:
+            fixed = False
+    return fixed
+
+def read_bytes_repairing(path: str | os.PathLike) -> bytes:
+    target = Path(path)
+    try:
+        return target.read_bytes()
+    except PermissionError:
+        if not repair_access(target, tree=False):
+            raise
+        return target.read_bytes()
+
+ACCESS_MESSAGE = ("Litor is not allowed to open one of its own files. Run `litor repair-access` (or press Repair in the app); "
+                "these files were probably made while Litor ran as administrator, so run it as your normal user from now on.")
+def is_sharing_violation(error: BaseException) -> bool:
+    code = getattr(error, "winerror", None)
+    if code in (32, 33):
+        return True
+    text = str(error)
+    return "WinError 32" in text or "WinError 33" in text or "being used by another process" in text
+
 _SKIP_DIRS = {"models", "node_modules", "harness", "python", "host", "node", "control", "__pycache__", ".git"}
 _SKIP_SUFFIXES = (".gguf", ".part", ".bin", ".safetensors", ".zip", ".exe", ".dll")
 
@@ -305,3 +426,47 @@ def known_roots() -> list[Path]:
             result.append(root)
     return result
 
+def repair_known_roots(*, limit: int = 20000) -> dict:
+    report = {"checked": 0, "repaired": 0, "failed": 0}
+    if not WINDOWS:
+        return report
+    for root in known_roots():
+        stack = [root]
+        while stack and report["checked"] < limit:
+            folder = stack.pop()
+            try:
+                entries = list(os.scandir(folder))
+            except PermissionError:
+                report["checked"] += 1
+                if repair_access(folder, tree=False):
+                    report["repaired"] += 1
+                    try:
+                        entries = list(os.scandir(folder))
+                    except OSError:
+                        continue
+                else:
+                    report["failed"] += 1
+                    continue
+            except OSError:
+                continue
+            for entry in entries:
+                report["checked"] += 1
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name.lower() not in _SKIP_DIRS:
+                            stack.append(Path(entry.path))
+                        continue
+                    if entry.name.lower().endswith(_SKIP_SUFFIXES):
+                        continue
+                    with open(entry.path, "rb"):
+                        pass
+                except PermissionError:
+                    if repair_access(entry.path, tree=False):
+                        report["repaired"] += 1
+                    else:
+                        report["failed"] += 1
+                except OSError:
+                    continue
+    return report

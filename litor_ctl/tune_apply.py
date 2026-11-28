@@ -14,8 +14,26 @@ from litor_ctl import atomic as _atomic_mod
 
 SCHEMA_VERSION = 1
 
+class ApplyError(RuntimeError):
+
+    def __init__(self, message: str, code: int = 6) -> None:
+        super().__init__(message)
+        self.code = code
+
 def _sha256(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
+
+def _atomic_write(path: Path, payload: bytes) -> None:
+    descriptor, temp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _atomic_mod.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
 
 def args_to_argv(args: dict[str, Any]) -> list[str]:
     from litor_ctl.tuning import flag_argv
@@ -28,6 +46,19 @@ def args_to_argv(args: dict[str, Any]) -> list[str]:
             out.append(flag)
             continue
         out.extend(flag_argv(flag, value))
+    return out
+
+def find_config_files(root: Path, *, limit: int = 200) -> list[Path]:
+    out: list[Path] = []
+    for path in sorted(Path(root).rglob("litor-*.json")):
+        if len(out) >= limit:
+            break
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("args"), list):
+            out.append(path)
     return out
 
 def apply_args_to_config(config: dict[str, Any], argv: Sequence[str]) -> dict[str, Any]:

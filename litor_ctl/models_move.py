@@ -16,6 +16,13 @@ STATE_FILE = "models-move.json"
 MARGIN = 1.05
 CHUNK = 8 * 1024 * 1024
 
+class MoveError(Exception):
+
+    def __init__(self, code: str, message: str, details: str = ""):
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
 class Stopped(Exception):
     pass
 
@@ -31,6 +38,26 @@ def _item_dirs(data: Path) -> list[Path]:
     except OSError:
         return []
     return names
+
+def inventory(data: Path) -> list[Entry]:
+    found: list[Entry] = []
+    for top in _item_dirs(data):
+        for root, _dirs, files in os.walk(top):
+            for name in files:
+                if name.endswith(".part"):
+                    continue
+                path = Path(root) / name
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                rel = path.relative_to(data).as_posix()
+                parts = rel.split("/")
+                kind = parts[0].lower()
+                group = kind if kind == "mtp" or len(parts) < 3 else parts[1].lower()
+                found.append(Entry(rel, size, group))
+    found.sort(key=lambda e: (e.group, e.rel))
+    return found
 
 def groups(entries: list[Entry]) -> list[dict]:
     out: dict[str, int] = {}
@@ -58,6 +85,16 @@ def _same(a: Path, b: Path) -> bool:
 def _inside(child: Path, parent: Path) -> bool:
     c, p = os.path.normcase(os.path.abspath(child)), os.path.normcase(os.path.abspath(parent))
     return c != p and c.startswith(p.rstrip(os.sep) + os.sep)
+
+def _write_test(folder: Path) -> str | None:
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".litor-write-test", dir=folder)
+        os.close(fd)
+        os.remove(name)
+        return None
+    except OSError as e:
+        return f"{errno.errorcode.get(e.errno, e.errno)}: {e.strerror or e}, {e.filename or folder}"
 
 def plan(old: Path, new: Path, *, free=None, write_test: bool = True) -> dict:
     old, new = Path(old), Path(new)
@@ -122,6 +159,42 @@ def _sha256_of(path: Path, stop: Callable[[], bool], tick: Callable[[int], None]
 
 def _disk_full(e: OSError) -> bool:
     return e.errno in (errno.ENOSPC, errno.EDQUOT) or getattr(e, "winerror", None) in (112, 39)
+
+def _copy_verified(src: Path, dst: Path, size: int, stop: Callable[[], bool], tick: Callable[[int], None]) -> None:
+    part = dst.with_name(dst.name + ".part")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha256()
+    try:
+        with open(src, "rb") as fin, open(part, "wb") as fout:
+            while True:
+                if stop():
+                    raise Stopped()
+                block = fin.read(CHUNK)
+                if not block:
+                    break
+                h.update(block)
+                fout.write(block)
+                tick(len(block))
+            fout.flush()
+            os.fsync(fout.fileno())
+        if part.stat().st_size != size:
+            raise MoveError("verify", f"The copy of {src.name} has the wrong size.", f"{part.stat().st_size} != {size}")
+        want = h.hexdigest()
+        pinned = _pinned(src)
+        if pinned and pinned != want:
+            raise MoveError("verify", f"{src.name} does not match its saved checksum, so it was not moved.", f"sha256 {want} != pinned {pinned}")
+        got = _sha256_of(part, stop)
+        if got != want:
+            raise MoveError("verify", f"The copy of {src.name} did not match the original.", f"sha256 {got} != {want}")
+        os.replace(part, dst)
+    except OSError as e:
+        _quiet_remove(part)
+        if _disk_full(e):
+            raise MoveError("disk_full", "The drive ran out of space.", f"{errno.errorcode.get(e.errno, e.errno)}: {e.strerror}, {e.filename or dst}") from e
+        raise MoveError("io", f"Litor could not copy {src.name}.", f"{type(e).__name__}: {e}") from e
+    except BaseException:
+        _quiet_remove(part)
+        raise
 
 def _quiet_remove(path: Path) -> None:
     try:
@@ -220,3 +293,37 @@ def _prune(folder: Path, stop_at: Path) -> None:
             return
         p = p.parent
 
+def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
+    old, new = Path(old), Path(new)
+    st = _read_state(old) or _read_state(new)
+    rels = [r for r in (st.get("files") or []) if isinstance(r, str) and r and ".." not in Path(r).parts and not Path(r).is_absolute()]
+    removed = restored = bytes_removed = 0
+    for rel in rels:
+        src, dst = old / rel, new / rel
+        _quiet_remove(Path(str(dst) + ".part"))
+        if not dst.exists():
+            continue
+        try:
+            size = dst.stat().st_size
+            if src.exists():
+                os.remove(dst)
+                removed += 1
+                bytes_removed += size
+            else:
+                src.parent.mkdir(parents=True, exist_ok=True)
+                if same_drive(old, new):
+                    os.replace(dst, src)
+                else:
+                    _copy_verified(dst, src, size, lambda: False, lambda n: None)
+                    os.remove(dst)
+                restored += 1
+        except OSError as e:
+            raise MoveError("io", f"Litor could not clean up {dst.name}.", f"{type(e).__name__}: {e}") from e
+        _prune(dst.parent, new)
+    for cfg in (configs or []):
+        try:
+            repoint_config(cfg, new, old)
+        except OSError:
+            pass
+    _clear_state(old, new)
+    return {"removed": removed, "restored": restored, "bytes_removed": bytes_removed}

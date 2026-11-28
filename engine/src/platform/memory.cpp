@@ -71,6 +71,8 @@ namespace litor::platform
     {
         LockResult r;
         uint64_t total = 0;
+        for (const auto &g : regions)
+            total += g.second;
         if (total == 0)
         {
             r.note = "nothing to lock";
@@ -96,6 +98,23 @@ namespace litor::platform
             return r;
         }
         const uint64_t chunk = 1ull << 30;
+        for (const auto &g : regions)
+        {
+            uint8_t *base = (uint8_t *)g.first;
+            for (uint64_t off = 0; off < g.second; off += chunk)
+            {
+                const uint64_t n = g.second - off < chunk ? g.second - off : chunk;
+                if (!VirtualLock(base + off, (SIZE_T)n))
+                {
+                    r.note = "VirtualLock stopped after " + std::to_string((unsigned long long)(r.locked_bytes >> 20)) +
+                             " of " + std::to_string((unsigned long long)(total >> 20)) + " MiB (error " +
+                             std::to_string(GetLastError()) + ")";
+                    r.ok = r.locked_bytes > 0;
+                    return r;
+                }
+                r.locked_bytes += n;
+            }
+        }
         r.ok = true;
         r.note = "locked " + std::to_string((unsigned long long)(total >> 20)) + " MiB in " +
                  std::to_string(regions.size()) + " regions via working-set minimum + VirtualLock";
@@ -122,6 +141,7 @@ namespace litor::platform
             return false;
         }
         using CreateFactory = HRESULT(WINAPI *)(REFIID, void **);
+        const auto create = (CreateFactory)(void *)GetProcAddress(dxgi, "CreateDXGIFactory1");
         IDXGIFactory1 *factory = nullptr;
         if (create == nullptr || FAILED(create(__uuidof(IDXGIFactory1), (void **)&factory)) || factory == nullptr)
         {
@@ -198,6 +218,18 @@ namespace litor::platform
     LockResult lock_resident_ranges(const std::vector<std::pair<void *, uint64_t>> &regions)
     {
         LockResult r;
+        for (const auto &g : regions)
+        {
+            if (g.first == nullptr || g.second == 0)
+                continue;
+            if (mlock(g.first, g.second) != 0)
+            {
+                r.note = "mlock failed (raise ulimit -l)";
+                r.ok = r.locked_bytes > 0;
+                return r;
+            }
+            r.locked_bytes += g.second;
+        }
         r.ok = r.locked_bytes > 0;
         r.note = r.ok ? "mlock of " + std::to_string(regions.size()) + " regions" : "nothing to lock";
         return r;

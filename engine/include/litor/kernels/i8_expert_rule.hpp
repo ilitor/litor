@@ -70,6 +70,17 @@ namespace litor::kernels
         return state == 1 ? tile >= 2 && tile <= 4 : tile == 2;
     }
 
+    inline int i8_tile_two_blocks(int tm, std::size_t bytes2, std::size_t bytes3, std::size_t bytes4, std::size_t smem_sm, std::size_t reserved)
+    {
+        int t = tm >= 4 ? 4 : tm <= 2 ? 2
+                                      : 3;
+        auto fits = [&](int k)
+        { const std::size_t b = (k == 2 ? bytes2 : k == 3 ? bytes3 : bytes4) + reserved; return 2 * b <= smem_sm; };
+        while (t > 2 && !fits(t))
+            --t;
+        return t;
+    }
+
     inline constexpr int64_t kI8hMinAvg = 160;
 
     inline int i8_tile_volta(int two_block_tile, int64_t avg, bool h_ok) { return h_ok && avg >= kI8hMinAvg ? 5 : two_block_tile; }

@@ -9,6 +9,8 @@ import struct
 import subprocess
 import sys
 import threading
+HISTORY = 60
+
 PCIE_KB_S_MAX = 150 << 20
 
 SYSFS = "/sys"
@@ -471,6 +473,85 @@ class _ZesPciStats(ctypes.Structure):
     _fields_ = [("timestamp", ctypes.c_uint64), ("replayCounter", ctypes.c_uint64), ("packetCounter", ctypes.c_uint64),
                 ("rxCounter", ctypes.c_uint64), ("txCounter", ctypes.c_uint64), ("speed", _ZesPciSpeed)]
 
+class _Zes:
+
+    STYPE_PCI_PROPERTIES, STYPE_MEM_STATE = 0x2, 0x1E
+
+    def __init__(self, pci, lib=None):
+        self.lib, self.mems, self.dev = None, [], None
+        try:
+            self.lib = lib or ctypes.CDLL("libze_loader.so.1")
+            if self.lib.zesInit(ctypes.c_uint32(0)) != 0:
+                return
+            n = ctypes.c_uint32(0)
+            if self.lib.zesDriverGet(ctypes.byref(n), None) != 0 or n.value == 0:
+                return
+            drivers = (ctypes.c_void_p * n.value)()
+            self.lib.zesDriverGet(ctypes.byref(n), drivers)
+            for drv in drivers:
+                m = ctypes.c_uint32(0)
+                if self.lib.zesDeviceGet(ctypes.c_void_p(drv), ctypes.byref(m), None) != 0:
+                    continue
+                devs = (ctypes.c_void_p * m.value)()
+                self.lib.zesDeviceGet(ctypes.c_void_p(drv), ctypes.byref(m), devs)
+                for dev in devs:
+                    props = _ZesPciProps(stype=self.STYPE_PCI_PROPERTIES)
+                    if self.lib.zesDevicePciGetProperties(ctypes.c_void_p(dev), ctypes.byref(props)) != 0:
+                        continue
+                    a = props.address
+                    if f"{a.domain:04x}:{a.bus:02x}:{a.device:02x}.{a.function:x}" != pci:
+                        continue
+                    self.dev = ctypes.c_void_p(dev)
+                    k = ctypes.c_uint32(0)
+                    if self.lib.zesDeviceEnumMemoryModules(ctypes.c_void_p(dev), ctypes.byref(k), None) != 0:
+                        continue
+                    mods = (ctypes.c_void_p * k.value)()
+                    self.lib.zesDeviceEnumMemoryModules(ctypes.c_void_p(dev), ctypes.byref(k), mods)
+                    self.mems = list(mods)
+        except (OSError, AttributeError, TypeError):
+            self.mems = []
+
+    def read(self):
+        free = total = 0
+        if self.lib is None or not self.mems:
+            return None, None
+        for mod in self.mems:
+            st = _ZesMemState(stype=self.STYPE_MEM_STATE)
+            try:
+                if self.lib.zesMemoryGetState(ctypes.c_void_p(mod), ctypes.byref(st)) != 0:
+                    return None, None
+            except (OSError, AttributeError, TypeError):
+                return None, None
+            free += st.free
+            total += st.size
+        return (total - free, total) if total else (None, None)
+
+    def integrated(self):
+        if self.lib is None or self.dev is None:
+            return None
+        buf = ctypes.create_string_buffer(4096)
+        ctypes.c_uint32.from_buffer(buf, 0).value = 0x1
+        ctypes.c_uint32.from_buffer(buf, 16).value = 0x3
+        try:
+            if self.lib.zesDeviceGetProperties(self.dev, buf) != 0:
+                return None
+        except (OSError, AttributeError, TypeError):
+            return None
+        if ctypes.c_uint32.from_buffer(buf, 36).value != 0x8086:
+            return None
+        return bool(ctypes.c_uint32.from_buffer(buf, 44).value & 0x1)
+
+    def pci_stats(self):
+        if self.lib is None or self.dev is None:
+            return None
+        st = _ZesPciStats()
+        try:
+            if self.lib.zesDevicePciGetStats(self.dev, ctypes.byref(st)) != 0:
+                return None
+        except (OSError, AttributeError, TypeError):
+            return None
+        return st.rxCounter, st.txCounter, st.timestamp
+
 def gpu_reader(index=0, amd=False):
     if amd:
         return _Amd(index)
@@ -494,6 +575,49 @@ def monitor_reader(index=0, amd=False):
     return g
 
 _DISPLAY_CLASS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+def windows_display_adapters(vendor=None) -> list:
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS)
+    except OSError:
+        return []
+    out = []
+    i = 0
+    while True:
+        try:
+            sub = winreg.EnumKey(root, i)
+        except OSError:
+            break
+        i += 1
+        if not sub.isdigit():
+            continue
+        try:
+            k = winreg.OpenKey(root, sub)
+        except OSError:
+            continue
+
+        def val(name, k=k):
+            try:
+                return winreg.QueryValueEx(k, name)[0]
+            except OSError:
+                return None
+        name = val("DriverDesc")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        mem = val("HardwareInformation.qwMemorySize")
+        if mem is None:
+            mem = val("HardwareInformation.MemorySize")
+        if isinstance(mem, (bytes, bytearray)):
+            mem = int.from_bytes(bytes(mem[:8]), "little") if mem else None
+        out.append({"name": name.strip(), "provider": str(val("ProviderName") or ""), "driver": val("DriverVersion"),
+                    "vram_bytes": mem if isinstance(mem, int) and mem > 0 else None})
+    if vendor:
+        keys = {"amd": ("advanced micro devices", "amd", "radeon"), "nvidia": ("nvidia",), "intel": ("intel",)}[vendor]
+        out = [a for a in out if any(s in (a["provider"] + " " + a["name"]).lower() for s in keys)]
+    return out
 
 _DX_ADAPTERS = r"SOFTWARE\Microsoft\DirectX"
 
@@ -648,4 +772,20 @@ class _CpuRamFallback:
             return None, None
 
 PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
+
+def pcie_bottleneck(reads) -> dict | None:
+    best = None
+    for index, r in reads:
+        gen = r.get("pcie_gen_max") if r.get("pcie_gen_max") is not None else r.get("pcie_gen")
+        width = r.get("pcie_width")
+        if gen not in PCIE_LANE_GBS or not isinstance(width, (int, float)) or width <= 0:
+            continue
+        rate = PCIE_LANE_GBS[gen] * width
+        if best is None or rate < best[0]:
+            best = (rate, index, r)
+    if best is None:
+        return None
+    _, index, r = best
+    return {"card": index, "gen": r.get("pcie_gen"), "gen_max": r.get("pcie_gen_max"), "width": r.get("pcie_width"),
+            "width_max": r.get("pcie_width_max")}
 

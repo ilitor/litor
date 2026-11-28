@@ -119,6 +119,8 @@ namespace litor::core
     {
         if (!done_)
             return false;
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         for (;;)
         {
             const cudaError_t q = cudaEventQuery(done_);
@@ -159,6 +161,12 @@ namespace litor::core
         graphs_.emplace(k, std::move(g));
         ++captures_;
         return true;
+    }
+
+    const CapturedGraph *GraphRegistry::find(LayerType type, int n_tokens) const
+    {
+        const auto it = graphs_.find(Key{(int)type, n_tokens});
+        return it == graphs_.end() ? nullptr : &it->second;
     }
 
     bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::string &err) const

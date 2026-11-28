@@ -3,7 +3,11 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
+
+MTP_FETCH_GB = 5.2
+MMPROJ_GB = 0.9
 
 def _windows(windows: bool | None) -> bool:
     return os.name == "nt" if windows is None else windows
@@ -155,6 +159,30 @@ def _flag_value(args: list[str], flag: str) -> str | None:
     return args[i + 1] if i + 1 < len(args) else None
 
 @dataclass
+class Footprint:
+
+    config: Path | None = None
+    weights: list[Path] = field(default_factory=list)
+    pack: Path | None = None
+    mtp: Path | None = None
+    mmproj: Path | None = None
+    pictures_wanted: bool = False
+    data_dir: Path | None = None
+
+    def missing(self) -> list["Missing"]:
+        out: list[Missing] = []
+        gone = [p for p in self.weights if not p.exists()]
+        if gone:
+            out.append(Missing("weights", "the model's weights", gone[0], None))
+        if self.pack is not None and not self.pack.exists():
+            out.append(Missing("pack", "the prepared model data", self.pack, 0.0))
+        if self.mtp is not None and not _mtp_ready(self.mtp):
+            out.append(Missing("mtp", "the draft layer (makes answers faster)", self.mtp, MTP_FETCH_GB))
+        if self.pictures_wanted and self.mmproj is not None and not self.mmproj.exists():
+            out.append(Missing("mmproj", "the picture reader", self.mmproj, MMPROJ_GB))
+        return out
+
+@dataclass
 class Missing:
     kind: str
     label: str
@@ -163,6 +191,28 @@ class Missing:
 
 def _mtp_ready(path: Path) -> bool:
     return (path / "experts.bin").exists() or (path.is_file() and path.exists())
+
+def footprint(cfg: dict, config: Path | None = None) -> Footprint:
+    args = [str(a) for a in cfg.get("args") or []]
+    fp = Footprint(config=config)
+    for flag in ("--native", "--model", "--gguf", "--ple-gguf"):
+        v = _flag_value(args, flag)
+        if v and v.lower().endswith(".gguf") and Path(v) not in fp.weights and flag != "--ple-gguf":
+            fp.weights.append(Path(v))
+    if not fp.weights:
+        fp.weights = [Path(a) for a in args if a.lower().endswith(".gguf")][:1]
+    pack = _flag_value(args, "--pack")
+    fp.pack = Path(pack) if pack else None
+    mtp = _flag_value(args, "--mtp")
+    fp.mtp = Path(mtp) if mtp and not mtp.isdigit() else None
+    vision = cfg.get("vision")
+    if isinstance(vision, dict) and vision.get("mmproj"):
+        fp.mmproj = Path(str(vision["mmproj"]))
+        fp.pictures_wanted = True
+    elif "--vision" in args:
+        fp.pictures_wanted = True
+    fp.data_dir = data_dir_of(fp)
+    return fp
 
 def _models_chain(first: Path) -> tuple[Path, list[Path]]:
     chain = [first]
@@ -191,3 +241,102 @@ def data_dir_of(fp: Footprint) -> Path | None:
                 return _models_chain(parent)[0]
     return None
 
+def mtp_layer_in(*folders: "str | os.PathLike[str] | None") -> Path | None:
+    for folder in folders:
+        if not folder:
+            continue
+        try:
+            rt = Path(folder) / "mtp" / "rt"
+            if (rt / "experts.bin").is_file():
+                return rt
+        except OSError:
+            continue
+    return None
+
+def in_hf_cache(path: str | os.PathLike[str], environ=None) -> bool:
+    environ = os.environ if environ is None else environ
+    p = Path(path).expanduser()
+    try:
+        p = p.resolve()
+    except OSError:
+        pass
+    if any(part.lower().startswith("models--") for part in p.parts):
+        return True
+    roots = [environ.get("HF_HUB_CACHE"), environ.get("HUGGINGFACE_HUB_CACHE"), environ.get("HF_HOME"),
+             str(Path("~/.cache/huggingface").expanduser())]
+    for r in roots:
+        if not r:
+            continue
+        try:
+            root = Path(r).expanduser().resolve()
+        except OSError:
+            continue
+        if p == root or root in p.parents:
+            return True
+    try:
+        return p.is_dir() and any(c.name.lower().startswith("models--") for c in p.iterdir())
+    except OSError:
+        return False
+
+def writable_beside(gguf: Path | None) -> Path | None:
+    if gguf is None:
+        return None
+    found = prepared_beside(gguf)["data_dir"]
+    if found is None:
+        return None
+    found = Path(found)
+    if in_hf_cache(found) or in_hf_cache(found / "models"):
+        return None
+    from litor_ctl import folders
+    return None if folders.problem(str(found)) else found
+
+def prepared_beside(gguf: Path, data_dirs: Iterable[str | os.PathLike[str] | None] = ()) -> dict:
+    gguf = Path(gguf)
+    folder = gguf.parent
+    out: dict = {"data_dir": None, "pack": None, "mtp": None, "mmproj": None}
+    for parent in folder.parents:
+        if parent.name.lower() == "models":
+            data, levels = _models_chain(parent)
+            out["data_dir"] = data
+            tag = folder.name.lower() if folder not in levels else ""
+            if tag and (data / "packs" / tag).is_dir():
+                out["pack"] = data / "packs" / tag
+            if (data / "mtp" / "rt" / "experts.bin").is_file():
+                out["mtp"] = data / "mtp" / "rt"
+
+            for cand in [c for level in levels for c in sorted(level.glob("mmproj*.gguf"))] + sorted(folder.glob("mmproj*.gguf")):
+                out["mmproj"] = cand
+                break
+            break
+    others = [Path(d) for d in data_dirs if d]
+    if out["mtp"] is None:
+        out["mtp"] = mtp_layer_in(*others)
+    if out["pack"] is None and folder.name:
+        tag = folder.name.lower()
+        for d in others:
+            try:
+                if (d / "packs" / tag).is_dir():
+                    out["pack"] = d / "packs" / tag
+                    break
+            except OSError:
+                continue
+    if out["mmproj"] is None:
+        for d in others:
+            try:
+                found = next(iter(sorted(p for sub in ("models", "Models") for p in (d / sub).glob("mmproj*.gguf"))), None)
+            except OSError:
+                found = None
+            if found is not None:
+                out["mmproj"] = found
+                break
+    return out
+
+def run_config_for(gguf: Path, install_places: list[Place]) -> Path | None:
+    want = os.path.normcase(str(Path(gguf)))
+    for place in install_places:
+        for cfg_path in config_files(place.path):
+            data = _read_json(cfg_path)
+            args = [str(a) for a in data.get("args") or []]
+            if any(os.path.normcase(a) == want for a in args if a.lower().endswith(".gguf")):
+                return cfg_path
+    return None

@@ -14,6 +14,7 @@ import tempfile
 import threading
 import uuid
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -23,6 +24,9 @@ from litor_ctl import atomic as _atomic_mod
 STATE_DIR = ".updates"
 STAGE_DIR = ".s"
 SKEW_FREE_BYTES = 1.15
+
+def megabytes(n) -> int:
+    return max(1, int((n or 0) / 1_000_000 + 0.5))
 
 class UpdateError(RuntimeError):
 
@@ -113,6 +117,45 @@ def update_lock(root: Path):
             pass
         handle.close()
 
+class State:
+
+    def __init__(self, root: Path):
+        self.path = updates_dir(root) / "state.json"
+        self.data = self._read()
+
+    def _read(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def section(self, name: str) -> dict:
+        value = self.data.get(name)
+        if not isinstance(value, dict):
+            value = self.data[name] = {}
+        return value
+
+    def history(self, entry: dict) -> None:
+        log = self.data.setdefault("history", [])
+        log.append(entry)
+        del log[:-30]
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.data["schema_version"] = 1
+        descriptor, temp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=self.path.parent)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump(self.data, stream, indent=1, sort_keys=True)
+                stream.write("\n")
+            _atomic_mod.replace(temp, self.path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+
 def _amd_card_names() -> list[str]:
     if os.name != "nt":
         return []
@@ -171,11 +214,35 @@ def _archive_size(archive: Path, fmt: str) -> int:
     with tarfile.open(archive, mode) as tar:
         return sum(m.size for m in tar.getmembers() if m.isfile())
 
+def _free_space_check(root: Path, need: int, ctx: "Context | None" = None, sha256: str = "", component: str = "") -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(root).free
+    have = 0
+    if ctx is not None and sha256:
+        try:
+            have = (updates_dir(ctx.components) / "partial" / f"{sha256[:16]}.part").stat().st_size
+        except OSError:
+            have = 0
+    real = max(need - have, 0)
+    drive = root.anchor or str(root)
+    if free < real:
+        raise UpdateError(f"not enough free space on {drive}: {free // (1 << 20)} MiB free, {real // (1 << 20)} MiB needed. "
+                          f"Free up some space on {drive} and run the update again", 6)
+    if free < real * SKEW_FREE_BYTES and ctx is not None:
+        ctx.say("warn", f"Little free space on {drive}: {free // (1 << 20)} MiB free for about {real // (1 << 20)} MiB. "
+                        "The update goes on and should fit; free up space if it stops.", component=component or "update")
+
 def folder_name(pkg: feedmod.EnginePackage) -> str:
     return f"{pkg.version}-{pkg.platform}-{pkg.backend}" + (f"-{pkg.variant}" if pkg.variant else "")
 
 def _manifest_sha(folder: Path) -> str:
     return transfer.sha256_file(folder / ec.MANIFEST)
+
+def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
+    try:
+        return ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None
+    except ec.EngineMissing as exc:
+        return None, str(exc)
 
 def _engine_view(component: ec.EngineComponent | None) -> dict | None:
     if component is None:
@@ -195,6 +262,84 @@ def installed_gpu_makes(root: Path, platform: str | None) -> set[str]:
     except OSError:
         return set()
     return {item.backend for item in found if item.platform == platform and item.backend in GPU_MAKES}
+
+def make_guard(ctx: Context) -> str | None:
+    hw = ctx.hardware
+    want = hw.get("backend")
+    if want not in GPU_MAKES or hw.get("backend_source") in ("environment", "requested", "installed engine", "saved choice"):
+        return None
+    have = installed_gpu_makes(ctx.components, hw.get("platform"))
+    if not have or want in have:
+        return None
+    here = set(hw.get("makes") or [])
+    keep = [make for make in GPU_MAKES if make in have and make in here]
+    if keep:
+        ctx.hardware = {**detect_hardware({**ctx.environ, ec.ENV_BACKEND: keep[0]}), "backend_source": "installed engine"}
+        return None
+    mine = " and ".join(ec.MAKE_NAMES[m] for m in GPU_MAKES if m in have)
+    return (f"The engine installed here is for {mine} cards, but this update would give your PC {ec.MAKE_NAMES[want]} one. "
+            f"Nothing was changed. If you really changed your graphics card, download the {ec.MAKE_NAMES[want]} version "
+            f"from {ec.RELEASES_URL}.")
+
+def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict, feedmod.EnginePackage | None]:
+    refusal = make_guard(ctx)
+    if refusal:
+        installed, _ = installed_engine(ctx.components, {**ctx.hardware, "backend": next(iter(sorted(installed_gpu_makes(ctx.components, ctx.hardware.get("platform")))), None)})
+        return {"installed": _engine_view(installed), "offered": None, "reasons": [refusal], "status": "wrong-make", "note": refusal,
+                "download_bytes": 0, "previous": state.section("engine").get("previous"), "pinned": state.section("engine").get("pinned"),
+                "problem": None}, None
+    installed, missing_reason = installed_engine(ctx.components, ctx.hardware)
+    sticky = {**ctx.hardware, "installed_variant": installed.variant if installed is not None and installed.backend in ("hip", "cuda") else ""}
+    offered, reasons = feedmod.select_engine([p for p in feed.engine], sticky)
+    section = state.section("engine")
+    report = {"installed": _engine_view(installed), "offered": offered.to_dict() if offered else None,
+              "reasons": reasons, "status": "none-for-this-pc", "download_bytes": 0,
+              "previous": section.get("previous"), "pinned": section.get("pinned"),
+              "problem": missing_reason if installed is None and missing_reason and "holds no engine" not in missing_reason else None}
+    if offered is None:
+        if not feed.engine:
+            report["status"] = "not-in-feed"
+        else:
+            hip = [p for p in feed.engine if p.backend == "hip" and p.platform == ctx.hardware.get("platform")]
+            if hip and ctx.hardware.get("backend") == "hip" and ctx.hardware.get("gfx") and not any(
+                    feedmod.engine_fit_reasons(p, ctx.hardware) == [] for p in hip):
+
+                report["note"] = ec.arch_notice(tuple(sorted({a for p in hip for a in p.archs if a.startswith("gfx")})), ctx.hardware["gfx"])
+        return report, None
+    report["download_bytes"] = offered.size
+    if installed is None:
+        report["status"] = "install"
+        return report, offered
+    have, want = feedmod.version_key(installed.version), feedmod.version_key(offered.version)
+    if want < have:
+        report["status"] = "current"
+        report["note"] = f"the feed offers {offered.version}, older than the installed {installed.version}; an update never downgrades"
+    elif want == have:
+        report["status"] = "current"
+    else:
+        report["status"] = "available"
+
+    local = installed_copy(ctx.components, offered)
+    if report["status"] == "available" and local:
+        report["installed_locally"] = local
+        report["download_bytes"] = 0
+        if offered.version in (section.get("failed_unproven") or {}) and not ctx.force:
+
+            report["status"] = "failed-before"
+            report["note"] = (f"{offered.version} could not start your model after the last update, so the previous engine is in use; "
+                              "run `litor update --force` to use it again")
+        return report, offered
+    bad = (section.get("failed") or {}).get(offered.version)
+    if bad and _failed_mark_is_old(bad, ctx):
+        bad = None
+    if bad and _failed_by_an_older_control(bad):
+        bad = None
+    if report["status"] == "available" and not ctx.force:
+        if bad and bad.get("manifest_sha256") == offered.manifest_sha256:
+            report["status"] = "failed-before"
+            report["note"] = (f"{offered.version} failed its test start on {bad.get('at', 'an earlier try')} ({bad.get('reason')}); "
+                              "run `litor update --force` to try it again")
+    return report, offered
 
 HOST_DEAD_WORDS = "runtime control is unavailable"
 
@@ -237,6 +382,49 @@ def new_stage(root: Path, prefix: str = "") -> Path:
         if not stage.exists():
             return stage
 
+def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, archive: Path, *, component_id: str = ec.COMPONENT_ID) -> tuple[Path, ec.EngineComponent]:
+    stage_root = new_stage(ctx.components)
+    folder = stage_root / "engine" / folder_name(pkg)
+    ctx.say("verify", f"Unpacking {pkg.label}", component="engine")
+    longpath.long_path(folder.parent).mkdir(parents=True, exist_ok=True)
+    try:
+        extract(archive, folder, pkg.format, pkg.installed_bytes)
+        manifest = folder / ec.MANIFEST
+        if not manifest.is_file():
+            raise UpdateError(f"the package has no {ec.MANIFEST}", 5)
+        if transfer.sha256_file(manifest) != pkg.manifest_sha256:
+            raise UpdateError("the package's manifest is not the one the signed feed names; not installed", 5)
+        try:
+            component = ec.read_manifest(folder, component_id)
+        except ec.ComponentProblem as exc:
+            raise UpdateError(f"the package manifest is invalid: {exc}", 5) from None
+        mismatches = [name for name, a, b in (
+            ("version", component.version, pkg.version), ("platform", component.platform, pkg.platform), ("shape", component.shape, pkg.shape),
+            ("backend", component.backend, pkg.backend), ("variant", component.variant, pkg.variant),
+            ("build_id", component.build_id, pkg.build_id), ("archs", set(component.archs), set(pkg.archs)),
+            ("min_driver", component.min_driver, pkg.min_driver), ("min_runtime", component.min_runtime, pkg.min_runtime))
+            if a != b]
+        if mismatches:
+            raise UpdateError(f"the package says something different from the signed feed ({', '.join(mismatches)}); not installed", 5)
+        ctx.say("verify", "Checking the package signature and every file", component="engine")
+        outer = ec._verifier
+        signing.install_component_verifier(ctx.trusted)
+        try:
+            ec.verify_signature(component, {**ctx.environ, ec.ENV_REQUIRE_SIGNED: "1"})
+            ec.verify(component, full=True)
+        except ec.ComponentProblem as exc:
+            raise UpdateError(f"the package failed its check: {exc}", 5) from None
+        finally:
+            ec.register_signature_verifier(outer)
+        why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
+        if why:
+            raise UpdateError("; ".join(why), 5)
+        _warn_if_deep(ctx, ctx.components / "engine" / folder_name(pkg), max((len(rel) for rel, _, _ in component.files), default=0) + 1)
+        return stage_root, component
+    except BaseException:
+        shutil.rmtree(longpath.long_path(stage_root), ignore_errors=True)
+        raise
+
 def discover_run_config(environ=None) -> Path | None:
     from litor_ctl import models, profiles, retired
     try:
@@ -271,6 +459,21 @@ def _patched_environ(values: dict):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+def _keep_text(ctx: "Context | None", component: ec.EngineComponent, text: str) -> Path | None:
+    if ctx is None:
+        return None
+    try:
+        target = updates_dir(ctx.components) / "logs"
+        target.mkdir(parents=True, exist_ok=True)
+        path = target / f"test-start-{component.version}.log"
+        path.write_bytes(text.encode("utf-8", errors="replace")[-65536:])
+        logs = sorted(target.glob("test-start-*.log"), key=lambda p: p.stat().st_mtime)
+        for old in logs[:-5]:
+            old.unlink(missing_ok=True)
+        return path
+    except OSError:
+        return None
 
 def hip_test_cards(component: ec.EngineComponent, env: dict, timeout: float = 60) -> tuple[str | None, list[dict]]:
     if not str(getattr(component, "backend", "") or "").startswith("hip") or env.get("HIP_VISIBLE_DEVICES") or env.get("ROCR_VISIBLE_DEVICES"):
@@ -322,6 +525,19 @@ def _log_tail(sandbox: Path, component: ec.EngineComponent) -> str:
 
     return " | " + " ".join(lines)[-1000:] if lines else ""
 
+def _keep_log(sandbox: Path, component: ec.EngineComponent, ctx: Context) -> None:
+    log = sandbox / "engine.log"
+    try:
+        data = log.read_bytes()[-65536:]
+        target = updates_dir(ctx.components) / "logs"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / f"test-start-{component.version}.log").write_bytes(data)
+        logs = sorted(target.glob("test-start-*.log"), key=lambda p: p.stat().st_mtime)
+        for old in logs[:-5]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
 _RECORD_LIMIT = 65536
 _RECORDS_KEPT = 3
 
@@ -336,6 +552,14 @@ def _scrub(value, key: str = ""):
     if isinstance(value, str) and ("token" in low or "secret" in low or low.endswith("_key")):
         return value[:8] + "...(rest removed)"
     return value
+
+def _warn_if_deep(ctx: Context, folder: Path, longest_inside: int) -> None:
+    if getattr(ctx, "_deep_warned", False):
+        return
+    words = longpath.warning_for(folder, longest_inside)
+    if words and not longpath.plain_long_paths_work(ctx.components):
+        ctx._deep_warned = True
+        ctx.say("warn", words, component="engine")
 
 TEST_CONTEXT = 4096
 _TEST_DROP_WITH_VALUE = ("--kv-resident", "--vision-tokens")
@@ -447,6 +671,145 @@ def prune_engines(root: Path, keep: set[str]) -> list[str]:
                 pass
     return removed
 
+def update_engine(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
+    decision, pkg = _choose_engine(feed, ctx, state)
+    status = decision["status"]
+    result = {"component": "engine", "status": status, "installed_before": decision["installed"], "changed": False}
+    if status not in ("install", "available") and not (ctx.force and status in ("failed-before", "skipped")):
+        result["note"] = decision.get("note") or {"current": "The engine is up to date.",
+                                                   "none-for-this-pc": "The feed has no engine package for this PC.",
+                                                   "not-in-feed": "The feed lists no engines."}.get(status, status)
+        if status == "none-for-this-pc":
+            result["reasons"] = decision["reasons"]
+        return result
+    root = ctx.components
+    local = decision.get("installed_locally")
+    if local:
+        return _switch_to_installed(ctx, state, local, result)
+    have_makes = installed_gpu_makes(root, pkg.platform)
+    if pkg.backend in GPU_MAKES and have_makes and pkg.backend not in have_makes and ctx.hardware.get("backend_source") not in ("environment", "requested", "saved choice"):
+        raise UpdateError(f"the {pkg.label} engine is for another make of graphics card than the installed one; nothing was staged", 5)
+    _warn_if_deep(ctx, ec.engine_dir(root) / folder_name(pkg), longpath.LONGEST_IN_PACKAGE.get(pkg.backend, longpath.LONGEST_IN_PACKAGE_DEFAULT) + 1)
+    _free_space_check(root, pkg.size + pkg.installed_bytes, ctx, pkg.sha256, "engine")
+    archive = _download(ctx, "engine", pkg.url, pkg.size, pkg.sha256, f"engine {pkg.label}", feed)
+
+    idle_gate(ctx)
+    try:
+        stage_root, staged = stage_engine(ctx, feed, pkg, archive)
+    except UpdateError as exc:
+        if exc.exit_code == 5:
+            archive.unlink(missing_ok=True)
+        raise
+    return _finish_engine_install(ctx, state, pkg, stage_root, staged, archive, result, delete_archive=True)
+
+def _switch_to_installed(ctx: Context, state: State, folder: str, result: dict) -> dict:
+    from litor_ctl import engine_library
+    idle_gate(ctx)
+    ctx.say("switch", "This engine is already on this computer; switching to it", component="engine")
+    out = engine_library.use_qwen_unlocked(ctx, state, folder)
+    chosen, _ = installed_engine(ctx.components, ctx.hardware)
+    section = state.section("engine")
+    if chosen is not None and chosen.version in (section.get("failed_unproven") or {}) and section.get("previous"):
+
+        section["unproven"] = {"version": chosen.version, "folder": chosen.root.name, "previous": section["previous"],
+                               "at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat()}
+    result.update({"changed": out.get("changed", False), "status": "updated" if out.get("changed") else "current", "installed_after": _engine_view(chosen),
+                   "previous": state.section("engine").get("previous"), "removed": [], "presets_marked": bool(out.get("presets_marked")), "from_disk": True})
+    state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-engine", "from": (result.get("installed_before") or {}).get("version"),
+                   "to": chosen.version if chosen else None, "ok": True, "detail": "already installed"})
+    state.save()
+    ctx.say("done", f"Engine {chosen.version if chosen else ''} is in use from the next start", component="engine")
+    return result
+
+def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackage, stage_root: Path, staged: ec.EngineComponent,
+                           archive: Path, result: dict, *, delete_archive: bool) -> dict:
+    root = ctx.components
+    before_installed, _ = installed_engine(root, ctx.hardware)
+    before_identity = preset_marks.identity_of(before_installed, _manifest_sha(before_installed.root)) if before_installed else None
+    try:
+        ctx.say("test", f"Test-starting engine {pkg.label} before switching to it", component="engine")
+        runner = ctx.test_start or default_test_start
+        try:
+            smoke = runner(stage_root, staged, ctx)
+        except TestStartFailed as exc:
+            try:
+                own = [s for s in ctx.serving() if str(s.get("profile", "")).startswith("launch-")]
+            except Exception:
+                own = []
+            if own:
+                raise Busy(own) from None
+            section = state.section("engine")
+            at = (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat()
+            if not exc.busy:
+                section.setdefault("failed", {})[pkg.version] = {
+                    "manifest_sha256": pkg.manifest_sha256, "reason": exc.reason[:300], "at": at, "control": ec.runtime_version()}
+            state.history({"at": at, "action": "update-engine", "to": pkg.version,
+                           "from": before_installed.version if before_installed else None, "ok": False,
+                           "detail": f"test start failed: {exc.reason[:200]}"})
+            state.save()
+            raise
+
+        idle_gate(ctx)
+        name = folder_name(pkg)
+        live = ec.engine_dir(root)
+        live.mkdir(parents=True, exist_ok=True)
+        final = live / name
+        staged_folder = stage_root / "engine" / name
+        if final.exists():
+            if (final / ec.MANIFEST).is_file() and _manifest_sha(final) == pkg.manifest_sha256:
+                shutil.rmtree(longpath.long_path(staged_folder), ignore_errors=True)
+            else:
+                final = live / f"{name}-{pkg.manifest_sha256[:8]}"
+                _move_dir(staged_folder, final)
+        else:
+            _move_dir(staged_folder, final)
+        ctx.say("switch", f"Switching to engine {pkg.label}", component="engine")
+        section = state.section("engine")
+        old_pin = section.pop("pinned", None)
+        state.save()
+        try:
+            chosen = ec.resolve(root, backend=ctx.hardware.get("backend"), full=True, runtime=ctx.hardware.get("runtime"))
+            if chosen.root.name != final.name:
+                raise ec.EngineMissing(f"a start would pick {chosen.root.name}, not {final.name}", root)
+        except ec.EngineMissing as exc:
+            if old_pin:
+                section["pinned"] = old_pin
+                state.save()
+
+            shutil.rmtree(longpath.long_path(live / ".rejected"), ignore_errors=True)
+            (live / ".rejected").mkdir(parents=True, exist_ok=True)
+            if final.exists():
+                _move_dir(final, live / ".rejected" / final.name)
+            raise UpdateError(f"the new engine was not accepted after the switch ({exc}); the previous engine is unchanged", 6) from None
+        previous = before_installed.root.name if before_installed and before_installed.root.name != final.name else section.get("previous")
+        section["previous"] = previous
+        section["active"] = final.name
+        section.get("failed", {}).pop(pkg.version, None)
+        if smoke.get("mode") == LOW_MEMORY_MODE and previous:
+            section["unproven"] = {"version": pkg.version, "folder": final.name, "previous": previous,
+                                   "at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat()}
+        else:
+            section.pop("unproven", None)
+            if smoke.get("mode") == "full":
+                (section.get("failed_unproven") or {}).pop(pkg.version, None)
+        skipped = [v for v in section.get("skipped", []) if v != pkg.version]
+        section["skipped"] = skipped
+        after_identity = preset_marks.identity_of(chosen, pkg.manifest_sha256)
+        mark = preset_marks.mark_engine_changed(before_identity, after_identity, base=ctx.state_base)
+        removed: list[str] = []
+        state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-engine",
+                       "from": before_installed.version if before_installed else None, "to": pkg.version, "ok": True,
+                       "detail": smoke.get("mode")})
+        state.save()
+        if delete_archive:
+            archive.unlink(missing_ok=True)
+        result.update({"changed": True, "status": "updated", "installed_after": _engine_view(chosen), "test_start": smoke,
+                       "previous": previous, "removed": removed, "presets_marked": bool(mark)})
+        ctx.say("done", f"Engine {pkg.version} is installed and will be used on the next start", component="engine")
+        return result
+    finally:
+        shutil.rmtree(longpath.long_path(stage_root), ignore_errors=True)
+
 def _archive_format(archive: Path) -> str:
     name = archive.name.lower()
     for suffix, fmt in ((".tar.gz", "tar.gz"), (".tgz", "tar.gz"), (".tar.xz", "tar.xz"), (".zip", "zip")):
@@ -454,8 +817,102 @@ def _archive_format(archive: Path) -> str:
             return fmt
     raise UpdateError("this is not a Litor engine package (it should be a .tar.gz or .zip file from the release page)", 5)
 
+def switch_engine(ctx: Context, state: State, name: str, target: ec.EngineComponent, *, unpin_if_automatic: bool = False,
+                  what: str = "engine") -> dict:
+    section = state.section("engine")
+    section.pop("unproven", None)
+    current, _ = installed_engine(ctx.components, ctx.hardware)
+    leaving = current.root.name if current else None
+    before_identity = preset_marks.identity_of(current, _manifest_sha(current.root)) if current else None
+    old_pin = section.get("pinned")
+    automatic = False
+    if unpin_if_automatic:
+        section.pop("pinned", None)
+        state.save()
+        try:
+            picked = ec.resolve(ctx.components, backend=ctx.hardware.get("backend"), full=True, runtime=ctx.hardware.get("runtime"))
+            automatic = picked.root.name == name
+        except ec.EngineMissing:
+            automatic = False
+    if not automatic:
+        section["pinned"] = name
+    state.save()
+    try:
+        chosen = ec.resolve(ctx.components, backend=ctx.hardware.get("backend"), full=True, runtime=ctx.hardware.get("runtime"))
+        if chosen.root.name != name:
+            raise ec.EngineMissing(f"a start would pick {chosen.root.name}", ctx.components)
+    except ec.EngineMissing as exc:
+        if old_pin:
+            section["pinned"] = old_pin
+        else:
+            section.pop("pinned", None)
+        state.save()
+        raise UpdateError(f"the {what} does not fit this PC any more: {exc}", 5) from None
+    forward = bool(current) and feedmod.version_key(target.version) > feedmod.version_key(current.version)
+    if forward:
+
+        section["skipped"] = [v for v in section.get("skipped", []) if v != target.version]
+    elif current and current.version != target.version:
+        skip = section.setdefault("skipped", [])
+        if current.version not in skip:
+            skip.append(current.version)
+    section["previous"] = leaving
+    section["active"] = name
+    mark = preset_marks.mark_engine_changed(before_identity, preset_marks.identity_of(chosen, _manifest_sha(chosen.root)), base=ctx.state_base)
+    state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "rollback-engine" if what != "engine" else "use-engine",
+                   "from": current.version if current else None, "to": target.version, "ok": True})
+    state.save()
+    return {"component": "engine", "status": "rolled-forward" if forward else "rolled-back", "from": current.version if current else None,
+            "to": target.version, "folder": name, "presets_marked": bool(mark), "automatic": automatic}
+
+def rollback_engine(ctx: Context) -> dict:
+    with update_lock(ctx.components):
+        state = State(ctx.components)
+        section = state.section("engine")
+        previous = section.get("previous")
+        if not previous:
+            raise UpdateError("there is no previous engine to return to (the last update kept none, or none has happened)", 2)
+        folder = ec.engine_dir(ctx.components) / previous
+        wait_until_idle(ctx.serving, wait=ctx.wait, emit=ctx.emit, cancel=ctx.cancel, poll=ctx.poll)
+        try:
+            target = ec.read_manifest(folder)
+            signing.ensure_component_verifier()
+            ec.verify(target, full=True)
+        except (ec.ComponentProblem, OSError) as exc:
+            raise UpdateError(f"the previous engine ({previous}) can no longer be used: {exc}", 5) from None
+        current, _ = installed_engine(ctx.components, ctx.hardware)
+        if current is not None and current.root.name == previous:
+
+            raise UpdateError(f"the engine is already the previous one ({current.version}); there is nothing older to return to. "
+                              "Run `litor update --force` to try the newer version again.", 2)
+        return switch_engine(ctx, state, previous, target, what="previous engine")
+
 FALLBACK_NOTE = ("The new engine {new} could not start your model, so Litor went back to engine {old}. Your settings are unchanged; "
                  "the update will be offered again.")
+
+def unproven_in_use(root: Path | None = None, hardware: dict | None = None) -> dict | None:
+    root = Path(root) if root else ec.components_dir()
+    try:
+        u = State(root).section("engine").get("unproven")
+        if not isinstance(u, dict) or not u.get("folder"):
+            return None
+        current, _ = installed_engine(root, hardware if hardware is not None else detect_hardware())
+        return u if current is not None and current.root.name == u["folder"] else None
+    except Exception:
+        return None
+
+def mark_proven(root: Path | None = None, hardware: dict | None = None) -> bool:
+    root = Path(root) if root else ec.components_dir()
+    if unproven_in_use(root, hardware) is None:
+        return False
+    try:
+        with update_lock(root):
+            state = State(root)
+            state.section("engine").pop("unproven", None)
+            state.save()
+        return True
+    except Exception:
+        return False
 
 def control_dir(root: Path) -> Path:
     return root / "control"
@@ -466,6 +923,21 @@ def active_control(root: Path) -> dict | None:
         return data if isinstance(data, dict) and data.get("version") and data.get("folder") else None
     except (OSError, ValueError):
         return None
+
+def decide_control(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
+    here = ctx.hardware["platform"]
+    pkg = next((p for p in feed.control if p.platform == here), None)
+    installed = (active_control(ctx.components) or {}).get("version") or ec.runtime_version()
+    report = {"installed": installed, "offered": pkg.version if pkg else None, "status": "not-in-feed", "download_bytes": 0}
+    if pkg is None:
+        return report
+    report["download_bytes"] = pkg.size
+    if not installed:
+        report["status"] = "available"
+    else:
+        have, want = feedmod.version_key(installed), feedmod.version_key(pkg.version)
+        report["status"] = "available" if want > have else "current"
+    return report
 
 CONTROL_VERSION_TIMEOUTS = (240, 360)
 
@@ -497,6 +969,54 @@ def _failed_mark_is_old(mark: dict, ctx: Context, hours: float = 24.0) -> bool:
     except (TypeError, ValueError):
         return False
 
+def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
+    decision = decide_control(feed, ctx, state)
+    result = {"component": "control", "status": decision["status"], "changed": False, "installed_before": decision["installed"]}
+    if decision["status"] != "available":
+        return result
+    pkg = next(p for p in feed.control if p.platform == ctx.hardware["platform"])
+    root = ctx.components
+    _free_space_check(root, pkg.size + pkg.installed_bytes, ctx, pkg.sha256, "control")
+    archive = _download(ctx, "control", pkg.url, pkg.size, pkg.sha256, f"Control {pkg.version}", feed)
+    idle_gate(ctx)
+    stage = new_stage(root, "c")
+    try:
+        ctx.say("verify", f"Unpacking Control {pkg.version}", component="control")
+        extract(archive, stage, pkg.format, pkg.installed_bytes, allow_links=pkg.format != "zip")
+        entry = stage / pkg.entry
+        if not entry.is_file():
+            raise UpdateError(f"the Control package has no {pkg.entry}", 5)
+        python = stage / "python" / ("python.exe" if os.name == "nt" else "bin/python3")
+        interpreter = str(python) if python.is_file() else sys.executable
+        ctx.say("test", f"Test-starting Control {pkg.version}", component="control")
+        done = _control_version(interpreter, entry, stage, ctx, pkg.version)
+        if done.returncode != 0 or pkg.version not in done.stdout:
+            raise TestStartFailed(f"Control {pkg.version}", f"--version said {done.stdout.strip()[:120]!r} (exit {done.returncode})")
+        final = control_dir(root) / pkg.version
+        control_dir(root).mkdir(parents=True, exist_ok=True)
+        if final.exists():
+            shutil.rmtree(longpath.long_path(final), ignore_errors=True)
+        _move_dir(stage, final)
+        section = state.section("control")
+        previous = active_control(root)
+        section["previous"] = previous
+        pointer = control_dir(root) / "active.json"
+        temp = pointer.with_suffix(".tmp")
+        temp.write_text(json.dumps({"version": pkg.version, "folder": pkg.version, "sha256": pkg.sha256}), encoding="utf-8")
+        _atomic_mod.replace(temp, pointer)
+        keep = {pkg.version} | ({previous["folder"]} if previous else set())
+        for entry_dir in control_dir(root).iterdir():
+            if entry_dir.is_dir() and entry_dir.name not in keep and not folder_use.in_use(entry_dir):
+                shutil.rmtree(longpath.long_path(entry_dir), ignore_errors=True)
+        state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-control",
+                       "from": decision["installed"], "to": pkg.version, "ok": True})
+        archive.unlink(missing_ok=True)
+        result.update({"changed": True, "status": "updated", "installed_after": pkg.version,
+                       "note": "the Terminal hands over to it from the next command; the app uses it from its next start"})
+        return result
+    finally:
+        shutil.rmtree(longpath.long_path(stage), ignore_errors=True)
+
 def app_public_key(environ=None) -> str | None:
     environ = os.environ if environ is None else environ
     explicit = environ.get("LITOR_APP_UPDATE_PUBKEY")
@@ -508,6 +1028,31 @@ def app_public_key(environ=None) -> str | None:
         return value if isinstance(value, str) and value else None
     except (OSError, ValueError):
         return None
+
+def decide_app(feed: feedmod.Feed, ctx: Context) -> dict:
+    report = {"installed": ctx.app_version, "offered": None, "status": "not-in-feed", "notes": "", "download_bytes": 0}
+    if feed.app is None:
+        return report
+    entry = feed.app.for_platform(ctx.hardware["platform"])
+    if entry is None:
+        report["status"] = "none-for-this-pc"
+        return report
+    report.update({"offered": feed.app.version, "notes": feed.app.notes, "download_bytes": entry["size"]})
+    if not ctx.app_version:
+        report["status"] = "unknown-installed"
+    else:
+        report["status"] = "available" if feedmod.app_version_key(feed.app.version) > feedmod.app_version_key(ctx.app_version) else "current"
+    return report
+
+def _installed_before(name: str, ctx: Context):
+    try:
+        if name == "engine":
+            return _engine_view(installed_engine(ctx.components, ctx.hardware)[0])
+        if name == "control":
+            return (active_control(ctx.components) or {}).get("version") or ec.runtime_version()
+    except Exception:
+        pass
+    return None
 
 def pending_changes(feed: feedmod.Feed, ctx: Context, state: State, *, engine: bool = True, control: bool = True) -> list[str]:
     out = []

@@ -28,6 +28,28 @@ if LINUX:
 
 PR_SET_PDEATHSIG = 1
 
+class _Anchor:
+
+    def __init__(self) -> None:
+        self._jobs: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(target=self._run, name="litor-lifeline-anchor", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            fn, future = self._jobs.get()
+            try:
+                future.set_result(fn())
+            except BaseException as exc:
+                future.set_exception(exc)
+
+    def call(self, fn):
+        if threading.current_thread() is self._thread:
+            return fn()
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        self._jobs.put((fn, future))
+        return future.result()
+
 _anchor: _Anchor | None = None
 _anchor_lock = threading.Lock()
 
@@ -82,6 +104,35 @@ def _start_token(pid: int) -> str:
         return ""
     return "" if not out else "p:" + out
 
+def _watch(child: subprocess.Popen) -> None:
+    if not isinstance(child, _REAL_POPEN) or getattr(child, "pid", None) is None:
+        return
+    try:
+        watcher = subprocess.Popen([sys.executable, "-S", "-c", _WATCHER, str(child.pid), _start_token(child.pid)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   close_fds=True, start_new_session=True)
+    except OSError:
+        return
+    with _watchers_lock:
+        _watchers[child.pid] = watcher
+
+def release(child: subprocess.Popen | None) -> None:
+    if child is None:
+        return
+    with _watchers_lock:
+        watcher = _watchers.pop(child.pid, None)
+    if watcher is None:
+        return
+    try:
+        watcher.stdin.write(b"x")
+        watcher.stdin.close()
+    except (OSError, ValueError):
+        pass
+    try:
+        watcher.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        watcher.kill()
+
 def mechanism() -> str:
     if os.name == "nt":
         return "job"
@@ -110,6 +161,32 @@ def _own_group(then=None):
         if then is not None:
             then()
     return run
+
+def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
+    how = mechanism()
+    isolate = role in ISOLATED_ROLES
+    if isolate and os.name == "nt":
+        kw["creationflags"] = kw.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
+    if isolate and os.name != "nt" and "start_new_session" not in kw:
+        kw["preexec_fn"] = _own_group(kw.pop("preexec_fn", None))
+    if how == "pdeathsig":
+        parent, then = os.getpid(), kw.pop("preexec_fn", None)
+        kw["preexec_fn"] = _die_with_parent(parent, then)
+        child = _the_anchor().call(lambda: subprocess.Popen(args, **kw))
+    elif how == "job":
+        child = winjob.start_contained(args, **kw)
+    else:
+        child = subprocess.Popen(args, **kw)
+        _watch(child)
+    if isinstance(child, _REAL_POPEN):
+        with _children_lock:
+            _children.add(child)
+    try:
+        token = procs.write_record(child.pid, role, profile=os.environ.get("LITOR_RUNTIME_PROFILE") or None)
+        threading.Thread(target=_after_exit, args=(child, token), name="litor-lifeline-reaper", daemon=True).start()
+    except Exception:
+        pass
+    return child
 
 _console_handler = None
 

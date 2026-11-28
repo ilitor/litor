@@ -26,6 +26,9 @@ class ResponsesError(ValueError):
 def error_body(message, kind="invalid_request_error", param=None, code=None) -> dict:
     return {"error": {"message": message, "type": kind, "param": param, "code": code}}
 
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex}"
+
 def _content(content, param):
     if content is None:
         return ""
@@ -55,6 +58,20 @@ def _content(content, param):
                                  f"{param}[{j}].type", "unsupported_parameter")
     return _parts_of(parts)
 
+def _reasoning_text(item, param) -> str:
+    texts = [p.get("text") or "" for p in item.get("content") or [] if isinstance(p, dict)
+             and p.get("type") in ("reasoning_text", "text")]
+    if texts:
+        return "".join(texts)
+    enc = item.get("encrypted_content")
+    if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
+        try:
+            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+        except (ValueError, KeyError, TypeError, UnicodeError):
+            raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
+                                 "invalid_encrypted_content") from None
+    return ""
+
 def _arguments(raw, param, declared=None) -> dict:
     if isinstance(raw, dict):
         return raw
@@ -81,6 +98,19 @@ def _tool_output(item, param):
 _FOREIGN_CIPHERTEXT = re.compile(r"gAAAAA[A-Za-z0-9_\-]{60,}={0,2}")
 _UNREADABLE_PAYLOAD = "[this part was encrypted by another server and cannot be read here]"
 
+def _agent_payload(enc) -> str:
+    if not isinstance(enc, str):
+        return _UNREADABLE_PAYLOAD
+    if enc.startswith(ENCRYPTED_PREFIX):
+        try:
+            text = json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+        except (ValueError, KeyError, TypeError, UnicodeError):
+            return _UNREADABLE_PAYLOAD
+        return text if isinstance(text, str) else _UNREADABLE_PAYLOAD
+    if _FOREIGN_CIPHERTEXT.fullmatch(enc.strip()):
+        return _UNREADABLE_PAYLOAD
+    return enc
+
 def _agent_message(item, param) -> str:
     raw = item.get("content")
     parts = [{"type": "input_text", "text": raw}] if isinstance(raw, str) else raw if isinstance(raw, list) else []
@@ -103,6 +133,149 @@ def _agent_message(item, param) -> str:
     author = item.get("author") if isinstance(item.get("author"), str) and item.get("author") else "another agent"
     recipient = item.get("recipient") if isinstance(item.get("recipient"), str) and item.get("recipient") else "this agent"
     return f"Message from {author} to {recipient}:\n{body}"
+
+def input_messages(req: dict) -> list[dict]:
+    messages = []
+    instructions = req.get("instructions")
+    if instructions not in (None, ""):
+        messages.append({"role": "system", "content": _content(instructions, "instructions")
+                         if not isinstance(instructions, str) else instructions})
+    items = req.get("input")
+    if items is None:
+        raise ResponsesError("input is required: a string or an array of input items", "input", "missing_required_parameter")
+    if isinstance(items, str):
+        items = [{"type": "message", "role": "user", "content": items}]
+    if not isinstance(items, list):
+        raise ResponsesError("input must be a string or an array of input items", "input")
+    thinking = []
+    open_turn = None
+    unanswered = set()
+    held = []
+
+    def flush_held():
+
+        messages.extend(held)
+        held.clear()
+
+    def turn(content=""):
+        nonlocal open_turn
+        unanswered.clear()
+        open_turn = {"role": "assistant", "content": content}
+        if thinking:
+            open_turn["reasoning_content"] = "".join(thinking)
+            thinking.clear()
+        messages.append(open_turn)
+        return open_turn
+
+    for i, item in enumerate(items):
+        param = f"input[{i}]"
+        if not isinstance(item, dict):
+            raise ResponsesError("expected an input item object", param)
+        kind = item.get("type") or ("message" if "role" in item else None)
+        if held and kind not in ("function_call_output", "custom_tool_call_output", "multi_agent_call_output", "tool_search_output",
+                                 "agent_message"):
+            flush_held()
+            unanswered.clear()
+        if kind == "message":
+            role = item.get("role")
+            if role not in ("user", "assistant", "system", "developer"):
+                raise ResponsesError(f"unknown message role {role!r}", param + ".role")
+            content = _content(item.get("content"), param + ".content")
+            if role == "assistant":
+                turn(content if isinstance(content, str) else "".join(
+                    p.get("text", "") for p in content if p.get("type") == "text"))
+            else:
+                open_turn = None
+                thinking.clear()
+                messages.append({"role": "system" if role == "developer" else role, "content": content})
+        elif kind == "reasoning":
+            text = _reasoning_text(item, param)
+            if text:
+                if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
+                    open_turn = None
+                thinking.append(text)
+        elif kind in ("function_call", "custom_tool_call", "multi_agent_call"):
+
+            field = "action" if kind == "multi_agent_call" and "name" not in item else "name"
+            name = item.get(field)
+            if not isinstance(name, str) or not name:
+                raise ResponsesError(f"a {kind} needs a {field}", f"{param}.{field}")
+            if item.get("namespace"):
+                name = f"{item['namespace']}.{name}"
+            if kind in ("function_call", "multi_agent_call"):
+                args = _arguments(item.get("arguments"), param + ".arguments", declared_parameters(req.get("tools"), name))
+            else:
+                args = {"input": item.get("input") if isinstance(item.get("input"), str) else ""}
+            target = open_turn if open_turn is not None and not thinking else turn()
+            target.setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
+                                                        "_call_id": item.get("call_id")})
+            if item.get("call_id"):
+                unanswered.add(item.get("call_id"))
+        elif kind == "tool_search_call":
+
+            target = open_turn if open_turn is not None and not thinking else turn()
+            target.setdefault("tool_calls", []).append({
+                "function": {"name": CLIENT_TOOL_SEARCH, "arguments": _arguments(item.get("arguments"),
+                                                                               param + ".arguments")},
+                "_call_id": item.get("call_id")})
+            if item.get("call_id"):
+                unanswered.add(item.get("call_id"))
+        elif kind in ("function_call_output", "custom_tool_call_output", "multi_agent_call_output", "tool_search_output"):
+            if kind == "tool_search_output":
+                messages.append({"role": "tool", "content": "", "_found": (item, param), "_call_id": item.get("call_id")})
+            else:
+                messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": item.get("call_id")})
+            open_turn = None
+            thinking.clear()
+            unanswered.discard(item.get("call_id"))
+            if held and not unanswered:
+                flush_held()
+        elif kind == "agent_message":
+            message = {"role": "user", "content": _agent_message(item, param)}
+            open_turn = None
+            thinking.clear()
+            (held if unanswered else messages).append(message)
+        elif kind == "additional_tools":
+            continue
+        elif kind == "item_reference":
+            raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
+                                 "themselves", param, "unsupported_parameter")
+        else:
+            raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
+                                 "unsupported_parameter")
+    flush_held()
+    _order_tool_results(messages)
+    searched = set()
+    for m in messages:
+        found = m.pop("_found", None)
+        if found is not None:
+            m["content"] = _found_declarations(*found, searched)
+
+    lead = 0
+    while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
+        lead += 1
+    if lead > 1:
+        messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
+    return _late_system_to_user(messages)
+
+def _order_tool_results(messages):
+    i = 0
+    while i < len(messages):
+        if messages[i]["role"] != "tool":
+            i += 1
+            continue
+        j = i
+        while j < len(messages) and messages[j]["role"] == "tool":
+            j += 1
+        prev = messages[i - 1] if i else {}
+        order = [c.get("_call_id") for c in prev.get("tool_calls") or []]
+        rank = {cid: k for k, cid in enumerate(order) if cid}
+        messages[i:j] = sorted(messages[i:j], key=lambda m: rank.get(m.get("_call_id"), len(order)))
+        i = j
+    for m in messages:
+        m.pop("_call_id", None)
+        for c in m.get("tool_calls") or []:
+            c.pop("_call_id", None)
 
 def _declare(tool, param, tools, names, namespace=None, ns_description=""):
     kind = tool.get("type")
@@ -266,6 +439,29 @@ def text_format(req: dict):
         spec = {k: fmt[k] for k in ("name", "schema", "strict", "description") if k in fmt}
         return {"type": "json_schema", "json_schema": spec, **extra}
     raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
+
+def check_request(req: dict) -> None:
+    if req.get("previous_response_id"):
+        raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
+                             "instead of previous_response_id", "previous_response_id", "unsupported_parameter")
+    if req.get("conversation"):
+        raise ResponsesError("this server keeps no conversations (stateless): send the whole conversation in input",
+                             "conversation", "unsupported_parameter")
+    if req.get("background"):
+        raise ResponsesError("background responses are not supported: use stream or wait for the answer",
+                             "background", "unsupported_parameter")
+    if req.get("prompt"):
+        raise ResponsesError("stored prompt templates are not supported: send instructions and input",
+                             "prompt", "unsupported_parameter")
+    n = req.get("max_output_tokens")
+
+    if n is not None and (isinstance(n, bool) or not isinstance(n, (int, float)) or n < -1 or
+                          (isinstance(n, float) and not n.is_integer())):
+        raise ResponsesError("max_output_tokens must be a whole number, 1 or more, or -1 or 0 for no cap",
+                             "max_output_tokens")
+    reasoning = req.get("reasoning")
+    if reasoning is not None and not isinstance(reasoning, dict):
+        raise ResponsesError("reasoning must be an object", "reasoning")
 
 def template_kwargs(req: dict, shared: dict) -> dict:
     effort = (req.get("reasoning") or {}).get("effort")

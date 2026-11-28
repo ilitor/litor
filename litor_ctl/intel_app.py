@@ -23,6 +23,10 @@ def model_files_in(folder, family: str, family_def: dict | None = None) -> list:
 def supported_here(platform: str | None = None) -> bool:
     return (platform or sys.platform).startswith("linux")
 
+def arc_cards(root: str = "/sys/class/drm") -> list[dict]:
+    from litor_cli.launch.catalog import intel_arc_cards
+    return intel_arc_cards(root)
+
 def engine_is_intel() -> bool:
     from litor_ctl import engine_component as ec
     return ec.detect_backend()[0] == "sycl"

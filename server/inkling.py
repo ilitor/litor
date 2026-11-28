@@ -109,6 +109,32 @@ def _norm_content(content) -> str:
         return "".join(parts).strip()
     return ""
 
+def _norm_tool_calls(tool_calls) -> list[tuple[str, str]]:
+    out = []
+    for tc in tool_calls or ():
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = fn.get("name")
+        if not isinstance(name, str):
+            continue
+        args = fn.get("arguments")
+        if args is None:
+            args = fn.get("args", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                pass
+        canon = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False) \
+            if not isinstance(args, str) else args.strip()
+        out.append((name, canon))
+    return out
+
+def assistant_fingerprint(content, tool_calls) -> str:
+    payload = json.dumps([_norm_content(content), _norm_tool_calls(tool_calls)], ensure_ascii=False)
+    return hashlib.blake2b(payload.encode("utf-8"), digest_size=16).hexdigest()
+
 def canonical_prefix_hash(ids: list[int] | tuple[int, ...], image_pad_id: int | None = None) -> bytes:
     if image_pad_id is not None and image_pad_id in ids:
         collapsed = []

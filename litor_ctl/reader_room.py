@@ -63,3 +63,6 @@ def not_started_on_processor(card: int | None = None, log_path: str | None = Non
     why = f" The reason is in the engine's log: {log_path}." if log_path else ""
     return f"Pictures are read on the processor, which is slower: the picture reader could not start{where}.{why}"
 
+def could_not_start(card: int | None = None, need_mib: float | None = None, free_mib: float | None = None) -> tuple[str, str]:
+    return (f"The picture reader could not start: {_card(card)} has no room for it{_facts(need_mib, free_mib)}.",
+            "Close the other programs that use the card and start again, or add --vision off to start without pictures.")

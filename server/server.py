@@ -451,6 +451,15 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
           "changing it keeps the cached conversation", flush=True)
     return ["--tail-role-token", str(role[0])]
 
+def apply_ready_timeout(cfg: dict) -> None:
+    global ENGINE_READY_S
+    v = cfg.get("engine_ready_s")
+    if v is None:
+        return
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
+        raise ValueError(f'"engine_ready_s" must be a number of seconds above 0, not {v!r}')
+    ENGINE_READY_S = float(v)
+
 _CARD_CLASS: list = []
 
 def drafting_card_class() -> str:
@@ -475,6 +484,102 @@ def drafting_vram_mib(cfg: dict, backend: str | None, archs) -> float | None:
     except Exception:
         return None
 
+def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -> list[str] | None:
+    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
+        return None
+    try:
+        first = engine_args(cfg, exe, announce=False)
+        if "--draft" not in first or first[first.index("--draft") + 1:first.index("--draft") + 2] != ["dflash2"]:
+            return None
+        alt = engine_args({**cfg, "drafting": "mtp"}, exe, announce=False) + list(extra or [])
+    except Exception:
+        return None
+    return alt if alt != first + list(extra or []) else None
+
+def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -> list[str] | None:
+    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
+        return None
+    try:
+        first = engine_args(cfg, exe, announce=False)
+        if "--draft" not in first and "--mtp" not in first:
+            return None
+        alt = engine_args({**cfg, "drafting": "off"}, exe, announce=False) + list(extra or [])
+    except Exception:
+        return None
+    return alt if alt != first + list(extra or []) else None
+
+def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+    args = list(cfg["args"])
+
+    mine = user_args.capture(cfg)
+    if mine:
+        args = user_args.merge(args, mine)
+
+    shaped = {**cfg, "args": args, **({"user_args": mine} if mine else {})}
+    backend, archs = drafting.hardware_for(cfg.get("backend"))
+    parallel_n = cfg.get("parallel")
+    decision = drafting.apply(shaped, klass=drafting.card_class(archs) if archs else drafting_card_class(), data_dir=drafting.data_dir_of(args), backend=backend, archs=archs,
+                              vram_mib=drafting_vram_mib(cfg, backend, archs),
+                              slots=parallel_n if isinstance(parallel_n, int) and not isinstance(parallel_n, bool) else 0,
+                              engine=engine_binary(exe, cfg) if exe else exe,
+                              stages=len(gpu_list(cfg)) if layer_split_of(cfg) else 1)
+    args = shaped["args"]
+    if announce:
+        drafting.remember_note(decision.note)
+        if decision.note:
+            print(f"[litor] {drafting.line(decision.drafter, decision.note)}", flush=True)
+            hint = drafting.fetch_hint(decision, model_name=cfg.get("model_name"), backend=backend, archs=archs, data_dir=drafting.data_dir_of(args), args=args,
+                                       vram_mib=drafting_vram_mib(cfg, backend, archs))
+            if hint:
+                print(f"[litor] {hint}", flush=True)
+        elif decision.flags and drafting.slot_drafts_run(args, parallel_n, layer_split_of(cfg)):
+            print(f"[litor] {drafting.SLOT_DRAFTS_LINE}", flush=True)
+        elif decision.flags:
+            print(f"[litor] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
+        if decision.vocab:
+            print(f"[litor] drafting: {decision.vocab}", flush=True)
+
+    try:
+        args, fit_parallel, fit_note = vram_fit.fit_start(cfg, args, drafting_vram_mib(cfg, backend, archs), backend)
+    except Exception:
+        fit_parallel, fit_note = None, ""
+    if fit_note and announce:
+        print(f"[litor] {fit_note}", flush=True)
+    if announce:
+        too_big = own_path_context_warning(cfg, args, drafting_vram_mib(cfg, backend, archs))
+        if too_big:
+            print(f"[litor] {too_big}", flush=True)
+    if fit_parallel is not None:
+        cfg = {**cfg, "parallel": fit_parallel}
+
+    if draft_layer.is_off(cfg) and not decision.flags:
+        args, removed = draft_layer.strip(args)
+        if removed:
+            print(f'[litor] "mtp": false - starting without the draft layer ({" ".join(removed)} left out)', flush=True)
+
+    if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
+        args.append("--vision")
+        note = "added --vision"
+        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
+            args += ["--vram-reserve-mib", "700"]
+            note += " and --vram-reserve-mib 700"
+        print(f'[litor] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
+              "--vision to write them)", flush=True)
+    if layer_split_of(cfg) and "--layer-split" not in args:
+        args += ["--layer-split", layer_split_value(cfg)]
+
+    if layer_split_of(cfg) and cfg.get("split_skip_if_fits") and "--split-skip-if-fits" not in args:
+        args.append("--split-skip-if-fits")
+
+    if cfg.get("vram_elastic") is True and "--vram-elastic" not in args:
+        args.append("--vram-elastic")
+        seg = cfg.get("vram_segment_mib")
+        if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
+            args += ["--vram-segment-mib", str(seg)]
+    args += parallel_args(cfg, args)
+    args += pool_cores_args(cfg, args)
+    return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+
 DRAFT_COSTS_DEFAULT = draft_costs_default()
 
 def draft_costs_args(cfg: dict, args: list[str], exe: str | None = None) -> list[str]:
@@ -496,6 +601,15 @@ def draft_costs_args(cfg: dict, args: list[str], exe: str | None = None) -> list
     if size:
         out += ["--draft-costs-key", f"engine file {size} bytes"]
     return out
+
+def hip_visible(cfg: dict) -> list[int]:
+    ordinal = cfg.get("hip_ordinal")
+    if ordinal is not None and str(ordinal).strip() != "" and len(gpu_list(cfg)) <= 1:
+        try:
+            return [int(str(ordinal).strip())]
+        except ValueError:
+            pass
+    return ordered_gpus(cfg)
 
 def engine_nice(env: dict | None = None, archs: dict[int, str] | None = None, platform: str | None = None) -> int:
     if not (platform or sys.platform).startswith("linux"):
@@ -542,6 +656,44 @@ def gpu_vram_mib(indices: list[int], hip: bool = False) -> dict[int, int] | None
         out[i] = int(total) >> 20
     return out
 
+def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
+    gl = gpu_list(cfg)
+    if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
+        return gl
+    args = cfg.get("args") or []
+    if "--peer-device" in args or "--layer-split" in args or layer_split_value(cfg) != "auto":
+        return gl
+    hip = cfg.get("backend") == "hip"
+    if hip:
+
+        ar = archs if archs is not None else (hip_gpu_archs() if scores is None else None)
+        ig = igpu_cards(gl, ar)
+        if ig and len(ig) < len(gl):
+            sc0 = scores if scores is not None else hip_speed_scores(gl)
+            rest = [i for i in gl if i not in ig]
+            if sc0 and all(i in sc0 for i in rest):
+                rest = sorted(rest, key=lambda i: sc0[i]) if max(sc0[i] for i in rest) >= 1.05 * min(sc0[i] for i in rest) else rest
+            out = [i for i in gl if i in ig] + rest
+            if out != gl:
+                print(f"[litor] layer split: card order {','.join(map(str, out))} (GPU {','.join(str(i) for i in sorted(ig))} is built-in "
+                      f"graphics: it takes the first layers, never the last stage; \"gpu_order\": \"as_given\" keeps {','.join(map(str, gl))})",
+                      flush=True)
+            return out
+    sc = scores if scores is not None else (hip_speed_scores(gl) if hip else gpu_speed_scores(gl))
+    if not sc or any(i not in sc for i in gl):
+        return gl
+
+    out, why, seen = gpu_roles.speed_stage_order(
+        gl, sc, vrams if vrams is not None else (None if scores is not None else (lambda: gpu_vram_mib(gl, hip))))
+    if why == "kept-vram":
+        print(f"[litor] layer split: keeping card order {','.join(map(str, gl))} - the faster card has "
+              f"less VRAM than the one the split ends on ({seen[0]} vs {seen[1]} MiB, #1576)",
+              flush=True)
+    elif why == "faster-last":
+        print(f"[litor] layer split: card order {','.join(map(str, out))} (the faster card last; "
+              f'"gpu_order": "as_given" keeps {",".join(map(str, gl))}, #1352)', flush=True)
+    return out
+
 def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
     if cfg.get("backend") != "hip" or gpu_list(cfg) or gpu_all_off(cfg) or str(cfg.get("hip_ordinal") if cfg.get("hip_ordinal") is not None else "").strip() \
             or env.get("HIP_VISIBLE_DEVICES") or env.get("ROCR_VISIBLE_DEVICES"):
@@ -568,6 +720,44 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
         print(f"[litor] automatic GPU choice: GPU {d['index']} ({d['name']}, {d['arch']}); the engine skips cards it has no code for and "
               f"integrated chips while a card of its own can run", flush=True)
     return visible
+
+def child_env(cfg: dict, *, offline: bool = False) -> dict:
+    env = arena_env(quiet_crash_env(dict(os.environ)))
+    if gpu_all_off(cfg):
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["HIP_VISIBLE_DEVICES"] = ""
+    elif hip_visible(cfg) and cfg.get("backend") == "hip":
+        env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
+    elif gpu_list(cfg):
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
+    for k, v in (cfg.get("env") or {}).items():
+        env[str(k)] = str(v)
+
+    speed_switches.engine_env_defaults(env)
+
+    if offline:
+        try:
+            from litor_ctl import offline as offline_policy
+            env.update(offline_policy.OFFLINE_ENV)
+        except ImportError:
+
+            env["LITOR_OFFLINE"] = "1"
+            env["HF_HUB_OFFLINE"] = "1"
+            env["TRANSFORMERS_OFFLINE"] = "1"
+    dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    if cfg.get("backend") == "hip":
+        hip_env_guard(env, cfg)
+        note = sh_stream_warning(env, cfg)
+        if note:
+            print(note, flush=True)
+        auto = hip_auto_devices(cfg, env)
+        if auto:
+            env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
+    return env
 
 def hip_env_guard(env: dict, cfg: dict) -> list[str]:
     said: list[str] = []
@@ -809,9 +999,125 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
           f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
           f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
 
+def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
+                 mcp_names):
+    max_rounds = int(hub.settings["max_rounds"])
+    total, rounds, done = 0, 0, None
+    finalizing = False
+    messages = list(messages)
+    while True:
+        text, reasoning, calls, own_calls = [], [], [], 0
+        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True):
+            if kind == "done":
+                done = x
+                continue
+            if kind == "event":
+                ev: Event = x
+                if ev.call is not None and ev.call.name in mcp_names:
+                    if ev.kind == "tool_start":
+                        yield "mcp", {"event": "start", "id": ev.call.id, "name": ev.call.name}
+                    elif ev.kind == "tool_call":
+                        calls.append(ev.call)
+                    continue
+                if ev.kind == "tool_call":
+                    own_calls += 1
+                elif ev.kind == "content":
+                    text.append(ev.text)
+                elif ev.kind == "reasoning":
+                    reasoning.append(ev.text)
+            yield kind, x
+        total += done["completion_tokens"]
+        run_them = calls and not own_calls and not finalizing and done["finish"] == "stop" and not cancel.is_set()
+        if not run_them:
+            for c in calls:
+                yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
+                              "chars": 0, "truncated": False, "ms": 0}
+            break
+        rounds += 1
+        results = []
+        for c in calls:
+            s, tool = hub.routes().get(c.name, (None, c.name))
+            yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
+                          "tool": tool, "arguments": c.arguments, "round": rounds}
+
+            box = {}
+
+            def work(c=c, box=box):
+                try:
+                    box["r"] = hub.call(c.name, c.arguments, cancel)
+                except McpCancelled:
+                    box["cancelled"] = True
+            worker = threading.Thread(target=work, daemon=True)
+            worker.start()
+            try:
+                while worker.is_alive():
+                    worker.join(1.0)
+                    if worker.is_alive():
+                        yield "ping", None
+            except GeneratorExit:
+                cancel.set()
+                raise
+            if "r" not in box:
+                break
+            r = box["r"]
+            print(f"[litor] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
+                  f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
+            results.append(r.get("model_content", r["text"]) if svc.vision is not None else r["text"])
+            yield "mcp", {"event": "result", "id": c.id,
+                          **({"images": r["images"], "vision": svc.vision is not None} if r.get("images") else {}),
+                          **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
+        if cancel.is_set() or len(results) < len(calls):
+            done = {**done, "finish": "cancel"}
+            break
+        messages.append({"role": "assistant", "content": "".join(text).strip(),
+                         **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {}),
+                         "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}} for c in calls]})
+        messages += [{"role": "tool", "content": r} for r in results]
+        if rounds >= max_rounds:
+            finalizing = True
+            tools = None
+            system_end = next((index for index, message in enumerate(messages)
+                               if message.get("role") not in ("system", "developer")), len(messages))
+            messages.insert(system_end, {"role": "system", "content":
+                f"The tool-use limit of {max_rounds} rounds has been reached. No tools are available for this final "
+                "reply. Answer the user's original request in their language using the results already obtained. "
+                "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
+            yield "mcp", {"event": "limit", "max_rounds": max_rounds}
+        try:
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
+        except ClientGone:
+            done = {**done, "finish": "cancel"}
+            break
+    yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
+
+def prompt_progress(svc: Service):
+    engine = svc.engine
+    if getattr(engine, "batch", 0):
+        return None
+    progress = getattr(engine, "progress", None)
+    if not progress:
+        return None
+    read, total = progress
+    if total <= 0 or total - read <= PP_DONE_TAIL:
+        return None
+    return {"total": int(total), "cache": int(getattr(engine, "reused", 0) or 0), "processed": int(read),
+            "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
+
 def _safe_session_name(sid: str) -> str:
     clean = re.sub(r"[^A-Za-z0-9_-]+", "_", str(sid or "").strip()).strip("_-")[:80]
     return clean or "default"
+
+def save_session_turn(session_id: str | None, entry: dict) -> None:
+    if not session_id:
+        return
+    try:
+        sdir = ROOT / "data" / "sessions"
+        sdir.mkdir(parents=True, exist_ok=True)
+        p = sdir / f"{_safe_session_name(session_id)}.jsonl"
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
     mid = "msg_" + uuid.uuid4().hex[:24]
@@ -927,6 +1233,14 @@ def host_names_for(bind_host: str, allowed_hosts=(), trusted_origins=()) -> set[
     names.update(filter(None, (host_name(o.split("://", 1)[-1]) for o in trusted_origins)))
     return names
 
+def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+    svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
+    svc.start_telemetry()
+    httpd = Server((host, port), make_handler(svc))
+    httpd.svc = svc
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
 def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, env: dict, lazy: bool, tok, *, offline: bool = False,
                              batch_telemetry=None):
     fb = cfg.get("split_fallback")
@@ -963,6 +1277,71 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
                           retry_args=mtp_retry_args(cfg2, exe2, effort2), retry_vram_args=nodraft_retry_args(cfg2, exe2, effort2))
     engine.info["split_fallback"] = True
     return engine
+
+def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool,
+                   *, offline: bool = False):
+    from server import replicas as rp
+    n = len(groups)
+    cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
+    print(f"[litor] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
+          f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
+          flush=True)
+    engines: list = [None] * n
+    errors: list = []
+    arena, arena_note = rp.shared_arena_plan(cfg, n)
+    if arena_note:
+        print(f"[litor] {arena_note}", flush=True)
+
+    def one(i: int):
+        rc = rp.replica_cfg(cfg, i, groups[i])
+        if arena:
+            rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
+        try:
+            engines[i] = LitorEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+                                      env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
+                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end))
+        except BaseException as e:
+            errors.append((i, e))
+    rc0 = rp.replica_cfg(cfg, 0, groups[0])
+    warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
+    if os.environ.get("LITOR_REPLICA_START", "") == "serial":
+        for i in range(n):
+            one(i)
+    else:
+        ts = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+    if errors and arena and len(errors) < n:
+
+        failed = sorted(i for i, _ in errors)
+        errors.clear()
+        print(f"[litor] replica(s) {', '.join(map(str, failed))} did not start; starting again on the shared expert arena",
+              flush=True)
+        for i in failed:
+            one(i)
+    if errors:
+        for e in engines:
+            if e is not None:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+        rp.remove_arena(arena)
+        i, e = errors[0]
+        if arena:
+            print(f"[litor] replica {i} did not start with the shared expert arena ({e}); starting every replica with "
+                  "its own copy of the experts instead", flush=True)
+            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline)
+        raise SystemExit(f"[litor] replica {i} did not start: {e}")
+    load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
+    eng = rp.ReplicaEngine(engines, load_tokens=load)
+    if arena:
+        eng.__dict__["arena_file"] = arena
+        import atexit
+        atexit.register(rp.remove_arena, arena)
+    return eng
 
 def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bool, *, offline: bool = False):
     from server import split as sp
@@ -1015,6 +1394,46 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     if vision_reader.shared_memory_nvidia_host():
         return False
     return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+
+def apply_vision_defaults(cfg: dict) -> dict:
+    if not vision_on_demand_by_default(cfg):
+        return cfg
+    cfg["vision"] = {**cfg["vision"], "elastic": True}
+    if VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
+        cfg["vram_elastic"] = True
+        return cfg
+    args = list(cfg.get("args") or [])
+    if "--vram-reserve-mib" not in args[:-1]:
+        args += ["--vram-reserve-mib", str(VISION_RESERVE_MIB)]
+    elif args[args.index("--vram-reserve-mib") + 1] == "700":
+        args[args.index("--vram-reserve-mib") + 1] = str(VISION_RESERVE_MIB)
+    cfg["args"] = args
+    return cfg
+
+def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
+    quiet_crash_env()
+    limit_own_arenas()
+    arm_faulthandler()
+    lease = None
+    try:
+        from litor_ctl import runtime as _runtime
+        lease = _runtime.acquire_activity_lease(shared=True)
+    except Exception:
+        lease = None
+    last_run = lastrun.begin(os.environ.get("LITOR_RUNTIME_PROFILE")) if lastrun.wants(argv) else None
+    try:
+        if os.environ.get("LITOR_BLOCKING_CONSOLE") == "1":
+            return _main(argv, lifecycle_event=lifecycle_event, interrupt_exit_code=interrupt_exit_code)
+        from server.nonblocking_out import decoupled_console
+        with decoupled_console():
+            return _main(argv, lifecycle_event=lifecycle_event, interrupt_exit_code=interrupt_exit_code)
+    finally:
+        lastrun.end(last_run)
+        if lease is not None:
+            try:
+                os.close(lease)
+            except OSError:
+                pass
 
 if __name__ == "__main__":
     sys.exit(main())

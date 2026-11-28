@@ -90,6 +90,20 @@ def is_on(env: Mapping[str, Any] | None, switch: Switch | str) -> bool:
     sw = BY_ID[switch] if isinstance(switch, str) else switch
     return is_set(env, sw) != (sw.default == "on")
 
+def set_switch(env: Mapping[str, Any] | None, switch: Switch | str, on: bool) -> dict[str, Any]:
+    sw = BY_ID[switch] if isinstance(switch, str) else switch
+    out = dict(env or {})
+    write = on != (sw.default == "on")
+    for name, value in sw.env:
+        if write:
+            out[name] = value
+        else:
+            out.pop(name, None)
+    if not write:
+        for name, _ in sw.legacy:
+            out.pop(name, None)
+    return out
+
 ENGINE_START_DEFAULTS: dict[str, str] = {"LITOR_ROUTE_TAIL_SKIP": "0"}
 
 def engine_env_defaults(env: dict[str, Any]) -> dict[str, Any]:
@@ -101,3 +115,24 @@ def engine_env_defaults(env: dict[str, Any]) -> dict[str, Any]:
 def env_names() -> dict[str, Switch]:
     return {name: sw for sw in SWITCHES for name, _ in sw.env}
 
+def env_words(name: str) -> str:
+    sw = env_names()[name]
+    value = dict(sw.env)[name]
+    together = f"; all {len(sw.env)} speed-up rows go together" if len(sw.env) > 1 else ""
+    if sw.choices:
+
+        default_word = dict(sw.words).get(sw.default, sw.default).replace(" (recommended)", "").replace(" (default)", "").lower()
+        named = [f"{v} for {w.lower()}" for v, w in sw.choices if w != v]
+        numbers = [v for v, w in sw.choices if w == v]
+        if numbers:
+            named.append(f"{numbers[0]} to {numbers[-1]} for that number" if len(numbers) > 1 else f"{numbers[0]} for that number")
+        sets = sw.choice_sets or ("set " + ", ".join(named[:-1]) + (", or " if len(named) > 1 else "") + named[-1])
+        note = f" {sw.choice_note}" if sw.choice_note else ""
+        return f"{sw.label} ({default_word} by default; {sets}). {sw.effect}{note}"
+    if sw.words:
+        names = {state: word.replace(" (recommended)", "") for state, word in sw.words}
+        other = "off" if sw.default == "on" else "on"
+        return f"{sw.label} ({names[sw.default]} by default; set {value} to use {names[other]}). {sw.effect}"
+    if sw.default == "off":
+        return f"{sw.label} (off by default; set {value} to turn on{together}). {sw.effect}"
+    return f"{sw.label} (on by default; set {value} to turn off{together}). {sw.effect}"

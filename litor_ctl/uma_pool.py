@@ -39,3 +39,11 @@ def fixed_cache_and_budget(args) -> tuple[int, float] | None:
     except ValueError:
         return None
 
+def stop_advice(args) -> str | None:
+    fixed = fixed_cache_and_budget(args)
+    if fixed is None:
+        return None
+    cache, budget = fixed
+    return (f"This PC's graphics chip shares its memory with the RAM. The settings fix the expert cache at {cache} slots and keep a {budget:g} GiB RAM "
+            f"budget; the experts the smaller cache leaves out are pinned in that shared memory, and it can run out. Lower the budget "
+            f"(--resident-budget-gib {MEASURED_BUDGET_GIB} in the model's settings) or set --expert-cache auto, then start again.")

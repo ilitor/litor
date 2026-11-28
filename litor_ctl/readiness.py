@@ -27,6 +27,26 @@ def _address(ready: dict, expected_host: str) -> tuple[str, int]:
         raise ReadinessError("ready_endpoint_not_numeric") from None
     return host, port
 
+def _credential(source_bytes: bytes) -> str | None:
+    from server.server import api_key_of, key_list
+
+    cfg = json.loads(source_bytes.decode("utf-8-sig"))
+    if not isinstance(cfg, dict):
+        raise ValueError("run config must be an object")
+    raw = os.environ.get("LITOR_API_KEY") or cfg.get("api_key", "")
+    if str(raw).strip().lower() == "none":
+        return None
+    keys = key_list(api_key_of(raw))
+    return keys[0] if keys else None
+
+def _telemetry_credential(cfg: dict, key: str | None) -> str | None:
+    if key is not None:
+        return key
+    from server.server import api_key_of, key_list
+
+    keys = key_list(api_key_of(os.environ.get("LITOR_TELEMETRY_KEY") or cfg.get("telemetry_read_key", "")))
+    return keys[0] if keys else None
+
 def _request(host: str, port: int, method: str, path: str, key: str | None,
              timeout: float, body: dict | None = None) -> dict:
     payload = json.dumps(body, ensure_ascii=False).encode() if body is not None else None

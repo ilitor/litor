@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from litor_ctl.user_args import MULTI_VALUE_FLAGS
+
+_ENTRY = re.compile(r"^  (--[A-Za-z0-9][A-Za-z0-9-]*)( +)?(.*)$")
+_EXPERIMENTAL = re.compile(r"experimental|diagnostic|A/B arm|fault injection|oracle", re.I)
+_DEFAULT = re.compile(r"\(\s*default[: ]\s*([^)]*)\)", re.I)
+_PARENS = re.compile(r"\([^)]*\)")
+
+PLAIN = {
+    "--expert-cache": "How many of the model's experts stay in graphics memory (auto picks the most that fit your card).",
+    "--prefill": "How many prompt tokens are read in one go (auto picks for your card).",
+    "--spec": "How many words the draft layer guesses ahead to speed up answers.",
+    "--spec-min-p": "How sure the draft layer must be before a guess is used.",
+    "--mtp": "The draft layer that makes answers faster.",
+    "--pack": "The folder with the model's prepared data.",
+    "--native": "The model file.",
+    "--ple-gguf": "The model file that holds the word-embedding table.",
+    "--expert-profile": "A table of which experts are used most, to decide what stays in graphics memory.",
+    "--max-context": "How much text the model remembers at once.",
+    "--kv": "The format of the conversation memory (int8 uses half of fp16; q4_0 uses less still).",
+    "--kv-resident": "How much of the conversation memory stays in graphics memory.",
+    "--vision": "Let the model read pictures.",
+    "--vram-reserve-mib": "Graphics memory (in MiB) kept free for other programs.",
+    "--adapt-every": "How often the engine re-chooses which experts stay in graphics memory.",
+    "--pcie-frac": "How much of the link to the graphics card is used for moving experts.",
+    "--suffix-draft": "Guess the next words from text already in the conversation.",
+    "--port": "The network port the server listens on.",
+    "--gpu": "Which graphics card to use.",
+    "--gpu-roles": "A role for each graphics card: main, helper or off.",
+    "--gpus": "Which graphics cards to use together.",
+}
+_CODE = re.compile(r"\b[RTS]\d{1,2}\b[:,)]?\s*")
+
+def plain_description(name: str, text: str) -> str:
+    if name in PLAIN:
+        return PLAIN[name]
+    cleaned = _CODE.sub("", text or "").strip(" :;,-")
+    cleaned = re.sub(r"\(\s*\)", "", cleaned).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned[:1].upper() + cleaned[1:] if cleaned else "An engine setting (the engine's help has no sentence for it)."
+
+@dataclass
+class Param:
+    name: str
+    kind: str
+    metavar: str = ""
+    description: str = ""
+    help_default: str | None = None
+    experimental: bool = False
+    values: list[str] = field(default_factory=list)
+    full: str = ""
+
+    @property
+    def short(self) -> str:
+        text = re.sub(r"\s+", " ", re.sub(r"\([^)]*\)", "", self.description)).strip()
+        cut = re.split(r"(?<=[.;:])\s", text, maxsplit=1)[0] if text else ""
+        cut = plain_description(self.name, cut.rstrip(".;:")).rstrip(".;:")
+        return cut if len(cut) <= 70 else cut[:67].rstrip() + "..."
+
+def env_params() -> list[Param]:
+    try:
+        from litor_ctl import tune_knobs
+    except ImportError:
+        return []
+    out: dict[str, Param] = {}
+    for arm in tune_knobs.ARMS:
+        for key in arm.env:
+            if key not in out:
+                out[key] = Param(name=key, kind="env", description=arm.label, experimental=arm.answer != "exact")
+    return list(out.values())
+
+def switch_params(applicable: list[Any]) -> list[Param]:
+    from litor_ctl import speed_switches as sw
+    return [Param(name=name, kind="env", description=sw.env_words(name), help_default=switch.terminal_default or switch.default, full=sw.env_words(name))
+            for switch in applicable for name, _ in switch.env]
+
+def argv_to_dict(argv: list[Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    items = [str(x) for x in argv]
+    i = 0
+    while i < len(items):
+        tok = items[i]
+        if tok.startswith("--"):
+            if i + 1 < len(items) and not items[i + 1].startswith("--"):
+                n = 1
+                while n < MULTI_VALUE_FLAGS.get(tok, 1) and i + 1 + n < len(items) and not items[i + 1 + n].startswith("--"):
+                    n += 1
+                out[tok] = " ".join(items[i + 1:i + 1 + n])
+                i += 1 + n
+                continue
+            out[tok] = ""
+        i += 1
+    return out
+
+@dataclass
+class Row:
+    name: str
+    default: str
+    tuned: str
+    yours: str
+    description: str
+    experimental: bool
+    known: bool = True
+
+    def cells(self) -> tuple[str, str, str, str]:
+        return (self.name, self.default or "-", self.tuned or "-", self.yours or "-")
+
+def build_rows(engine_help: str | None, base_args: list[Any], tuned_args: list[Any] | None, base_env: dict | None,
+               tuned_env: dict | None, extra: dict[str, str], switches: list[Param] | None = None) -> list[Row]:
+    base, tuned = argv_to_dict(base_args), argv_to_dict(tuned_args if tuned_args is not None else base_args)
+    params = {p.name: p for p in (parse_help(engine_help) if engine_help else [])}
+    for p in env_params():
+        params.setdefault(p.name, p)
+    for p in switches or []:
+        params[p.name] = p
+    switch_order = {p.name: i for i, p in enumerate(switches or [])}
+    names = list(dict.fromkeys([*base, *tuned, *(base_env or {}), *(tuned_env or {}), *extra, *params]))
+    rows: list[Row] = []
+    for name in names:
+        p = params.get(name)
+        is_env = not name.startswith("--")
+        d = (base_env or {}).get(name) if is_env else base.get(name)
+        t = (tuned_env or {}).get(name) if is_env else tuned.get(name)
+        if d is None:
+            d = (p.help_default if p and p.help_default else ("off" if is_env and p else ""))
+        if is_env:
+            t = t if t is not None else d
+        else:
+            t = t if t is not None else ""
+        shown = lambda v: "on" if v == "" and not is_env and name in (base if v is d else tuned) else v
+        y = extra.get(name, "")
+
+        if p:
+            description = p.full or p.short
+        elif is_env:
+            description = "(no description for this environment setting)"
+        else:
+            description = "(not in this engine's list: newer flag or a typing mistake)"
+        rows.append(Row(name=name, default=str(d) if d else "", tuned=str(t) if t else "", yours=str(y),
+                        description=description, experimental=bool(p and p.experimental),
+                        known=bool(p) or is_env or not params))
+    in_use = lambda r: (r.name in base or r.name in tuned or r.name in extra or r.name in (base_env or {}) or r.name in (tuned_env or {}))
+    rows.sort(key=lambda r: (not in_use(r), switch_order.get(r.name, len(switch_order)), r.name))
+    return rows
+
+def check_name(name: str, engine_flags: list[str] | None) -> str | None:
+    if not name.startswith("--") or not engine_flags:
+        return None
+    if name in engine_flags:
+        return None
+    from litor_cli.launch.settings import closest
+    near = closest(name, engine_flags)
+    return (f"This engine does not list {name}. " + (f"Did you mean {near}? " if near else "")
+            + "It is kept as you typed it; a newer engine may know it, and this one may refuse to start with it.")
+
+def flag_list(engine: str | Path | None) -> list[str] | None:
+    if not engine:
+        return None
+    try:
+        from litor_ctl import tune_knobs, tuning
+        return tuning.engine_flag_inventory(Path(engine), wanted=tuning.dimension_flags() | tune_knobs.arm_flags())
+    except Exception:
+        return None
+
+def engine_help_text(engine: str | Path | None) -> str | None:
+    if not engine:
+        return None
+    import subprocess
+    try:
+        from litor_ctl import tuning
+        proc = subprocess.run([*tuning.engine_command(Path(engine)), "--help"], capture_output=True, text=True, errors="replace", timeout=20,
+                              env=tuning.engine_env(Path(engine)))
+    except Exception:
+        return None
+    text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    return text if "--" in text else None

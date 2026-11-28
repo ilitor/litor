@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+FITS = "fits"
+SLOWER = "may run slower"
+
 _GB = 1e9
 _TABLE_BYTES = {"qwen": 28_800_138_432, "swift": 28_800_138_432, "coder": 28_800_138_432, "unsloth": 28_800_138_432, "nvfp4": 51_200_246_176}
 _BIG_UNSLOTH = ("UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0")
@@ -25,3 +28,5 @@ def card_room_gb(cards: list[dict] | None) -> float:
         best = max(best, gb)
     return best
 
+def label(size_gb: float, ram_gb: float | None, vram_gb: float | None) -> str:
+    return FITS if float(size_gb) <= float(ram_gb or 0.0) + float(vram_gb or 0.0) else SLOWER

@@ -14,8 +14,50 @@ FORBIDDEN_ARGS = {
     "--slots": "session files do not support parallel slots",
 }
 HEAL_COOLDOWN_S = 60.0
+HEARTBEAT_S = 5.0
+
 class SplitConfigError(ValueError):
     pass
+
+def split_spec(cfg: dict) -> dict | None:
+    raw = cfg.get("split_serve")
+    if raw is None or raw is False:
+        return None
+    if not isinstance(raw, dict):
+        raise SplitConfigError('"split_serve" must be {"prefill_gpu": N, "decode_gpu": M}, not ' + repr(raw))
+    unknown = sorted(set(raw) - KNOWN_KEYS)
+    if unknown:
+        raise SplitConfigError(f'"split_serve" has no key {unknown[0]!r} (keys: {", ".join(sorted(KNOWN_KEYS))})')
+    cards = []
+    for k in ("prefill_gpu", "decode_gpu"):
+        v = raw.get(k)
+        if isinstance(v, str) and v.strip().isdigit():
+            v = int(v.strip())
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise SplitConfigError(f'"split_serve" needs "{k}": the number of a card (0, 1, ...), not {v!r}')
+        cards.append(v)
+    if cards[0] == cards[1]:
+        raise SplitConfigError(f'"split_serve": prefill_gpu and decode_gpu are both card {cards[0]}; each engine needs a '
+                               "card of its own")
+    out = {"prefill_gpu": cards[0], "decode_gpu": cards[1]}
+    n = raw.get("min_prompt_tokens", MIN_TOKENS)
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise SplitConfigError(f'"split_serve": "min_prompt_tokens" must be a number of tokens (0 or more), not {n!r}')
+    out["min_prompt_tokens"] = n
+    d = raw.get("dir")
+    if d is not None and (not isinstance(d, str) or not d.strip()):
+        raise SplitConfigError(f'"split_serve": "dir" must be a folder name, not {d!r}')
+    out["dir"] = d
+    sa = raw.get("shared_arena", True)
+    if not (isinstance(sa, bool) or (isinstance(sa, str) and sa.strip())):
+        raise SplitConfigError(f'"split_serve": "shared_arena" must be true, false or a file name, not {sa!r}')
+    out["shared_arena"] = sa
+    for k in ("prefill_args", "decode_args"):
+        a = raw.get(k, [])
+        if not isinstance(a, list) or not all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in a):
+            raise SplitConfigError(f'"split_serve": "{k}" must be a list of engine arguments')
+        out[k] = [str(x) for x in a]
+    return out
 
 def check_cfg(cfg: dict, spec: dict) -> None:
     if cfg.get("replicas") not in (None, False):

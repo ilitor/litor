@@ -104,6 +104,12 @@ class GpuBusy(RuntimeError):
         super().__init__(message)
         self.retry_after = retry_after
 
+PAGE_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; "
+    "frame-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+)
+
 def unload_wait(value, default: float) -> float:
     if value is None:
         return 0.0
@@ -126,6 +132,11 @@ ENGINE_REQUEST = re.compile(
 _echoing: set[str] = set()
 
 DRAFT_HEAD_FAIL = "the draft head does not fit"
+
+DRAFT_HEAD_HINT = ("a smaller draft vocabulary needs less VRAM: --draft-vocab cyrillic (English, code and the Cyrillic "
+                   "script) or --draft-vocab en (English and code, ~215 MiB less than the default). Start once with "
+                   "it - START-HERE.bat --draft-vocab en (Windows) or ./setup.sh --draft-vocab en - and the model "
+                   "keeps it; or a smaller --context in setup.")
 
 COMMIT_FAIL_HINT = ("Windows could promise only {left:.1f} GiB more memory (RAM + page file) while this start plans {planned:.1f} GiB "
                     "and keeps {floor:.1f} GiB free, so the engine may have run out of memory it can be given while RAM was still "
@@ -330,6 +341,24 @@ def parse_engine_stage_line(line: str) -> list[dict] | None:
         next_layer = last + 1
     return stages
 
+def helper_gpus(cfg: dict, env: dict | None) -> list[tuple[int, str]]:
+    order = visible_device_order(env, cfg.get("backend"))
+    if len(order) < 2:
+        return []
+    args = [str(a) for a in (cfg.get("args") or [])]
+    found: list[tuple[int, str]] = []
+    for i, a in enumerate(args[:-1]):
+        value = args[i + 1]
+        ordinal, role = None, None
+        m = re.fullmatch(r"--expert-cache-device([123])", a)
+        if m and (value == "auto" or (value.isdigit() and int(value) > 0)):
+            ordinal, role = int(m.group(1)), "helper cache"
+        elif a == "--peer-device" and value.isdigit() and int(value) > 0:
+            ordinal, role = int(value), "peer tier"
+        if ordinal is not None and ordinal < len(order) and all(order[ordinal] != g for g, _ in found):
+            found.append((order[ordinal], role))
+    return found
+
 def visible_device_order(env: dict | None, backend: str | None) -> list[int]:
     if backend not in (None, "cuda", "hip"):
         return []
@@ -517,6 +546,42 @@ def engine_binary(exe: str, cfg: dict | None = None) -> str:
             return str(b)
     return exe
 
+def engine_silence_s(cfg: dict) -> float:
+    v = cfg.get("engine_silence_s")
+    if v is None:
+        return ENGINE_SILENCE_S
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise ValueError(f'"engine_silence_s" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
+    return float(v)
+
+def layer_split_value(cfg: dict) -> str:
+    v = cfg.get("layer_split")
+    if v is None or (isinstance(v, str) and v.strip().lower() in ("", "auto")):
+        return "auto"
+    n = len(gpu_list(cfg))
+    items = v if isinstance(v, (list, tuple)) else str(v).split(",") if isinstance(v, (str, int)) else None
+    vals = []
+    for x in items or []:
+        try:
+            if isinstance(x, bool) or isinstance(x, float):
+                raise ValueError
+            vals.append(int(str(x).strip()))
+        except ValueError:
+            vals = None
+            break
+    want = max(n - 1, 1)
+    example = ",".join(str(round(48 * (i + 1) / (want + 1))) for i in range(want))
+    hint = (f'"layer_split" is the first layer of each later GPU, one rising number per GPU after the first '
+            f'({want} for {n} GPUs), not a count of layers per card - e.g. "{example}" (or [{example.replace(",", ", ")}])'
+            f' for an even share of 48 layers, or "auto" (the default) to place them by each card\'s free VRAM')
+    if not vals:
+        raise ValueError(f"{hint}; got {v!r}")
+    if n > 1 and len(vals) != n - 1:
+        raise ValueError(f"{hint}; got {len(vals)} number(s) ({v!r}) for {n} GPUs")
+    if vals[0] < 2 or any(b <= a for a, b in zip(vals, vals[1:])):
+        raise ValueError(f"{hint}; got {v!r}, which does not rise from 2 or more")
+    return ",".join(str(x) for x in vals)
+
 def layer_split_of(cfg: dict) -> bool:
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
@@ -538,6 +603,31 @@ SPLIT_MAX_LANES = 8
 def parallel_flag_conflicts(cfg: dict) -> bool:
     args = cfg.get("args", [])
     return ("--batch" in args or "--slots" in args) and not cfg.get("split_engine_note")
+
+def parallel_args(cfg: dict, args: list[str]) -> list[str]:
+    if cfg.get("split_engine_note") and "--batch" in args:
+
+        n = cfg.get("parallel")
+        if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
+            args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
+        return []
+    if "--batch" in args or "--slots" in args:
+        return []
+    n = cfg.get("parallel")
+    if n is None or n is False:
+        return []
+    if isinstance(n, bool) or not isinstance(n, int):
+        print(f'[litor] "parallel" must be a whole number of requests (2..{PARALLEL_MAX}), not {n!r}: ignored',
+              flush=True)
+        return []
+    if n <= 1:
+        return []
+
+    if (n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("LITOR_BATCH_MTP", "0") in ("", "0")
+            and not layer_split_of(cfg)):
+        print(f'[litor] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
+              f"{PARALLEL_MAX}", flush=True)
+    return ["--batch", str(n)]
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
 

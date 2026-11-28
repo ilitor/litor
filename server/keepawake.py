@@ -14,3 +14,71 @@ def _windows_call():
     fn.restype = ctypes.c_uint32
     return fn
 
+class KeepAwake:
+    def __init__(self, call=None):
+        self._call = call
+        self._count = 0
+        self._cond = threading.Condition()
+        self._closed = False
+        self._thread = None
+
+    @classmethod
+    def create(cls, enabled: bool, say=print):
+        if not enabled:
+            return None
+        if not sys.platform.startswith("win"):
+            say('[litor] "prevent_sleep" is for Windows only: ignored here', flush=True)
+            return None
+        try:
+            ka = cls(_windows_call())
+        except (ImportError, AttributeError, OSError) as e:
+            say(f'[litor] "prevent_sleep" could not be set up: {e}', flush=True)
+            return None
+        atexit.register(ka.close)
+        say('[litor] prevent_sleep: Windows stays awake while a request is running or queued', flush=True)
+        return ka
+
+    def _loop(self):
+        held = False
+        while True:
+            with self._cond:
+                while not self._closed and (self._count > 0) == held:
+                    self._cond.wait()
+                if self._closed:
+                    break
+                want = self._count > 0
+            try:
+                self._call(ES_CONTINUOUS | ES_SYSTEM_REQUIRED if want else ES_CONTINUOUS)
+                held = want
+            except Exception:
+                held = want
+        try:
+            self._call(ES_CONTINUOUS)
+        except Exception:
+            pass
+
+    def _start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="keep-awake")
+            self._thread.start()
+
+    def acquire(self):
+        with self._cond:
+            if self._closed:
+                return
+            self._count += 1
+            self._start()
+            self._cond.notify_all()
+
+    def release(self):
+        with self._cond:
+            self._count = max(0, self._count - 1)
+            self._cond.notify_all()
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=2)

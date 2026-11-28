@@ -8,6 +8,7 @@ import re
 import threading
 import uuid
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
@@ -305,6 +306,74 @@ def require_messages(messages: list) -> None:
     if not messages:
         raise ValueError("messages must be a non-empty list: send at least one message")
 
+def _order_chat_tool_results(messages: list[dict]) -> None:
+    i = 0
+    while i < len(messages):
+        if messages[i]["role"] != "tool":
+            i += 1
+            continue
+        j = i + 1
+        while j < len(messages) and messages[j]["role"] == "tool":
+            j += 1
+        prev = messages[i - 1] if i else {}
+        calls = [c.get("_call_id") for c in prev.get("tool_calls") or []] if prev.get("role") == "assistant" else []
+        results = [m.get("_call_id") for m in messages[i:j]]
+        if len(calls) == len(results) and all(isinstance(cid, str) and cid for cid in calls + results):
+            if len(set(calls)) == len(calls) and len(set(results)) == len(results) and set(calls) == set(results):
+                rank = {cid: n for n, cid in enumerate(calls)}
+                messages[i:j] = sorted(messages[i:j], key=lambda m: rank[m["_call_id"]])
+        i = j
+    for message in messages:
+        message.pop("_call_id", None)
+        for call in message.get("tool_calls") or []:
+            call.pop("_call_id", None)
+
+def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+    messages = []
+    for i, m in enumerate(_object_list(req.get("messages"), "messages")):
+        role = m.get("role")
+        if role == "developer":
+            role = "system"
+
+        images = role in ("user", "tool", "assistant")
+        content = _check_parts(m.get("content"), f"messages[{i}].content",
+                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+        out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
+        if role == "tool":
+            out["_call_id"] = m.get("tool_call_id")
+        if m.get("reasoning_content"):
+            out["reasoning_content"] = m["reasoning_content"]
+        if m.get("tool_calls"):
+            calls = []
+            for c in _object_list(m["tool_calls"], "tool_calls"):
+                fn = c.get("function", c)
+                if not isinstance(fn, dict):
+                    raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
+                calls.append({"function": {"name": fn.get("name"),
+                                           "arguments": tool_arguments(fn.get("arguments"), declared_parameters(req.get("tools"), fn.get("name")))},
+                              "_call_id": c.get("id")})
+            out["tool_calls"] = calls
+        messages.append(out)
+    _order_chat_tool_results(messages)
+    tools = [t.get("function", t) if t.get("type") == "function" else t
+             for t in _tool_list(req.get("tools"), "function")] or None
+    kwargs = {}
+
+    reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+    given = req.get("reasoning_effort")
+
+    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
+
+    ctk = req.get("chat_template_kwargs") or {}
+    if not isinstance(ctk, dict):
+        raise ValueError("chat_template_kwargs must be an object")
+    for k, v in ctk.items():
+        if k == "enable_thinking" and not v:
+            kwargs = {"enable_thinking": False}
+        elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
+            kwargs.update(effort_kwargs(v))
+    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+
 BILLING_HEADER = "x-anthropic-billing-header:"
 
 def pin_billing_stamp(system: str) -> str:
@@ -373,6 +442,102 @@ def _tool_references(content, deferred: dict):
             if isinstance(p, dict) and p.get("type") == "tool_reference" and isinstance(p.get("tool_name"), str)
             and p["tool_name"] in deferred else p
             for p in content]
+
+def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+    declared = _tool_list(req.get("tools"), None)
+
+    deferred = {t["name"]: _anthropic_tool(t) for t in declared if t.get("defer_loading")}
+
+    shown = {t["name"] for t in declared if t["name"] not in deferred}
+    callable_defs = {}
+    for t in _anthropic_callables(req):
+        callable_defs.setdefault(t["name"], t)
+    messages = []
+    system = req.get("system")
+    if system:
+        messages.append({"role": "system",
+                         "content": pin_billing_stamp(_text_of(_check_parts(system, "system", TEXT_PARTS)))})
+    for i, m in enumerate(_object_list(req.get("messages"), "messages")):
+        content = _check_parts(m.get("content"), f"messages[{i}].content", ANTHROPIC_BLOCKS)
+        if isinstance(content, str):
+            messages.append({"role": m["role"], "content": content})
+            continue
+        if m.get("role") == "user" and _has_image(content) and not any(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            messages.append({"role": "user", "content": _parts_of(content)})
+            continue
+        text, reasoning, calls, parts = [], [], [], []
+        for j, block in enumerate(content or []):
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                text.append(block.get("text", ""))
+                parts.append(block)
+            elif kind in IMAGE_PARTS:
+                parts.append(block)
+            elif kind == "thinking":
+                thinking = block.get("thinking", "")
+                if not isinstance(thinking, str):
+                    raise ValueError(f"messages[{i}].content[{j}].thinking must be a string")
+                reasoning.append(thinking)
+            elif kind == "tool_addition":
+
+                d = _tool_addition(block)
+                if d is None or m.get("role") != "system":
+                    LOGGER.debug("messages[%d].content[%d]: tool_addition %s; left out of the prompt", i, j,
+                                 "without a tool definition" if d is None else f"in a {m.get('role')} message")
+                elif d["name"] not in shown:
+                    shown.add(d["name"])
+                    added = ("<tools>\n" + json.dumps(_anthropic_tool(callable_defs[d["name"]]), ensure_ascii=False) +
+                             "\n</tools>")
+                    text.append(added)
+                    parts.append({"type": "text", "text": added})
+            elif kind == "tool_use":
+                calls.append({"function": {"name": block.get("name"),
+                                           "arguments": tool_arguments(block.get("input"), declared_parameters(req.get("tools"), block.get("name")))},
+                              "_call_id": block.get("id")})
+            elif kind == "tool_result":
+
+                messages.append({"role": "tool", "content": _parts_of(_check_parts(
+                    _tool_references(block.get("content"), deferred),
+                    f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
+                                 "_call_id": block.get("tool_use_id")})
+        if text or calls or reasoning or parts:
+
+            out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
+            if reasoning:
+                out["reasoning_content"] = "".join(reasoning)
+            if calls:
+                out["tool_calls"] = calls
+            messages.append(out)
+
+    _order_chat_tool_results(messages)
+    tools = [_anthropic_tool(t) for t in declared if t["name"] not in deferred] or None
+    kwargs = {}
+
+    thinking = req.get("thinking")
+    effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
+
+    bt = thinking.get("budget_tokens") if isinstance(thinking, dict) and thinking.get("type") != "disabled" else None
+    if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0 and req.get("reasoning_budget_tokens") is None:
+        req["reasoning_budget_tokens"] = bt
+    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+        kwargs["enable_thinking"] = False
+    elif effort:
+        kwargs.update(effort_kwargs(effort))
+    elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
+        kwargs.update(budget_effort(thinking["budget_tokens"]))
+    elif thinking is None and not req.get("reasoning_budget_tokens") and not think_unasked:
+
+        kwargs["enable_thinking"] = False
+    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+
+@dataclass
+class ToolCall:
+    name: str
+    arguments: dict
+    id: str = field(default_factory=lambda: "call_" + uuid.uuid4().hex[:24])
 
 @dataclass
 class Event:
@@ -679,6 +844,42 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
         else:
             return text.find(CALL_END, pos)
 
+def tool_choice_of(tool_choice) -> tuple[str, str | None]:
+    if tool_choice is None:
+        return "auto", None
+    if isinstance(tool_choice, str):
+        return (tool_choice, None) if tool_choice in ("auto", "none", "required") else ("unknown", None)
+    if isinstance(tool_choice, dict):
+        kind = tool_choice.get("type")
+        if kind in ("auto", "none"):
+            return kind, None
+        if kind in ("any", "required"):
+            return "required", None
+        if kind in ("function", "tool"):
+            fn = tool_choice.get("function")
+            name = (fn.get("name") if isinstance(fn, dict) else None) or tool_choice.get("name")
+            if isinstance(name, str) and name:
+                return "named", name
+    return "unknown", None
+
+def forced_call(tool_choice, tools: list[dict] | None, callable_tools: list[dict] | None = None) -> str | None:
+    kind, name = tool_choice_of(tool_choice)
+    names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
+    if kind == "named" and name not in names and any(
+            isinstance(t, dict) and t.get("name") == name for t in callable_tools or []):
+        return CALL_START + f"\n<function={name}>\n"
+    if kind in ("auto", "none"):
+        return None
+    if kind == "required" and len(names) == 1:
+        kind, name = "named", next(iter(names))
+    if kind == "required" and names:
+        return CALL_START + "\n"
+    if kind == "named" and name in names:
+        return CALL_START + f"\n<function={name}>\n"
+    print(f"[litor] tool_choice {json.dumps(tool_choice)[:200]} is not supported here (or names no tool of the "
+          "request): the model decides, as with \"auto\"", flush=True)
+    return None
+
 PARAM_START = "<parameter="
 
 def function_end(text: str) -> int:
@@ -909,6 +1110,42 @@ _SKIP = object()
 
 def _declares(declared, kind: str) -> bool:
     return declared == kind or (isinstance(declared, list) and kind in declared)
+
+def coerce_value(value: str, declared, notes: list | None = None):
+    if declared == "string" or declared == ["string"]:
+        return value
+    boolean = declared == "boolean" or (isinstance(declared, list) and "boolean" in declared and "string" not in declared)
+    if boolean and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    s = value.strip()
+    if declared is not None and not _declares(declared, "string") and (not s or s.lower() in ("null", "none")):
+        return None if _declares(declared, "null") else _SKIP
+    try:
+        v = json.loads(value)
+    except ValueError:
+        if not _declares(declared, "string"):
+
+            if _declares(declared, "integer") and re.fullmatch(r"[+-]?[0-9]+", s):
+                return int(s)
+            if _declares(declared, "number") and re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", s):
+                n = float(s)
+                if math.isfinite(n):
+                    return n
+        if not value.lstrip().startswith(("[", "{", "`")) or _declares(declared, "string"):
+            return value
+        try:
+            v = lenient_json(value)
+        except (ValueError, RecursionError):
+            return value
+        if notes is not None:
+            notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
+        return v
+    if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return coerce_value(v, declared, notes)
+    return v
 
 def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = None, recover: bool = False) -> ToolCall:
     body = body.strip()

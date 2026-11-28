@@ -18,6 +18,17 @@ LOCAL_SUFFIX = "-local"
 _LIB = re.compile(r"\.(so(\.\d+)*|dll|dylib)$", re.IGNORECASE)
 _HELPERS = ("litor-vision", "litor-vision.exe", "litor-vision-hip", "litor-vision-hip.exe", "litor-vision-sycl", "litor-vision-sycl.exe")
 
+class AddBuildError(ValueError):
+    def __init__(self, message: str, exit_code: int = 2):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+def _entrypoint(folder: Path) -> Path:
+    for name in ("litor.exe", "litor") if os.name == "nt" else ("litor",):
+        if (folder / name).is_file():
+            return folder / name
+    raise AddBuildError(f"{folder} has no engine program (litor{'.exe' if os.name == 'nt' else ''}): give the folder `./setup --build` wrote it to", 2)
+
 def _build_record(folder: Path) -> dict:
     try:
         data = json.loads((folder / "BUILD.json").read_text(encoding="utf-8-sig"))

@@ -128,6 +128,65 @@ def load(profile: str, operation_id: str) -> dict:
         return {**record, "completion_unverified": True}
     return record
 
+def list_runs(profile: str, *, limit: int = 20) -> list[dict]:
+    if not 1 <= limit <= 100:
+        raise ProfileError("operation list limit must be 1..100")
+    directory = _directory(profile)
+    if not directory.exists():
+        return []
+    paths = sorted((path for path in directory.glob("*.json") if ID.fullmatch(path.stem)),
+                   key=lambda path: path.lstat().st_mtime, reverse=True)
+    items = []
+    for path in paths[:limit]:
+        try:
+            record = _load_file(path, profile)
+            items.append({"operation_id": record["operation_id"], "recipe": record.get("recipe"),
+                          "origin": "recipe" if record["schema_version"] == 1 else "direct",
+                          "kind": record["kind"], "state": record["state"],
+                          "started_at": record["started_at"], "finished_at": record.get("finished_at"),
+                          "completion_unverified": record["state"] == "running"})
+        except ProfileError as exc:
+            items.append({"operation_id": path.stem, "error": str(exc)})
+    return items
+
+def _prune(directory: Path, profile: str) -> None:
+    paths = sorted((path for path in directory.glob("*.json") if ID.fullmatch(path.stem)),
+                   key=lambda path: path.lstat().st_mtime)
+    count = len(paths)
+    for path in paths:
+        if count < MAX_RECORDS:
+            break
+        try:
+            record = _load_file(path, profile)
+        except ProfileError:
+            continue
+        if record["state"] in TERMINAL:
+            path.unlink()
+            (directory / f"{path.stem}.progress.json").unlink(missing_ok=True)
+            (directory / f"{path.stem}.cancel").unlink(missing_ok=True)
+            count -= 1
+    if count >= MAX_RECORDS:
+        raise ProfileError("operation journal is full; archive completed records before running another action", 5)
+
+def _save_new(profile: str, record: dict) -> dict:
+    directory = _directory(profile, create=True)
+    path = _path(profile, record["operation_id"])
+    with profiles._lock(_lock_name(profile)):
+        _prune(directory, profile)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(path, flags, 0o600)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(_bytes(record))
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    return record
+
 def begin(profile: str, recipe: str, kind: str, recipe_revision: str,
           profile_revision: str, *, intent: dict | None = None) -> dict:
     if intent is None:

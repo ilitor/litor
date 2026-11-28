@@ -171,7 +171,21 @@ namespace
 
         const void *nq[3] = {};
         ink_norms norms;
-();
+        const bool skip_q = [&]
+        {
+            if (!g_mma || n_tok < g_mma_min || m.has_dense)
+                return false;
+            static const bool dmmq = []
+            {
+                const char *v = std::getenv("LITOR_INK_DMMQ");
+                return v && *v == '1';
+            }();
+            if (dmmq)
+                return false;
+            auto ok = [](const mat_t &w)
+            { return dequant_bf16_supported(w.type) || w.type == 18; };
+            return ok(lay.wq) && ok(lay.rel) && ok(lay.gate) && ok(lay.wk) && ok(lay.wv);
+        }();
         for (int j = 0; j < 3; ++j)
         {
             if (j > 0 && in[j] == in[0] && lay.norm[j] == lay.norm[0])

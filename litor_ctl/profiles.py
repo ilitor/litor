@@ -47,6 +47,58 @@ def _bytes(profile: dict) -> bytes:
 def _revision(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
+def parse_assignment(text: str) -> tuple[str, object]:
+    key, sep, raw = text.partition("=")
+    if not sep or key not in OVERRIDE_KEYS:
+        raise ProfileError(f"expected one of {', '.join(sorted(OVERRIDE_KEYS))} as KEY=VALUE")
+    if key in ("port", "parallel", "max_queue"):
+        try:
+            value: object = int(raw)
+        except ValueError:
+            raise ProfileError(f"{key} must be a whole number") from None
+    elif key == "queue_timeout":
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ProfileError("queue_timeout must be a number of seconds") from None
+    elif key == "batch_groups":
+        if raw == "auto":
+            value = raw
+        else:
+            try:
+                value = int(raw)
+            except ValueError:
+                raise ProfileError("batch_groups must be auto or a positive whole number") from None
+    elif key in ("offline", "batch_telemetry"):
+        if raw not in ("true", "false"):
+            raise ProfileError(f"{key} must be true or false")
+        value = raw == "true"
+    else:
+        value = raw
+    validate_overrides({key: value})
+    return key, value
+
+def validate_overrides(overrides: object) -> dict:
+    if not isinstance(overrides, dict) or set(overrides) - OVERRIDE_KEYS:
+        raise ProfileError("overrides must contain only supported serving settings")
+    for key, value in overrides.items():
+        if key == "host" and (not isinstance(value, str) or not value or any(c.isspace() for c in value)):
+            raise ProfileError("host must be a nonempty address without whitespace")
+        if key == "port" and (type(value) is not int or not 0 <= value <= 65535):
+            raise ProfileError("port must be in 0..65535")
+        if key == "parallel" and (type(value) is not int or not 1 <= value <= 1024):
+            raise ProfileError("parallel must be in 1..1024")
+        if key == "max_queue" and (type(value) is not int or not 0 <= value <= 4096):
+            raise ProfileError("max_queue must be in 0..4096")
+        if key == "queue_timeout" and (type(value) not in (int, float) or not math.isfinite(value)
+                                        or not 0.1 <= value <= 600):
+            raise ProfileError("queue_timeout must be finite seconds in 0.1..600")
+        if key == "batch_groups" and value != "auto" and (type(value) is not int or not 1 <= value <= 1024):
+            raise ProfileError("batch_groups must be auto or in 1..1024")
+        if key in ("offline", "batch_telemetry") and type(value) is not bool:
+            raise ProfileError(f"{key} must be true or false")
+    return overrides
+
 def read_run_config(path: Path) -> dict:
     try:
         cfg = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -110,6 +162,67 @@ def list_profiles() -> list[dict]:
             result.append({"id": path.stem, "error": str(exc)})
     return result
 
+@contextmanager
+def _lock(name: str):
+    directory = profile_dir()
+    _private_mkdir(directory, parents=True, exist_ok=True)
+    lock = directory / f".{_name(name)}.lock"
+    with open(lock, "a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            if not stream.read(1):
+                stream.write(b"0")
+                stream.flush()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+def _atomic(path: Path, data: bytes) -> None:
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _atomic_mod.replace(temp_name, path)
+        if os.name != "nt":
+            try:
+                parent_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(parent_fd)
+                finally:
+                    os.close(parent_fd)
+            except OSError:
+
+                pass
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+def set_values(name: str, assignments: list[str]) -> tuple[dict, str, str]:
+    proposed, revision = propose_values(name, assignments)
+    saved, new_revision = save(name, proposed, expected_revision=revision)
+    return saved, revision, new_revision
+
+def propose_values(name: str, assignments: list[str]) -> tuple[dict, str]:
+    current, revision = load(name)
+    changed = {key: value for key, value in (parse_assignment(item) for item in assignments)}
+    proposed = {**current, "overrides": {**current["overrides"], **changed}}
+    validate_profile(proposed, expected_name=name)
+    return proposed, revision
+
 def history(name: str) -> list[dict]:
     _name(name)
     directory = profile_dir() / ".history" / name
@@ -122,6 +235,60 @@ def history(name: str) -> list[dict]:
     return [{"revision": current, "current": True},
             *sorted((item for item in entries if item["revision"] != current),
                     key=lambda item: item["saved_at"], reverse=True)]
+
+def rollback(name: str, target_revision: str) -> tuple[dict, str, str]:
+    _name(name)
+    if not re.fullmatch(r"[0-9a-f]{16}", target_revision):
+        raise ProfileError("rollback target must be a full 16-character revision")
+    _, current_revision = load(name)
+    path = profile_dir() / ".history" / name / f"{target_revision}.json"
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ProfileError("profile history must be a regular file", 5)
+        data = path.read_bytes()
+        if _revision(data) != target_revision:
+            raise ProfileError("profile history content does not match its revision", 5)
+        target = validate_profile(json.loads(data.decode("utf-8")), expected_name=name)
+    except FileNotFoundError:
+        raise ProfileError(f"profile revision {target_revision} was not found", 5) from None
+    except (OSError, UnicodeError, ValueError) as exc:
+        if isinstance(exc, ProfileError):
+            raise
+        raise ProfileError(f"cannot read profile history ({type(exc).__name__})", 5) from None
+    saved, new_revision = save(name, target, expected_revision=current_revision)
+    return saved, current_revision, new_revision
+
+def edit(name: str) -> tuple[dict, str, str]:
+    current, revision = load(name)
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if not editor:
+        raise ProfileError("set VISUAL or EDITOR, or use litor profile set")
+    command = shlex.split(editor, posix=os.name != "nt")
+    if not command:
+        raise ProfileError("VISUAL or EDITOR is empty")
+    fd, temp_name = tempfile.mkstemp(prefix=f".{name}-edit-", suffix=".json", dir=profile_dir())
+    keep_draft = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(_bytes(current))
+        result = subprocess.run([*command, temp_name], check=False)
+        if result.returncode:
+            keep_draft = True
+            raise ProfileError(f"editor exited with status {result.returncode}; draft kept at {temp_name}", 6)
+        try:
+            proposed = json.loads(Path(temp_name).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            keep_draft = True
+            raise ProfileError(f"edited profile is not valid JSON ({type(exc).__name__}); draft kept at {temp_name}") from None
+        try:
+            saved, new_revision = save(name, proposed, expected_revision=revision)
+        except ProfileError as exc:
+            keep_draft = True
+            raise ProfileError(f"{exc}; draft kept at {temp_name}", exc.exit_code) from None
+        return saved, revision, new_revision
+    finally:
+        if not keep_draft:
+            Path(temp_name).unlink(missing_ok=True)
 
 def resolve(ref: str) -> tuple[Path, dict | None, str | None]:
     path = Path(ref).expanduser()

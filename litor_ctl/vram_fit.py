@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
+
 CHUNK_STEPS = (1024, 512, 256)
 RESERVE_FLOOR_MIB = 100
 AUTO_CHUNK = 2048
@@ -77,6 +79,20 @@ def measured(model: str, slots: int, vendor: str, drafter: str = "mtp") -> bool:
         return False
     return slots >= 2 or str(vendor or "").lower() in SINGLE_MEASURED_VENDORS
 
+def slack_mib(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: int = 300, prefill="auto",
+              vendor: str = "intel", slots: int = 0, kv_resident: int = 0, drafter: str = "mtp") -> float:
+    gap = GAP_MIB.get(str(vendor or "").lower(), GAP_OTHER_MIB)
+    prompt = PROMPT_BASE_MIB + PROMPT_PER_TOKEN_MIB * chunk_of(prefill)
+    base = base_mib(model)
+    extra = 0.0
+    main = session_mib(ctx, kv, 0)
+    if measured(model, slots, vendor, drafter):
+        base = slotted_base_mib(model, vendor, drafter)
+        main = session_mib(ctx, kv, kv_resident)
+        if slots >= 2:
+            extra = min(int(slots), SLOTS_MAX) * main
+    return vram_gb * 1024 - gap - base - main - extra - HEAD_MIB - max(int(reserve_mib), 0) - prompt
+
 def needed_mib(model: str = "", slots: int = 0, vendor: str = "intel", drafter: str = "mtp") -> float:
     if measured(model, slots, vendor, drafter):
         if slots >= 2 and str(vendor or "").lower() in WORKING_CACHE_MIB:
@@ -84,8 +100,25 @@ def needed_mib(model: str = "", slots: int = 0, vendor: str = "intel", drafter: 
         return SLOT_RUN_MIN * SLOT_SLOTTED_MIB + MARGIN_MIB
     return MIN_SLOTS * SLOT_MIB + MARGIN_MIB
 
+def fits(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: int = 300, prefill="auto", vendor: str = "intel", slots: int = 0,
+         kv_resident: int = 0, drafter: str = "mtp") -> bool:
+    return slack_mib(model, vram_gb, ctx, kv, reserve_mib, prefill, vendor, slots, kv_resident, drafter) >= needed_mib(model, slots, vendor, drafter)
+
 def ctx_label(ctx: int) -> str:
     return f"{ctx // 1024}K" if ctx % 1024 == 0 else f"{ctx} tokens"
+
+@dataclass
+class Fit:
+    ctx: int
+    reserve_mib: int
+    prefill: str | None = None
+    changed: bool = False
+    fits: bool = True
+    slack_mib: float = 0.0
+    line: str = ""
+    changes: list = field(default_factory=list)
+    kv_resident: int | None = None
+    slots: int = 0
 
 def _result(title, vram_gb, ctx, reserve0, prefill0, kvr0, reserve, chunk, kvr, slack, ok) -> Fit:
     changes = []
@@ -111,6 +144,51 @@ def drafter_of(args: list) -> str:
     if val("--draft") == "dflash2":
         return "dflash2" if val("--draft-fallback") == "none" else "dflash2+mtp"
     return "mtp" if "--mtp" in a[:-1] else "none"
+
+def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None) -> tuple[list, int | None, str]:
+    n = cfg.get("parallel")
+    n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 2 else 0
+    if not vram_mib or backend in (None, "", "metal"):
+        return args, None, ""
+    if cfg.get("layer_split") or "--layer-split" in args:
+        return args, None, ""
+
+    def flag(name):
+        return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+
+    res_s = flag("--kv-resident")
+    kv_resident = int(res_s) if res_s and str(res_s).isdigit() else 0
+    ctx_s = flag("--max-context")
+    ctx = int(ctx_s) if ctx_s and str(ctx_s).isdigit() else 131072
+    reserve_s = flag("--vram-reserve-mib")
+    reserve = int(reserve_s) if reserve_s and str(reserve_s).isdigit() else 700
+    user = [str(a) for a in (cfg.get("user_args") or [])]
+    model = str(cfg.get("model_name") or flag("--native") or "")
+    vendor = {"sycl": "intel", "cuda": "cuda", "hip": "hip"}.get(str(backend), "other")
+    if not n and ("--batch" in args or "--slots" in args):
+        b = flag("--batch") or flag("--slots") or "0"
+        n = int(b) if str(b).isdigit() and int(b) >= 2 else 0
+    pf = flag("--prefill") or "auto"
+    fr = plan(model, float(vram_mib) / 1024.0, ctx, flag("--kv") or "int8", reserve, pf, vendor, title=str(cfg.get("model_name") or "This model"),
+              ctx_fixed=True, reserve_fixed=(vendor in SINGLE_MEASURED_VENDORS) or ("--vram-reserve-mib" in user),
+              prefill_fixed=not str(pf).startswith("auto"), slots=n, kv_resident=kv_resident, drafter=drafter_of(args),
+              kv_fixed="--kv-resident" in user)
+    if not fr.changed:
+        return args, None, fr.line
+    out = list(args)
+    if fr.kv_resident is not None:
+        if "--kv-resident" in out:
+            out[out.index("--kv-resident") + 1] = str(fr.kv_resident)
+        else:
+            out += ["--kv-resident", str(fr.kv_resident)]
+    if fr.prefill is not None and "--prefill" in out:
+        out[out.index("--prefill") + 1] = fr.prefill
+    if fr.reserve_mib != reserve and vendor not in SINGLE_MEASURED_VENDORS:
+        if "--vram-reserve-mib" in out:
+            out[out.index("--vram-reserve-mib") + 1] = str(fr.reserve_mib)
+        else:
+            out += ["--vram-reserve-mib", str(fr.reserve_mib)]
+    return out, None, fr.line
 
 def fit_context(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: int = 300, vendor: str = "intel") -> int:
     return int(ctx)

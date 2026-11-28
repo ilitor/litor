@@ -46,6 +46,19 @@ def _is_system(full: str) -> bool:
         return True
     return False
 
+def _can_write(folder: Path) -> bool:
+    probe = folder / f".litor-write-test-{uuid.uuid4().hex[:8]}"
+    try:
+        with open(probe, "wb") as fh:
+            fh.write(b"x")
+    except OSError:
+        return False
+    try:
+        probe.unlink()
+    except OSError:
+        pass
+    return True
+
 def words(problem_: tuple[str, str]) -> str:
     return f"{problem_[0]} {problem_[1]}".strip()
 

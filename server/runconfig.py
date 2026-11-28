@@ -30,12 +30,125 @@ EDITABLE = [
     ("vram_reserve_mib", ("arg", "--vram-reserve-mib"),
      "VRAM in MiB the engine leaves free for other programs (engine default 700)"),
 ]
+SPEC = {k: kind for k, kind, _ in EDITABLE}
+
 def _arg(cfg: dict, flag: str):
     a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
     if flag in a[:-1]:
         v = str(a[a.index(flag) + 1])
         return int(v) if v.isdigit() else v
     return None
+
+def value_of(cfg: dict, key: str):
+    kind = SPEC[key]
+    if isinstance(kind, tuple) and kind[0] == "sampling":
+        s = cfg.get("sampling")
+        return s.get(key.split(".", 1)[1]) if isinstance(s, dict) else None
+    if isinstance(kind, tuple) and kind[0] == "arg":
+        return _arg(cfg, kind[1])
+    return cfg.get(key)
+
+def view(cfg: dict, path: str | Path) -> dict:
+    out = []
+    for key, kind, help_ in EDITABLE:
+        k = kind[0] if isinstance(kind, tuple) else kind
+        out.append({"key": key, "value": value_of(cfg, key), "help": help_,
+                    "kind": "number" if k in ("sampling", "arg", "int>=0", "num>=0") else k,
+                    **({"choices": kind[1]} if k == "enum" else {})})
+    return {"file": Path(path).name, "keys": out,
+            "note": "Saved to the run config; used from the next start of the model."}
+
+def _number(key, v, whole=False, lo=0.0, hi=None, lo_open=False):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (whole and v != int(v)) or \
+            (v <= lo if lo_open else v < lo) or (hi is not None and v > hi):
+        rng = f"{'more than' if lo_open else 'at least'} {lo:g}" + (f" and at most {hi:g}" if hi is not None else "")
+        raise ValueError(f"{key}: expected a {'whole ' if whole else ''}number, {rng}, not {v!r}")
+    return int(v) if whole else v
+
+def check(key: str, v, cfg: dict):
+    if key not in SPEC:
+        raise ValueError(f"{key!r} cannot be changed here (only the keys the Settings view lists)")
+    if v is None:
+        return None
+    kind = SPEC[key]
+    k = kind[0] if isinstance(kind, tuple) else kind
+    if k == "bool":
+        if not isinstance(v, bool):
+            raise ValueError(f"{key}: expected true or false, not {v!r}")
+        if key == "lazy_load" and v and cfg.get("vision"):
+            raise ValueError("lazy_load: lazy loading is text-only, and this model reads images (\"vision\")")
+        return v
+    if k == "enum":
+        if v not in kind[1]:
+            raise ValueError(f"{key}: expected one of {', '.join(kind[1])}, not {v!r}")
+        return v
+    if k == "names":
+        if isinstance(v, str):
+            v = [x.strip() for x in v.split(",") if x.strip()]
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() and len(x) <= 128 for x in v):
+            raise ValueError(f"{key}: expected a list of model names, not {v!r}")
+        return v or None
+    if k == "int>=0":
+        return _number(key, v, whole=True)
+    if k == "num>=0":
+        return _number(key, v)
+    if k == "arg":
+        return _number(key, v, whole=True)
+    rule = kind[1]
+    if rule == "num>=0":
+        return float(_number(key, v))
+    if rule == "0<x<=1":
+        return float(_number(key, v, hi=1, lo_open=True))
+    if rule == "0<=x<=1":
+        return float(_number(key, v, hi=1))
+    return _number(key, v, whole=True, lo=1, hi=64)
+
+def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError('send {"set": {"<key>": <value or null>, ...}}')
+    checked = {k: check(k, v, cfg) for k, v in changes.items()}
+    new = json.loads(json.dumps(cfg))
+    changed = []
+    for key, v in checked.items():
+        if value_of(new, key) == v:
+            continue
+        kind = SPEC[key]
+        if isinstance(kind, tuple) and kind[0] == "sampling":
+            s = dict(new.get("sampling") or {}) if isinstance(new.get("sampling"), dict) else {}
+            sub = key.split(".", 1)[1]
+            if v is None:
+                s.pop(sub, None)
+            else:
+                s[sub] = v
+            if s:
+                new["sampling"] = s
+            else:
+                new.pop("sampling", None)
+        elif isinstance(kind, tuple) and kind[0] == "arg":
+            a = list(new.get("args") or [])
+            flag = kind[1]
+            if flag in a[:-1]:
+                i = a.index(flag)
+                if v is None:
+                    del a[i:i + 2]
+                else:
+                    a[i + 1] = str(v)
+            elif v is not None:
+                a += [flag, str(v)]
+            new["args"] = a
+            mine = user_args.set_flag(user_args.capture(new), flag, v)
+            if mine:
+                new[user_args.USER_KEY] = mine
+            else:
+                new.pop(user_args.USER_KEY, None)
+            if user_args.WRITTEN_KEY in new:
+                new[user_args.WRITTEN_KEY] = list(a)
+        elif v is None:
+            new.pop(key, None)
+        else:
+            new[key] = v
+        changed.append(key)
+    return new, changed
 
 def save(path: str | Path, cfg: dict) -> Path:
     path = Path(path)

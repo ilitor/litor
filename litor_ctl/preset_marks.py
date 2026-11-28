@@ -29,6 +29,51 @@ def _read(path: Path) -> dict:
         return {"schema_version": SCHEMA_VERSION, "pending": []}
     return data
 
+def _write(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp = tempfile.mkstemp(prefix=".recheck-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=1, sort_keys=True)
+            stream.write("\n")
+        _atomic_mod.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
 def pending(base: Path | None = None) -> list[dict]:
     return list(_read(marks_path(base))["pending"])
 
+def mark_engine_changed(before: dict | None, after: dict, *, base: Path | None = None,
+                        now: dt.datetime | None = None) -> dict | None:
+    if before is None:
+        return None
+    if all(before.get(key) == after.get(key) for key in IDENTITY_KEYS):
+        return None
+    path = marks_path(base)
+    data = _read(path)
+    when = (now or dt.datetime.now(dt.timezone.utc)).isoformat()
+    mark = {"id": uuid.uuid4().hex, "reason": "engine_changed", "component": "litor-engine",
+            "from": {k: before.get(k) for k in IDENTITY_KEYS}, "to": {k: after.get(k) for k in IDENTITY_KEYS},
+            "marked_at": when}
+
+    older = [m for m in data["pending"] if m.get("reason") == "engine_changed"]
+    if older:
+        mark["from"] = older[0]["from"]
+        data["pending"] = [m for m in data["pending"] if m.get("reason") != "engine_changed"]
+        if all(mark["from"].get(k) == mark["to"].get(k) for k in IDENTITY_KEYS):
+            _write(path, data)
+            return None
+    data["pending"].append(mark)
+    _write(path, data)
+    return mark
+
+def clear(mark_id: str, base: Path | None = None) -> bool:
+    path = marks_path(base)
+    data = _read(path)
+    kept = [m for m in data["pending"] if m.get("id") != mark_id]
+    if len(kept) == len(data["pending"]):
+        return False
+    data["pending"] = kept
+    _write(path, data)
+    return True

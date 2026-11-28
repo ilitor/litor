@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from litor_ctl import user_args
@@ -21,6 +22,29 @@ ANSWER_NOTICE_UNSTEADY = {
 def default_unsteady(ctx: "Context") -> bool:
     return ctx.backend == "sycl" or condition_holds("resident_ram", ctx)
 
+@dataclass(frozen=True)
+class Arm:
+
+    id: str
+    label: str
+    answer: str
+    set_args: dict[str, Any] = field(default_factory=dict)
+    env: dict[str, str | None] = field(default_factory=dict)
+    families: tuple[str, ...] = ("flash-next",)
+    backends: tuple[str, ...] = ("cuda", "hip")
+    classes: tuple[str, ...] = ()
+    needs: tuple[str, ...] = ()
+    goals: tuple[str, ...] = ("speed", "coding", "chat", "room")
+    ram_delta_mib: int = 0
+    deep_only: bool = False
+
+    metric: str = "decode"
+
+    dynamic: dict[str, str] = field(default_factory=dict)
+
+    def requires_flags(self) -> list[str]:
+        return [f for f in self.set_args if self.set_args[f] is not None]
+
 PER_REQUEST: tuple[dict[str, Any], ...] = (
     {"key": "pcie_frac", "values": (0.2, 0.35, 0.0), "backends": ("cuda", "hip", "sycl"),
      "label": "PCIe share", "answer": "placement"},
@@ -30,12 +54,73 @@ PER_REQUEST: tuple[dict[str, Any], ...] = (
      "answer": "exact"},
 )
 
+BOUNDS: dict[str, dict[str, Any]] = {
+    "--spec": {"choices": (3, 4)},
+    "--spec-min-p": {"min": 0.3, "max": 0.7},
+    "--mtp": {"choices": (1, 2, 3), "numeric_only": True},
+    "--pcie-frac": {"min": 0.0, "max": 0.55},
+    "--adapt-every": {"min": 1, "max": 4},
+    "--adapt-swaps": {"min": 80, "max": 160},
+    "--adapt-decay": {"min": 0.7, "max": 0.97},
+    "--hybrid-rows": {"min": 64, "max": 256},
+    "--host-core": {"choices": ("first", "last")},
+    "--kv-resident": {"choices": (32768, 49152, 65536)},
+    "--prefill": {"choices": ("auto", "auto:16384", "auto:32768", 2048, 4096)},
+}
+
+NEVER: tuple[dict[str, Any], ...] = (
+    {"env": "LITOR_SH_STREAM", "when": ("gfx12",), "reason": "it halves decode speed on this graphics card"},
+    {"env": "LITOR_SH_STREAM", "when": ("windows_amd_kv_stream",), "reason": "with KV streaming on Windows it made the engine fail on the first request on one RX 6000 PC (#3895)"},
+    {"env": "LITOR_RDNA2_SGEMM", "value": "all", "when": ("gfx12",), "reason": "it makes long prompts five times slower"},
+    {"env": "LITOR_SELECT_SIMT", "reason": "its gain is below the 3% margin"},
+    {"env": "LITOR_HIP_WMMA", "reason": "it changes the numbers (a quality setting)"},
+    {"flag": "--pool-affinity", "when": ("hybrid_cpu",), "values": ("auto", "p-cores"),
+     "reason": "it made answers 47% slower on a CPU with performance and efficiency cores"},
+    {"flag": "--pool-workers", "test": "above_engine_default", "reason": "more helper threads than the engine chose made it 36% slower"},
+    {"flag": "--ple-io", "values": ("ram", "mmap"), "when": ("ram_bound",),
+     "reason": "it needs the table in memory, which this PC does not have to spare (-61% speed)"},
+    {"flag": "--adapt-every", "test": "at_least", "limit": 100000, "reason": "turning the expert re-balancing off cost 3% to 44%"},
+    {"flag": "--kv-resident", "test": "kv_resident", "reason": "below the context it made answers 22% to 34% slower (and changes them) except at 128K, where only 49152 and 65536 were measured as flat or better"},
+    {"flag": "--pcie-frac", "test": "at_least", "limit": 0.75, "when": ("pcie_bound",),
+     "reason": "a high PCIe share made answers 14% to 37% slower"},
+    {"flag": "--prefill", "test": "fixed_below_auto", "reason": "smaller prompt chunks made long prompts 11% to 75% slower"},
+    {"flag": "--expert-vram", "test": "without_prefill", "families": ("qwen36",),
+     "reason": "without a matching prompt chunk it made prompts 44% slower"},
+    {"flag": "--spec", "test": "at_least", "limit": 6, "reason": "wider speculative windows were 4% to 16% slower"},
+    {"flag": "--spec", "test": "at_most", "limit": 2, "families": ("flash-next",), "reason": "a 2-token window was 4% to 11% slower"},
+    {"flag": "--lookup-chain", "reason": "it was 3% to 8.5% slower"},
+    {"flag": "--vram-reserve-mib", "when": ("vram_le_8g",), "reason": "this card cannot start with a reserve"},
+    {"flag": "--expert-cache", "test": "zero_or_small", "reason": "turning the GPU expert cache off or very small costs speed"},
+    {"flag": "--mtp", "test": "mtp_extreme", "families": ("qwen36",), "reason": "that draft window was 10% to 28% slower"},
+)
+
 ANSWER_OF_FLAG: dict[str, str] = {
     "--expert-cache": "placement", "--vram-reserve-mib": "placement", "--adapt-every": "placement",
     "--adapt-swaps": "placement", "--adapt-decay": "placement", "--adapt-min-gain": "placement",
     "--pcie-frac": "placement", "--spec": "placement", "--mtp": "placement", "--lookup-chain": "placement",
     "--kv": "quality", "--adapt-async": "nonrepeatable",
 }
+
+@dataclass
+class Context:
+
+    backend: str = "cuda"
+    family: str = "flash-next"
+    gpu_count: int = 1
+    vram_mib: int = 0
+    ram_gib: int = 0
+    model_gib: float = 0.0
+    hybrid_cpu: bool = False
+    logical_threads: int = 0
+    arch: str | None = None
+    context_tokens: int = 32768
+    goal: str = "speed"
+    use: str = "chat"
+    allow_placement: bool = False
+    allow_nonrepeatable: bool = False
+    facts: dict[str, Any] = field(default_factory=dict)
+    engine_flags: Sequence[str] | None = None
+    base_args: list[str] = field(default_factory=list)
 
 def condition_holds(name: str, ctx: Context) -> bool:
     f = ctx.facts
@@ -76,9 +161,83 @@ def _as_number(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
 
+def _prefill_below_auto(value: Any) -> bool:
+    n = _as_number(value)
+    return n is not None and not str(value).startswith("auto")
+
 def check_setting(args: dict[str, Any], env: dict[str, str | None], ctx: Context) -> list[str]:
     never, bounds = check_setting_parts(args, env, ctx)
     return never + bounds
+
+def check_setting_parts(args: dict[str, Any], env: dict[str, str | None], ctx: Context) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    ctx_tokens = ctx.context_tokens
+    default_workers = ctx.facts.get("workers")
+    for rule in NEVER:
+        fams = rule.get("families")
+        if fams and ctx.family not in fams:
+            continue
+        if any(not condition_holds(w, ctx) for w in rule.get("when", ())):
+            continue
+        if "env" in rule:
+            if rule["env"] in env and env[rule["env"]] not in (None, "", "0") and \
+                    ("value" not in rule or env[rule["env"]] == rule["value"]):
+                problems.append(f"{rule['env']}: {rule['reason']}")
+            continue
+        flag = rule["flag"]
+        if flag not in args or args[flag] is None:
+            continue
+        value = args[flag]
+        test = rule.get("test")
+        hit = False
+        if "values" in rule:
+            hit = str(value) in rule["values"]
+        elif test is None:
+            hit = True
+        elif test == "above_engine_default":
+            n = _as_number(value)
+            hit = n is not None and default_workers is not None and n > float(default_workers)
+        elif test == "at_least":
+            n = _as_number(value)
+            hit = n is not None and n >= rule["limit"]
+        elif test == "at_most":
+            n = _as_number(value)
+            hit = n is not None and n <= rule["limit"] and flag == "--spec"
+        elif test == "kv_resident":
+            n = _as_number(value)
+            own = _as_number(_current(ctx.base_args, "--kv-resident"))
+
+            hit = n is not None and n < ctx_tokens and n != own and not (ctx_tokens >= 98304 and n in (49152, 65536))
+        elif test == "fixed_below_auto":
+            hit = _prefill_below_auto(value) and ctx.family == "flash-next"
+            if ctx.family == "qwen36":
+                n = _as_number(value)
+                hit = n is not None and n <= 512
+        elif test == "without_prefill":
+            hit = "--prefill" not in args and "--prefill" not in _flags_of(ctx.base_args)
+        elif test == "zero_or_small":
+            n = _as_number(value)
+            hit = n is not None and str(value) != "auto" and n < 0.5 * float(ctx.facts.get("auto_slots") or 0 or 1)
+        elif test == "mtp_extreme":
+            n = _as_number(value)
+            hit = n is not None and (n == 0 or n >= 4)
+        if hit:
+            problems.append(f"{flag} {value}: {rule['reason']}")
+    bound_problems: list[str] = []
+    for flag, value in args.items():
+        bound = BOUNDS.get(flag)
+        if not bound or value is None or value is True:
+            continue
+        if bound.get("numeric_only") and _as_number(value) is None:
+            continue
+        if "choices" in bound and value not in bound["choices"] and str(value) not in [str(c) for c in bound["choices"]]:
+            bound_problems.append(f"{flag} {value}: outside the safe values {list(bound['choices'])}")
+        n = _as_number(value)
+        if n is not None and "min" in bound and n < bound["min"]:
+            bound_problems.append(f"{flag} {value}: below the safe minimum {bound['min']}")
+        if n is not None and "max" in bound and n > bound["max"]:
+            bound_problems.append(f"{flag} {value}: above the safe maximum {bound['max']}")
+    return problems, bound_problems
 
 def keep_warnings(bound_problems: Sequence[str]) -> list[str]:
     return [f"{p.split(': ', 1)[0]}: not tried by the tuner, kept because it is your setting" for p in bound_problems]

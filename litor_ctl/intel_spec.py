@@ -48,6 +48,35 @@ def _spec_group(args: list[str]) -> int:
             return i + 1
     return -1
 
+def plan(args: Any, user: Any, cards: list[dict], mtp_off: bool = False) -> tuple[list[str], str]:
+    out = [str(a) for a in args] if isinstance(args, list) else []
+    if not exactly_two_battlemage(cards) or mtp_off:
+        return out, ""
+    if "--mtp" not in out:
+        return out, ""
+    if any(user_args.flag_of(g) == "--spec" for g in user_args.groups(user)):
+        return out, ""
+    i = _spec_group(out)
+    if i < 0 or out[i] != SETUP_DEFAULT_SPEC:
+        return out, ""
+    out[i] = TWO_CARD_SPEC
+    return out, ("Two Arc B-series cards: --spec 2 instead of 4. With both cards working on neighbouring windows the engine "
+                 "answers as a 2-token window anyway, and --spec 2 is about 20% faster here. To keep your own value, put "
+                 "\"--spec\" and its number in the config's \"user_args\".")
+
+def apply_for_launch(cfg: dict, sysfs: list[dict] | None = None) -> str:
+    if cfg.get("backend") != "sycl":
+        return ""
+    gpu = cfg.get("gpu")
+    if not isinstance(gpu, (list, tuple)) or len(gpu) != 2:
+        return ""
+    try:
+        have = sysfs if sysfs is not None else sysfs_cards()
+        cards = [have[int(i)] for i in gpu if 0 <= int(i) < len(have)]
+    except (TypeError, ValueError):
+        return ""
+    return apply_to_config(cfg, cards) if len(cards) == 2 else ""
+
 def apply_to_config(cfg: dict, cards: list[dict]) -> str:
     args, note = plan(cfg.get("args"), cfg.get("user_args"), cards, mtp_off=cfg.get("mtp") is False)
     if not note:

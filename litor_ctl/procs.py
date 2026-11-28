@@ -71,6 +71,27 @@ def started_epoch(pid: int) -> float | None:
             return None
     return None
 
+def command_line(pid: int) -> list[str] | None:
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part] or None
+        except OSError:
+            return None
+    if psutil is not None:
+        try:
+            return list(psutil.Process(pid).cmdline()) or None
+        except (psutil.Error, OSError):
+            return None
+    if not WINDOWS:
+        try:
+            out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.split() or None
+    return None
+
 def parent_of(pid: int) -> int | None:
     if sys.platform.startswith("linux"):
         try:
@@ -111,6 +132,19 @@ class Ident:
     pid: int
     token: str
     cmd: tuple[str, ...]
+
+def identify(pid: int) -> Ident | None:
+    token = start_token(pid)
+    cmd = command_line(pid)
+    if token is None or not cmd:
+        return None
+    return Ident(pid, token, tuple(cmd))
+
+def is_same(pid: int, token: str, cmd: list[str] | tuple[str, ...] | None) -> bool:
+    if start_token(pid) != token:
+        return False
+    now = command_line(pid)
+    return bool(now) and list(now) == list(cmd or [])
 
 def procs_dir(create: bool = True) -> Path:
     base = paths.state_base() / "procs"
@@ -157,6 +191,47 @@ def records(profile: str | None = None) -> list[dict]:
         if profile is None or record.get("profile") == profile:
             found.append(record)
     return found
+
+def leftovers(profile: str | None = None, *, forget_stale: bool = True) -> tuple[list[dict], list[dict]]:
+    to_end, unverifiable = [], []
+    for record in records(profile):
+        pid = record["pid"]
+        token = start_token(pid)
+        if token is None or token != record["token"]:
+            if forget_stale:
+                drop_record(pid)
+            continue
+        parent = record["parent"]
+        if start_token(parent["pid"]) == parent["token"]:
+            continue
+        if is_same(pid, record["token"], record["cmd"]):
+            to_end.append(record)
+        elif command_line(pid) is None:
+            unverifiable.append(record)
+        elif forget_stale:
+            drop_record(pid)
+    return to_end, unverifiable
+
+def _signal_verified(record: dict, sig: int) -> bool:
+    if not is_same(record["pid"], record["token"], record["cmd"]):
+        return False
+    try:
+        os.kill(record["pid"], sig)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+def end_leftovers(profile: str | None = None, *, grace: float = 8.0, settle: float = 10.0, say=None) -> dict:
+    to_end, unverifiable = leftovers(profile)
+    children_first = sorted(to_end, key=lambda r: r["written_at"], reverse=True)
+    result = {"ended": [], "gone": [], "stuck": [], "unverifiable": [
+        {"pid": r["pid"], "role": r.get("role")} for r in unverifiable]}
+    for record in children_first:
+        outcome = end_one(record, grace=grace, settle=settle, say=say)
+        result[outcome].append({"pid": record["pid"], "role": record.get("role"), "profile": record.get("profile")})
+        if say is not None and outcome != "gone":
+            say(f"[litor] leftover {record.get('role', 'process')} {record['pid']} {outcome}")
+    return result
 
 def _short_name(path: str) -> str | None:
     try:
@@ -229,3 +304,12 @@ def orphans_of(engine_exe: str) -> list[Ident]:
             continue
     return found
 
+def end_orphans(engine_exe: str, *, grace: float = 8.0, settle: float = 10.0, say=None) -> list[dict]:
+    ended = []
+    for ident in orphans_of(engine_exe):
+        record = {"pid": ident.pid, "token": ident.token, "cmd": list(ident.cmd), "role": "engine", "written_at": 0}
+        outcome = end_one(record, grace=grace, settle=settle, say=say)
+        ended.append({"pid": ident.pid, "outcome": outcome})
+        if say is not None and outcome != "gone":
+            say(f"[litor] an engine left behind by an earlier run (pid {ident.pid}) {outcome}")
+    return ended

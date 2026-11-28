@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -178,3 +179,15 @@ def process_tree_peak_mib(pid: int) -> float | None:
     total = sum(rss for child, _, rss in rows if child in wanted)
     return round(total / 1024.0, 1) if total else None
 
+def make_measure(engine: Path, workload: dict[str, Any] | None = None,
+                 cwd: Path | None = None) -> "callable":
+    def measure(candidate) -> dict[str, float]:
+        harness = EngineHarness(engine, candidate.args if hasattr(candidate, "args") else candidate,
+                                workload=workload, cwd=cwd)
+        try:
+            harness.start()
+            return harness.measure().to_metrics()
+        finally:
+            harness.close()
+
+    return measure

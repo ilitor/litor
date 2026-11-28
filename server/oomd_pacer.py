@@ -75,6 +75,29 @@ def size_words(nbytes: int) -> str:
     return f"{nbytes / 1e9:.0f} GB" if nbytes >= 1e9 else f"{nbytes / 1e6:.0f} MB"
 _DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", None)
 
+def _arg_files(args) -> list[Path]:
+    found: list[Path] = []
+    folders: list[Path] = []
+    for item in args:
+        text = str(item)
+        if not os.path.isabs(text):
+            continue
+        p = Path(text)
+        try:
+            if p.is_file():
+                found.append(p)
+            elif p.is_dir():
+                folders.append(p)
+        except OSError:
+            continue
+    for folder in folders:
+        for root, _dirs, files in os.walk(folder):
+            for name in files:
+                found.append(Path(root) / name)
+                if len(found) >= ROOM_MAX_FILES:
+                    return found
+    return found
+
 def ple_table_file(args) -> Path | None:
     items = [str(a) for a in args]
     io = None

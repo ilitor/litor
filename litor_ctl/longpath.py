@@ -81,3 +81,5 @@ def describe_oserror(exc: BaseException) -> str:
         return f"Litor could not use {shown}" + (f": {reason}" if reason else "") + f" ({kind})"
     return f"a file operation failed ({kind})"
 
+def file_words(exc: BaseException) -> str:
+    return "local file operation failed: " + describe_oserror(exc)

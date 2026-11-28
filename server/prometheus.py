@@ -44,3 +44,54 @@ class Latencies:
 def _num(v, default=0):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else default
 
+def litor(m: dict, out: list, lab: str):
+    live, totals = m.get("live") or {}, m.get("totals") or {}
+    hw, eng = m.get("hardware") or {}, m.get("engine") or {}
+    reqs = m.get("requests") or []
+
+    typed = set()
+
+    def metric(name, kind, help_, value, labels=""):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return
+        if name not in typed:
+            typed.add(name)
+            out.append(f"# HELP litor:{name} {help_}\n# TYPE litor:{name} {kind}")
+        out.append(f"litor:{name}{{{lab}{labels}}} {value}")
+
+    for state in ("unloaded", "idle", "reading", "generating"):
+        metric("live_state", "gauge", "1 for what the engine is doing (live.state).", int(live.get("state") == state),
+               f',state="{state}"')
+    metric("live_tok_s", "gauge", "Decode rate over the last seconds (live.tok_s).", live.get("tok_s") or 0)
+    metric("live_prefill_tok_s_mean", "gauge", "Prompt reading rate of the running request (live.prefill_tok_s_mean).",
+           live.get("prefill_tok_s_mean") or 0)
+    metric("live_prompt_read", "gauge", "Prompt tokens read so far by the running request (live.prompt_read).",
+           live.get("prompt_read") or 0)
+    for state in ("idle", "reading", "generating"):
+        slots = live.get("slots")
+        if isinstance(slots, list) and slots:
+            metric("live_slots", "gauge", "The batch slots in each state (live.slots).",
+                   sum(1 for x in slots if isinstance(x, dict) and x.get("state") == state), f',state="{state}"')
+    metric("engine_max_context", "gauge", "The engine's context (engine.max_context).", eng.get("max_context"))
+    metric("totals_prompt_seconds_total", "counter", "Time spent reading prompts (totals.prompt_ms).",
+           round((totals.get("prompt_ms") or 0) / 1000, 3))
+    metric("totals_decode_seconds_total", "counter", "Time spent generating (totals.decode_ms).",
+           round((totals.get("decode_ms") or 0) / 1000, 3))
+    last = reqs[0] if reqs else {}
+    metric("last_hit_rate", "gauge", "The last request's expert cache hit rate (requests[0].hit_rate).",
+           last.get("hit_rate"))
+    metric("last_decode_tok_s", "gauge", "The last request's decode rate (requests[0].decode_tok_s).",
+           last.get("decode_tok_s"))
+    gpus = hw.get("gpus") or ([{"index": 0, "util": hw.get("gpu_util"), "mem_used": hw.get("gpu_mem_used"),
+                                "mem_total": hw.get("gpu_mem_total"), "temp": hw.get("gpu_temp"),
+                                "power": hw.get("gpu_power")}] if hw.get("gpu_util") is not None else [])
+    for name, key, help_ in (("gpu_util", "util", "GPU busy, percent (hardware.gpu_util)."),
+                             ("gpu_mem_used_bytes", "mem_used", "GPU memory in use (hardware.gpu_mem_used)."),
+                             ("gpu_mem_total_bytes", "mem_total", "GPU memory (hardware.gpu_mem_total)."),
+                             ("gpu_temp_celsius", "temp", "GPU temperature (hardware.gpu_temp)."),
+                             ("gpu_power_watts", "power", "GPU power draw (hardware.gpu_power).")):
+        for g in gpus:
+            metric(name, "gauge", help_, g.get(key), f',gpu="{g.get("index")}"')
+    metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
+    metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))
+    metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))

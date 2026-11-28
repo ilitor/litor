@@ -13,6 +13,36 @@ HEAL_COOLDOWN_S = 60.0
 class ReplicaConfigError(ValueError):
     pass
 
+def gpu_groups(cfg: dict) -> list[list[int]]:
+    spec = cfg.get("replicas")
+    if spec is None or spec is False:
+        return []
+    cards = _cards(cfg.get("gpu"))
+    if isinstance(spec, bool) or (not isinstance(spec, (int, list))):
+        raise ReplicaConfigError(f'"replicas" must be a number or a list of {{"gpus": [...]}}, not {spec!r}')
+    if isinstance(spec, int):
+        if spec <= 1:
+            return []
+        if not cards:
+            raise ReplicaConfigError(f'"replicas": {spec} needs the "gpu" list to cut into groups (e.g. "gpu": [0, 1, 2, 3])')
+        if len(cards) % spec:
+            raise ReplicaConfigError(f'"replicas": {spec} does not divide the {len(cards)} cards {cards} evenly: name the '
+                                     f'groups ("replicas": [{{"gpus": [0, 1]}}, ...]) or change the count')
+        n = len(cards) // spec
+        return [cards[i * n:(i + 1) * n] for i in range(spec)]
+    groups = []
+    for e in spec:
+        g = e.get("gpus") if isinstance(e, dict) else e
+        groups.append(_cards(g))
+    if any(not g for g in groups):
+        raise ReplicaConfigError('every replica needs its cards: {"gpus": [0, 1]}')
+    flat = [c for g in groups for c in g]
+    if len(set(flat)) != len(flat):
+        raise ReplicaConfigError(f"a card is in two replicas: {groups}")
+    if len(groups) < 2:
+        return []
+    return groups
+
 def _cards(g) -> list[int]:
     if g is None or g == "":
         return []
@@ -78,6 +108,67 @@ def _mem_available() -> int:
     except (OSError, ValueError, IndexError):
         pass
     return 0
+
+def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", platform: str | None = None,
+                      environ=None, free_bytes=None, use_memfd: bool | None = None) -> tuple[str | None, str]:
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+    want = cfg.get("replica_shared_arena")
+    if want is None:
+        want = str(environ.get("LITOR_REPLICA_SHARED_ARENA", "")).strip().lower() in ("1", "true", "on", "yes")
+    if not want or n_replicas < 2:
+        return None, ""
+    if platform.startswith("win"):
+
+        name = f"Local{chr(92)}litor-replicas-{os.getpid()}"
+        return f"win:{name}", (f"one shared expert arena for {n_replicas} replicas (a Windows section, {name}): "
+                               "the experts are in RAM once")
+    if not platform.startswith("linux"):
+        return None, "shared expert arena: Linux and Windows only; each replica keeps its own copy of the experts in RAM"
+    args = [str(a) for a in cfg.get("args") or []]
+    if isinstance(cfg.get("replicas"), list):
+        for e in cfg["replicas"]:
+            if isinstance(e, dict):
+                args += [str(a) for a in e.get("args") or []]
+    if any(a in args for a in ARENA_INCOMPATIBLE):
+        return None, "shared expert arena: this model/config has no private expert arena to share; each replica as before"
+    if use_memfd is None:
+        use_memfd = hasattr(os, "memfd_create") and str(cfg.get("replica_shared_arena")).lower() != "devshm"
+    if use_memfd:
+        avail = free_bytes if free_bytes is not None else _mem_available()
+        if avail < ARENA_MIN_RAM:
+            return None, (f"shared expert arena: only {avail / 2**30:.1f} GiB of RAM is free; each replica keeps its own "
+                          "copy of the experts in RAM")
+        try:
+            fd = os.memfd_create("litor-replicas-arena", os.MFD_CLOEXEC)
+        except OSError:
+            fd = -1
+        if fd >= 0:
+            path = f"/proc/{os.getpid()}/fd/{fd}"
+            _MEMFDS[path] = fd
+            warn = ""
+            try:
+                from litor_ctl import replica_profile as _rp
+                q = _rp.quant_of(cfg)
+                if q:
+                    need = _rp.ARENA_GB[q] + n_replicas * _rp.PER_REPLICA_GB
+                    if avail / 2**30 < need + 4:
+                        warn = (f" WARNING: about {need:.0f} GB are needed for {n_replicas} engines and {avail / 2**30:.0f} GB "
+                                "are free: the last engine may not fit (fewer replicas, or the layer split, is safer)")
+            except Exception:
+                pass
+            return path, (f"one shared expert arena for {n_replicas} replicas (memory object of the server, not limited by "
+                          f"the size of /dev/shm): the experts are in RAM once.{warn}")
+    if not (os.path.isdir(shm) and os.access(shm, os.W_OK)):
+        return None, f"shared expert arena: {shm} is not usable; each replica keeps its own copy of the experts in RAM"
+    free = free_bytes if free_bytes is not None else _free(shm)
+    if free < ARENA_MIN_FREE:
+        return None, (f"shared expert arena: {shm} has only {free / 2**30:.1f} GiB free (a tmpfs is half the RAM by "
+                      "default); each replica keeps its own copy of the experts in RAM")
+    sweep_stale_arenas(shm)
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    path = os.path.join(shm, f"{ARENA_PREFIX}{uid}-{os.getpid()}.bin")
+    return path, f"one shared expert arena for {n_replicas} replicas ({path}): the experts are in RAM once"
 
 def remove_arena(path: str | None) -> None:
     if not path or path.startswith("win:"):

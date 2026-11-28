@@ -8,6 +8,7 @@ import secrets
 from pathlib import Path
 
 ALG = "ed25519"
+ENV_EXTRA_KEYS = "LITOR_UPDATE_TRUSTED_KEYS"
 BUILTIN_KEYS = Path(__file__).with_name("update_keys.json")
 
 class SignatureError(ValueError):
@@ -125,6 +126,15 @@ def generate_key() -> dict:
 def public_part(key: dict) -> dict:
     return {"alg": ALG, "key_id": key["key_id"], "public": key["public"]}
 
+def _b64(value, what: str, length: int) -> bytes:
+    try:
+        raw = base64.b64decode(str(value), validate=True)
+    except (ValueError, TypeError):
+        raise SignatureError(f"{what} is not valid base64") from None
+    if len(raw) != length:
+        raise SignatureError(f"{what} must be {length} bytes")
+    return raw
+
 def parse_public(entry: dict) -> tuple[str, bytes]:
     if not isinstance(entry, dict) or entry.get("alg") != ALG:
         raise SignatureError("a public key entry needs alg ed25519")
@@ -133,6 +143,31 @@ def parse_public(entry: dict) -> tuple[str, bytes]:
     if entry.get("key_id") != key_id:
         raise SignatureError(f"the key_id {entry.get('key_id')!r} does not belong to that public key")
     return key_id, public
+
+def load_trusted_keys(extra: str | os.PathLike | None = None, *, environ=None) -> dict[str, bytes]:
+    environ = os.environ if environ is None else environ
+    keys: dict[str, bytes] = {}
+    for path in (BUILTIN_KEYS, extra or environ.get(ENV_EXTRA_KEYS)):
+        if not path:
+            continue
+        p = Path(path)
+        if p == BUILTIN_KEYS and not p.exists():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise SignatureError(f"the key file {p} cannot be read ({type(exc).__name__})") from None
+        entries = data.get("keys") if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            raise SignatureError(f"the key file {p} has no list of keys")
+        for entry in entries:
+            key_id, public = parse_public(entry)
+            keys[key_id] = public
+    return keys
+
+def extra_keys_in_effect(environ=None) -> bool:
+    environ = os.environ if environ is None else environ
+    return bool(environ.get(ENV_EXTRA_KEYS))
 
 def sign_bytes(key: dict, payload: bytes) -> dict:
     seed = _b64(key.get("seed"), "the secret seed", 32)
@@ -173,3 +208,51 @@ def ensure_component_verifier() -> bool:
     install_component_verifier(trusted)
     return True
 
+def minisign_public(text_or_b64: str) -> tuple[bytes, bytes]:
+    text = text_or_b64.strip()
+    if "untrusted comment" not in text:
+        try:
+            text = base64.b64decode(text, validate=True).decode("utf-8")
+        except (ValueError, UnicodeError):
+            raise SignatureError("the minisign public key is not valid") from None
+    lines = [line for line in text.splitlines() if line.strip() and not line.startswith("untrusted comment")]
+    if not lines:
+        raise SignatureError("the minisign public key has no key line")
+    raw = _b64(lines[0].strip(), "the minisign public key", 42)
+    if raw[:2] != b"Ed":
+        raise SignatureError("the minisign public key is not an Ed25519 key")
+    return raw[2:10], raw[10:42]
+
+def minisign_verify(public_text: str, signature_text: str, data_chunks) -> None:
+    key_id, public = minisign_public(public_text)
+    text = signature_text.strip()
+    if "untrusted comment" not in text:
+        try:
+            text = base64.b64decode(text, validate=True).decode("utf-8")
+        except (ValueError, UnicodeError):
+            raise SignatureError("the app signature is not valid base64") from None
+    lines = [line for line in text.splitlines() if line.strip()]
+    body = [line for line in lines if not line.startswith(("untrusted comment", "trusted comment"))]
+    if not body:
+        raise SignatureError("the app signature has no signature line")
+    raw = _b64(body[0].strip(), "the app signature", 74)
+    algorithm, signer, signature = raw[:2], raw[2:10], raw[10:74]
+    if signer != key_id:
+        raise SignatureError("the app signature was made by a different key than the one this build trusts")
+    if algorithm == b"ED":
+        digest = hashlib.blake2b(digest_size=64)
+        for chunk in data_chunks:
+            digest.update(chunk)
+        message = digest.digest()
+    elif algorithm == b"Ed":
+        message = b"".join(data_chunks)
+    else:
+        raise SignatureError("the app signature uses an unknown algorithm")
+    if not verify_raw(public, message, signature):
+        raise SignatureError("the app installer does not match its signature")
+
+    comment = next((line[len("trusted comment: "):] for line in lines if line.startswith("trusted comment: ")), None)
+    if comment is not None and len(body) > 1:
+        global_sig = _b64(body[1].strip(), "the app signature's global part", 64)
+        if not verify_raw(public, signature + comment.encode("utf-8"), global_sig):
+            raise SignatureError("the app signature's comment was changed")

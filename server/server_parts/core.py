@@ -52,6 +52,16 @@ def batch_slots_on(engine) -> bool:
 
 NO_LINE = object()
 
+def token_limit(value, name: str):
+    if value is None:
+        return None
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or (isinstance(value, float) and not value.is_integer()) \
+            or value < -1:
+        raise ValueError(f"{name} must be a whole number, 1 or more, or -1 or 0 for no cap")
+    return int(value)
+
 def stop_strings(req: dict) -> list[str]:
     req = req or {}
     if req.get("stop") is not None:

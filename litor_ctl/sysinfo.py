@@ -11,6 +11,19 @@ _WINDOWS_MACHINES = {"amd64": "AMD64", "x86_64": "AMD64", "arm64": "ARM64", "aar
 def is_windows() -> bool:
     return sys.platform.startswith("win")
 
+def block_wmi() -> bool:
+    if not is_windows():
+        return False
+    sys.modules["_wmi"] = None
+
+    def _wmi_query(*keys):
+        raise OSError("not supported")
+    _wmi_query.litor_blocked = True
+    current = getattr(platform, "_wmi_query", None)
+    if current is not None and not getattr(current, "litor_blocked", False):
+        platform._wmi_query = _wmi_query
+    return True
+
 def system() -> str:
     return "Windows" if is_windows() else platform.system()
 

@@ -266,6 +266,14 @@ namespace litor
         uint64_t elements() const
         {
             uint64_t n = 1;
+            for (auto d : shape)
+            {
+                if (d == 0)
+                    return 0;
+                if (n > (std::numeric_limits<uint64_t>::max)() / d)
+                    throw std::runtime_error("GGUF: tensor element count overflow for " + name);
+                n *= d;
+            }
             return n;
         }
         const char *type_name() const { return ggml_type_name(type); }
@@ -431,6 +439,27 @@ namespace litor
         uint64_t file_size() const { return size_; }
         uint64_t alignment() const { return alignment_; }
         const std::string &path() const { return path_; }
+
+        const TensorInfo *find(const std::string &name) const
+        {
+            for (const auto &t : tensors_)
+                if (t.name == name)
+                    return &t;
+            return nullptr;
+        }
+        uint64_t count_type(const char *tn) const
+        {
+            uint64_t n = 0;
+            for (const auto &t : tensors_)
+                if (std::strcmp(t.type_name(), tn) == 0)
+                    ++n;
+            return n;
+        }
+        const MetaValue *get(const std::string &key) const
+        {
+            auto it = meta_.find(key);
+            return it == meta_.end() ? nullptr : &it->second;
+        }
         const uint8_t *tensor_data(const TensorInfo &t) const { return base_ + data_start_ + t.offset; }
 
     private:
@@ -591,7 +620,18 @@ namespace litor
         {
             if (paths.empty())
                 throw std::runtime_error("GGUF: a model needs at least one shard");
+            for (const auto &p : paths)
+                shards_.push_back(std::make_unique<GgufFile>(p));
             validate_split();
+            for (size_t i = 0; i < shards_.size(); ++i)
+                for (const auto &t : shards_[i]->tensors())
+                {
+                    const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
+                    if (!ins.second)
+                        throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
+                                                 shards_[ins.first->second.first]->path() + " and " +
+                                                 shards_[i]->path() + ")");
+                }
         }
 
         static GgufModel open(const std::string &any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
@@ -600,6 +640,16 @@ namespace litor
         const GgufFile &shard(size_t i) const { return *shards_[i]; }
 
         const GgufFile &meta() const { return *shards_[0]; }
+
+        const TensorInfo *find(const std::string &name, size_t *shard = nullptr) const
+        {
+            const auto it = index_.find(name);
+            if (it == index_.end())
+                return nullptr;
+            if (shard)
+                *shard = it->second.first;
+            return it->second.second;
+        }
 
         bool in_bounds(const TensorInfo &t, size_t s) const
         {
@@ -664,6 +714,60 @@ namespace litor
         const std::string p = "qwen4exp.";
         std::string err;
 
+        auto read_int = [&](const char *key, int64_t &out, bool required)
+        {
+            const MetaValue *v = f.get(p + key);
+            if (!v)
+            {
+                if (required)
+                    err = "missing " + p + key;
+                return !required;
+            }
+            if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+            {
+                err = p + key + " is not an integer";
+                return false;
+            }
+            if ((int64_t)v->u <= 0)
+            {
+                err = p + key + " = " + std::to_string((int64_t)v->u) + ", it must be positive";
+                return false;
+            }
+            out = (int64_t)v->u;
+            return true;
+        };
+        struct Key
+        {
+            const char *key;
+            int64_t core::ModelGeometry::*field;
+            bool required;
+        };
+        const Key keys[] = {
+            {"block_count", &core::ModelGeometry::n_layers, true},
+            {"embedding_length", &core::ModelGeometry::n_embd, true},
+            {"expert_count", &core::ModelGeometry::n_expert, true},
+            {"expert_used_count", &core::ModelGeometry::n_expert_used, true},
+            {"attention.head_count", &core::ModelGeometry::n_head, true},
+            {"attention.head_count_kv", &core::ModelGeometry::n_head_kv, true},
+            {"full_attention_interval", &core::ModelGeometry::qsa_interval, false},
+            {"ssm.state_size", &core::ModelGeometry::ssm_state_size, false},
+            {"ssm.group_count", &core::ModelGeometry::ssm_k_heads, false},
+            {"ssm.time_step_rank", &core::ModelGeometry::ssm_v_heads, false},
+            {"ssm.conv_kernel", &core::ModelGeometry::ssm_d_conv, false},
+            {"ssm.inner_size", &core::ModelGeometry::ssm_value_dim, false},
+            {"attention.key_length", &core::ModelGeometry::head_dim, false},
+            {"rope.dimension_count", &core::ModelGeometry::n_rot, false},
+            {"attention.indexer.head_count", &core::ModelGeometry::idx_q_heads, false},
+            {"attention.indexer.key_length", &core::ModelGeometry::idx_key_dim, false},
+            {"attention.indexer.top_k", &core::ModelGeometry::idx_top_k, false},
+            {"hyper_connection.count", &core::ModelGeometry::hc, false},
+            {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr, false},
+            {"expert_feed_forward_length", &core::ModelGeometry::n_ff, false},
+        };
+        for (const Key &k : keys)
+            if (!read_int(k.key, g.*k.field, k.required))
+                return err;
+
         int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
         if (!read_int("attention.value_length", value_length, false) ||
             !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -675,6 +779,12 @@ namespace litor
             return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
                    " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
                    ": the shared expert is read with the routed experts' width";
+        if (const MetaValue *v = f.get(p + "attention.layer_norm_rms_epsilon"))
+        {
+            if (!v->is_num() || !(v->num() > 0))
+                return p + "attention.layer_norm_rms_epsilon must be a positive number";
+            g.rms_eps = v->num();
+        }
         if (const MetaValue *v = f.get("tokenizer.ggml.tokens"))
         {
             if (v->type != MetaType::ARRAY || v->count == 0)
@@ -738,6 +848,11 @@ namespace litor
     inline std::string geometry_unsupported(const core::ModelGeometry &g)
     {
         const core::ModelGeometry &c = core::kCompiledGeometry;
+        struct Pin
+        {
+            const char *key;
+            int64_t core::ModelGeometry::*field;
+        };
         const Pin pins[] = {
             {"block_count", &core::ModelGeometry::n_layers},
             {"embedding_length", &core::ModelGeometry::n_embd},
@@ -759,6 +874,10 @@ namespace litor
             {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr},
             {"expert_feed_forward_length", &core::ModelGeometry::n_ff},
         };
+        for (const Pin &pin : pins)
+            if (g.*pin.field != c.*pin.field)
+                return std::string("qwen4exp.") + pin.key + " = " + std::to_string(g.*pin.field) +
+                       ", the kernels are compiled for " + std::to_string(c.*pin.field);
 
         if (std::abs(g.rms_eps - c.rms_eps) > 1e-6 * c.rms_eps)
         {
