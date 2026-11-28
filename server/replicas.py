@@ -13,6 +13,15 @@ HEAL_COOLDOWN_S = 60.0
 class ReplicaConfigError(ValueError):
     pass
 
+def _cards(g) -> list[int]:
+    if g is None or g == "":
+        return []
+    items = g if isinstance(g, (list, tuple)) else str(g).split(",")
+    try:
+        return [int(str(x).strip()) for x in items if str(x).strip() != ""]
+    except ValueError:
+        raise ReplicaConfigError(f"cards must be numbers, not {g!r}") from None
+
 ARENA_PREFIX = "litor-replicas-"
 _MEMFDS: dict = {}
 ARENA_MIN_RAM = 8 << 30
@@ -59,6 +68,16 @@ def _free(path: str) -> int:
         return st.f_bavail * st.f_frsize
     except OSError:
         return 0
+
+def _mem_available() -> int:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
 
 def remove_arena(path: str | None) -> None:
     if not path or path.startswith("win:"):

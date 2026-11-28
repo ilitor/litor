@@ -41,6 +41,25 @@ class ImageRequestError(ValueError):
 class ImageJobFailed(RuntimeError):
     pass
 
+def image_env(cfg: dict, base: dict | None = None) -> dict:
+    env = quiet_crash_env(dict(os.environ if base is None else base))
+    dirs = [str(d) for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    gpu = cfg.get("gpu")
+    if gpu is not None:
+        var = {"cuda": "CUDA_VISIBLE_DEVICES", "hip": "HIP_VISIBLE_DEVICES",
+               "vulkan": "GGML_VK_VISIBLE_DEVICES"}.get(cfg.get("backend"))
+        if var:
+
+            env[var] = ",".join(str(x).strip() for x in gpu if str(x).strip() != "") if isinstance(gpu, (list, tuple)) else str(gpu)
+            if var == "CUDA_VISIBLE_DEVICES":
+                env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    for k, v in (cfg.get("env") or {}).items():
+        env[str(k)] = str(v)
+    return env
+
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 FLATTEN_ZLIB_LEVEL = 6
 
@@ -67,6 +86,54 @@ def _png_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
     if not out or out[0][0] != b"IHDR" or out[-1][0] != b"IEND":
         raise ValueError("no IHDR / IEND")
     return out
+
+def _rgba_pixels(data: bytes, w: int, h: int, cs):
+    import numpy as np
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            if im.mode == "RGBA":
+                a = np.asarray(im)
+                if a.shape == (h, w, 4):
+                    return a
+    except Exception:
+        pass
+    import zlib
+    raw = zlib.decompress(b"".join(c[8:-4] for t, c in cs if t == b"IDAT"))
+    stride = w * 4
+    if len(raw) != h * (1 + stride):
+        raise ValueError("IDAT size")
+    rows = np.frombuffer(raw, np.uint8).reshape(h, 1 + stride)
+    out = np.zeros((h, stride), np.uint8)
+    prev = np.zeros(stride, np.int32)
+    for y in range(h):
+        f, line = int(rows[y, 0]), rows[y, 1:].astype(np.int32)
+        if f == 0:
+            cur = line
+        elif f == 1:
+            cur = np.cumsum(line.reshape(w, 4), axis=0).reshape(-1) & 255
+        elif f == 2:
+            cur = (line + prev) & 255
+        elif f in (3, 4):
+            ln, pv = line.tolist(), prev.tolist()
+            cl = [0] * stride
+            for x in range(stride):
+                a = cl[x - 4] if x >= 4 else 0
+                b = pv[x]
+                if f == 3:
+                    cl[x] = (ln[x] + ((a + b) >> 1)) & 255
+                else:
+                    c = pv[x - 4] if x >= 4 else 0
+                    p = a + b - c
+                    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                    cl[x] = (ln[x] + (a if pa <= pb and pa <= pc else (b if pb <= pc else c))) & 255
+            cur = np.array(cl, np.int32)
+        else:
+            raise ValueError(f"PNG filter {f}")
+        out[y] = cur
+        prev = cur
+    return out.reshape(h, w, 4)
 
 def png_has_alpha(data: bytes) -> bool:
     return len(data) > 25 and data[:8] == PNG_SIG and data[12:16] == b"IHDR" and data[25] in (4, 6)

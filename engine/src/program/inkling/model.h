@@ -459,6 +459,7 @@ namespace
 
         std::vector<std::pair<i32, std::vector<u8>>> want;
         long a = 0, b = 0;
+        char line[256];
         std::fclose(f);
 
         std::atomic_thread_fence(std::memory_order_seq_cst);

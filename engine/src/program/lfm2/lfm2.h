@@ -765,6 +765,25 @@ namespace lfm2
         std::condition_variable cv;
         std::deque<std::string> lines;
         std::atomic<bool> stop{false}, eof{false};
+        std::thread reader(
+            [&]
+            {
+                for (std::string line; std::getline(std::cin, line);)
+                {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+                        line.pop_back();
+                    if (line == "STOP")
+                    {
+                        stop = true;
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> lock(mu);
+                    lines.push_back(line);
+                    cv.notify_one();
+                }
+                eof = true;
+                cv.notify_one();
+            });
         reader.detach();
 
         size_t free_b = 0, total_b = 0;

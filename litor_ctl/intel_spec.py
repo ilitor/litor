@@ -20,6 +20,25 @@ def is_battlemage(driver: str, devid: str) -> bool:
         return False
     return BATTLEMAGE_ID_RANGE[0] <= n <= BATTLEMAGE_ID_RANGE[1]
 
+def sysfs_cards(drm: str | os.PathLike = "/sys/class/drm") -> list[dict]:
+    out = []
+    for card in sorted(Path(drm).glob("card[0-9]*")):
+        if "-" in card.name:
+            continue
+        dev = card / "device"
+        try:
+            vendor = (dev / "vendor").read_text().strip().lower()
+            devid = (dev / "device").read_text().strip().lower().replace("0x", "")
+            driver = os.path.basename(os.path.realpath(dev / "driver")) if (dev / "driver").exists() else ""
+        except OSError:
+            continue
+        if vendor != "0x8086" or driver not in ("xe", "i915"):
+            continue
+        if driver == "i915" and not devid.startswith("56"):
+            continue
+        out.append({"index": len(out), "driver": driver, "devid": devid})
+    return out
+
 def exactly_two_battlemage(cards: list[dict]) -> bool:
     return len(cards) == 2 and all(is_battlemage(c.get("driver", ""), c.get("devid", "")) for c in cards)
 

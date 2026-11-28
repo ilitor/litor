@@ -15,3 +15,7 @@ def available_mib() -> int | None:
     except (ImportError, OSError, AttributeError, ValueError):
         return None
 
+def retryable(action, error) -> bool:
+    return (action == 'save' and error.kind == 'memory' and not error.published
+            and required_mib(error) is not None)
+

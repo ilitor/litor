@@ -48,6 +48,11 @@ def _endpoint(setup) -> str:
 def _urlbase(repo: str, revision: str, endpoint: str) -> str:
     return f"{endpoint}/{repo}/resolve/{revision}/"
 
+def _skip(result: Applied, model, why: str) -> None:
+    line = f"The update feed's model {model.id!r} is left out: {why}"
+    result.skipped.append(line)
+    _log.warning(line)
+
 def _taken_tags(setup) -> list[str]:
     tags = [d.get("tag", "") for d in (*setup.FAMILIES.values(), *setup.OWN_PATH_FAMILIES.values())]
     return [t for t in tags if t]

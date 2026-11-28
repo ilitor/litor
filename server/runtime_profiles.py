@@ -7,6 +7,27 @@ MIB = 1 << 20
 _GPU_VRAM_MIB: int | None = None
 
 
+def gpu_total_mib() -> int:
+    global _GPU_VRAM_MIB
+    if _GPU_VRAM_MIB is not None:
+        return _GPU_VRAM_MIB
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=2.0,
+            stderr=subprocess.DEVNULL,
+        )
+        vals = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
+        if vals:
+            _GPU_VRAM_MIB = max(vals)
+            return _GPU_VRAM_MIB
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    _GPU_VRAM_MIB = 12288
+    return _GPU_VRAM_MIB
+
+
 PROFILES = {
     "basico": {
         "id": "basico",

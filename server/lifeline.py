@@ -15,6 +15,8 @@ from litor_ctl import procs
 
 _REAL_POPEN = subprocess.Popen
 LINUX = sys.platform.startswith("linux")
+MODE = (os.environ.get("LITOR_LIFELINE") or "").strip().lower()
+
 _libc = None
 if LINUX:
     try:
@@ -62,6 +64,23 @@ while True:
 
 _watchers: dict[int, subprocess.Popen] = {}
 _watchers_lock = threading.Lock()
+
+def _start_token(pid: int) -> str:
+    if sys.platform.startswith("linux"):
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rest = fields[fields.rindex(")") + 2:].split()
+            return "" if rest[0] == "Z" else "l:" + rest[19]
+        except (OSError, ValueError, IndexError):
+
+            if os.path.exists("/proc/self/stat"):
+                return ""
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                             timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return "" if not out else "p:" + out
 
 def mechanism() -> str:
     if os.name == "nt":

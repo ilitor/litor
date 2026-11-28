@@ -22,6 +22,9 @@ class AcquisitionRefused(RuntimeError):
             f"{what} is missing or out of date. Starting and serving never install or download "
             f"anything. Run: {self.command}")
 
+def is_forbidden() -> bool:
+    return _depth > 0 or os.environ.get(ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
 @contextlib.contextmanager
 def forbidden():
     global _depth

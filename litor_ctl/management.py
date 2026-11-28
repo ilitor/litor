@@ -23,6 +23,18 @@ def _seconds(value: object, low: float, high: float, label: str) -> float:
         raise ProfileError(f"{label} must be finite seconds in {low:g}..{high:g}")
     return float(value)
 
+def _boolean(value: object, label: str) -> bool:
+    if type(value) is not bool:
+        raise ProfileError(f"{label} must be true or false")
+    return value
+
+def _optional_revision(value: object, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ProfileError(f"{label} must be a 64-character lowercase SHA-256")
+    return value
+
 def _profile_revision(value: object) -> str | None:
     if value is None:
         return None
@@ -36,6 +48,19 @@ def _optional_identity(value: object, label: str) -> str | None:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
         raise ProfileError(f"{label} must be a 32-character lowercase ID")
     return value
+
+def _local_report_path(value: object, label: str) -> Path:
+    if not isinstance(value, str) or len(value) > 1024 or not Path(value).is_absolute() or \
+            any(ord(char) < 32 or ord(char) == 127 or
+                0x202a <= ord(char) <= 0x202e or 0x2066 <= ord(char) <= 0x2069 for char in value):
+        raise ProfileError(f"{label} must be an absolute local report path under 1024 characters")
+    return Path(value)
+
+def _calibration_report(profile: str, value: object, label: str) -> tuple[Path, dict]:
+    from litor_ctl import calibration
+    path = _local_report_path(value, label)
+    report = calibration.load_report(path)
+    return path, report
 
 def main() -> int:
     try:

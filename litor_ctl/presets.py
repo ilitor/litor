@@ -82,6 +82,12 @@ def _unique_name(name: str) -> str:
         n += 1
     return f"{name} ({n})"
 
+def notice(preset: dict[str, Any]) -> str:
+    a = preset.get("answers") or {}
+    if a.get("default_repeatable") is False and a.get("class", "exact") in tune_knobs.ANSWER_NOTICE_UNSTEADY:
+        return tune_knobs.ANSWER_NOTICE_UNSTEADY[a.get("class", "exact")]
+    return tune_knobs.ANSWER_NOTICE.get(a.get("class", "exact"), "")
+
 def start_requests(cfg: dict[str, Any]) -> int:
     n = cfg.get("parallel")
     if isinstance(n, int) and not isinstance(n, bool) and n >= 1:

@@ -123,6 +123,17 @@ def slot_filename_problem(name) -> str | None:
         return "is not valid Unicode"
     return None
 
+def slot_save_dir(value, base: str | None = None) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("slot_save_path must be a directory path (a string)")
+    if any(ord(c) < 32 for c in value):
+        raise ValueError("slot_save_path must not contain control characters")
+    path = os.path.abspath(os.path.join(base, value) if base and not os.path.isabs(value) else value)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    if not os.path.isdir(path):
+        raise ValueError(f"slot_save_path {path} is not a directory")
+    return path
+
 def closest_declared(name: str, declared: list[str]) -> str | None:
     import difflib
     if not name or not declared:
@@ -145,6 +156,35 @@ def _line_start(s: str, i: int) -> bool:
     head = s[:i].rstrip(" \t")
     return not head or head.endswith("\n")
 
+def dead_markup_tail(text: str) -> tuple[int, str] | None:
+    s = text.rstrip()
+    start, reason, end = None, None, len(s)
+    while True:
+        part = s[:end]
+        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())), default=-1)
+        ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
+        bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
+        i = ib if bare else iw
+        if i < 0:
+            break
+        body = part[i:]
+        closer = FUNC_END if bare else CALL_END
+        k = body.find(closer)
+        if k >= 0 and body[k + len(closer):].strip():
+            break
+        closed = k >= 0
+        if reason is None:
+            reason = "unreadable" if closed or body.endswith(FUNC_END) else "cut_off"
+        elif not closed:
+            break
+        start, end = i, len(part[:i].rstrip())
+    if start is None or s[:start].count("```") % 2:
+        return None
+    return start, reason
+
+def markup_names(text: str) -> list[str]:
+    return [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
+
 def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None) -> str:
     what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
             "cut_off": "it was cut off before its end",
@@ -155,6 +195,79 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
             f"call are: {listed}. Write the call again in this form, with a tool from that list:\n"
             f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
             "or answer in plain text if no tool is needed.")
+
+class ToolMarkupHold:
+
+    def __init__(self, armed: bool):
+        self.armed = armed
+        self.held: list[Event] = []
+        self.text = ""
+        self.closed = False
+        self.sent: list[str] = []
+        self.prev = ""
+        self.fences = 0
+        self.calls = False
+        self.started: set = set()
+        self.finished: set = set()
+
+    def _send(self, ev: Event) -> Event:
+        if ev.text:
+            self.sent.append(ev.text)
+            self.prev = (self.prev + ev.text)[-16:]
+            self.fences += ev.text.count("```")
+        return ev
+
+    def _opener(self, text: str) -> int:
+        for m in _MARKUP_OPENER.finditer(text):
+            seen = self.prev + text[:m.start()]
+            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
+                return m.start()
+        return -1
+
+    def push(self, evs: list) -> list:
+        out = []
+        for ev in evs:
+            if ev.kind != "content":
+                if ev.kind in ("tool_start", "tool_call"):
+                    self.calls = True
+                    (self.started if ev.kind == "tool_start" else self.finished).add(ev.call.id)
+                out += self.release()
+                out.append(ev)
+                continue
+            text = ev.text or ""
+            if not self.held:
+                p = self._opener(text) if self.armed and text else -1
+                if p < 0:
+                    out.append(self._send(ev))
+                    continue
+                if p:
+                    out.append(self._send(Event("content", text[:p])))
+                ev, text = Event("content", text[p:]), text[p:]
+            self.held.append(ev)
+            self.text += text
+            if not self.closed:
+                near = self.text[-(len(text) + len(CALL_END)):]
+                self.closed = CALL_END in near or FUNC_END in near
+            if self.closed and text.strip() and dead_markup_tail(self.text) is None:
+                out += self.release()
+        return out
+
+    def release(self) -> list:
+        evs, self.held, self.text, self.closed = self.held, [], "", False
+        return [self._send(ev) for ev in evs]
+
+    def drop(self) -> str:
+        text, self.held, self.text, self.closed = self.text, [], "", False
+        return text
+
+    def reply_text(self) -> str:
+        return "".join(self.sent)
+
+def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
+    read = last.get("prompt_read")
+    if read is None or last.get("finish") != "cancel":
+        return prompt_tokens
+    return min(prompt_tokens, int(last.get("reused") or 0) + int(read))
 
 def carry_leg(carry: dict, leg: dict) -> None:
     for key in ("decode_ms", "generated"):

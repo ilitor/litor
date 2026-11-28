@@ -50,6 +50,35 @@ namespace
         const int32_t rc = mtmd_tokenize(ctx, chunks, &text, pics, 1);
         if (rc != 0)
             r.error = rc == 2 ? "the picture could not be prepared for the tower" : "the picture did not become one image";
+        for (size_t i = 0; r.error.empty() && i < mtmd_input_chunks_size(chunks); ++i)
+        {
+            const mtmd_input_chunk *c = mtmd_input_chunks_get(chunks, i);
+            if (mtmd_input_chunk_get_type(c) != MTMD_INPUT_CHUNK_TYPE_IMAGE)
+                continue;
+            const mtmd_image_tokens *t = mtmd_input_chunk_get_tokens_image(c);
+            r.n = mtmd_input_chunk_get_n_tokens(c);
+            r.nx = mtmd_image_tokens_get_nx(t);
+            r.ny = mtmd_image_tokens_get_ny(t);
+            if (r.n == 0 || r.nx * r.ny != r.n)
+            {
+                r.error = "the tower's rows are not a grid";
+                break;
+            }
+            if (mtmd_encode_chunk(ctx, c) != 0)
+            {
+                r.error = "the tower failed on this picture (out of memory?)";
+                break;
+            }
+            const float *rows = mtmd_get_output_embd(ctx);
+            FILE *f = std::fopen(out.c_str(), "wb");
+            const int32_t head[5] = {0x31455653, (int32_t)r.n, (int32_t)r.nx, (int32_t)r.ny, n_embd};
+            if (!f || std::fwrite(head, sizeof(head), 1, f) != 1 ||
+                std::fwrite(rows, sizeof(float), r.n * (size_t)n_embd, f) != r.n * (size_t)n_embd)
+                r.error = "the output file could not be written";
+            if (f)
+                std::fclose(f);
+            break;
+        }
         if (r.error.empty() && r.n == 0)
             r.error = "the picture gave no image rows";
         mtmd_input_chunks_free(chunks);
@@ -96,6 +125,12 @@ int main(int argc, char **argv)
     if (min_tokens > 0)
         cp.image_min_tokens = min_tokens;
     mtmd_context *ctx = mtmd_init_from_file(mmproj.c_str(), text, cp);
+    if (!ctx || !mtmd_support_vision(ctx))
+    {
+        std::printf("ERR the vision projector did not load%s\n", gpu ? " on the GPU (CUDA out of memory, or no card of this build)" : "");
+        std::fflush(stdout);
+        return 1;
+    }
     std::fprintf(stderr, "litor-vision: tower loaded (%s), rows of %d, at most %d image tokens a picture\n",
                  gpu ? "GPU" : "CPU", n_embd, max_tokens > 0 ? max_tokens : 4096);
     std::printf("READY %d mtmd\n", n_embd);

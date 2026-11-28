@@ -100,6 +100,19 @@ def sign_raw(seed: bytes, message: bytes) -> bytes:
     s = (r + h * a) % _L
     return big_r + int(s).to_bytes(32, "little")
 
+def verify_raw(public: bytes, message: bytes, signature: bytes) -> bool:
+    if len(public) != 32 or len(signature) != 64:
+        return False
+    point_a = _decompress(public)
+    point_r = _decompress(signature[:32])
+    if point_a is None or point_r is None:
+        return False
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _L:
+        return False
+    h = int.from_bytes(_sha512(signature[:32], public, message), "little") % _L
+    return _equal(_mul(s, _G), _add(point_r, _mul(h, point_a)))
+
 def key_id_of(public: bytes) -> str:
     return hashlib.sha256(public).digest()[:8].hex()
 
@@ -126,6 +139,29 @@ def sign_bytes(key: dict, payload: bytes) -> dict:
     if public_from_seed(seed) != base64.b64decode(key["public"]) or key_id_of(public_from_seed(seed)) != key["key_id"]:
         raise SignatureError("the secret seed does not match the public key in the key file")
     return {"alg": ALG, "key_id": key["key_id"], "value": base64.b64encode(sign_raw(seed, payload)).decode("ascii")}
+
+def verify_bytes(trusted: dict[str, bytes], payload: bytes, signature: dict) -> str:
+    if not isinstance(signature, dict) or signature.get("alg") != ALG:
+        raise SignatureError("the signature is not an ed25519 signature")
+    key_id = signature.get("key_id")
+    public = trusted.get(key_id) if isinstance(key_id, str) else None
+    if public is None:
+        raise SignatureError(f"the signature was made by a key this PC does not trust ({key_id!r})")
+    raw = _b64(signature.get("value"), "the signature value", 64)
+    if not verify_raw(public, payload, raw):
+        raise SignatureError("the signature does not match the signed content")
+    return key_id
+
+def install_component_verifier(trusted: dict[str, bytes]) -> None:
+    from litor_ctl import engine_component
+
+    def verifier(payload: bytes, signature: dict, component) -> None:
+        try:
+            verify_bytes(trusted, payload, signature)
+        except SignatureError as exc:
+            raise engine_component.IntegrityProblem(str(exc)) from None
+
+    engine_component.register_signature_verifier(verifier)
 
 def ensure_component_verifier() -> bool:
     from litor_ctl import engine_component

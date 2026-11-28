@@ -131,6 +131,35 @@ namespace litor::platform
         }
         bool ok = false;
         why = "no DXGI adapter has the CUDA device's LUID";
+        for (UINT i = 0; !ok; ++i)
+        {
+            IDXGIAdapter1 *a = nullptr;
+            if (factory->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND || a == nullptr)
+                break;
+            DXGI_ADAPTER_DESC1 d{};
+            if (SUCCEEDED(a->GetDesc1(&d)) && std::memcmp(&d.AdapterLuid, luid, sizeof d.AdapterLuid) == 0)
+            {
+                IDXGIAdapter3 *a3 = nullptr;
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (SUCCEEDED(a->QueryInterface(__uuidof(IDXGIAdapter3), (void **)&a3)) && a3 != nullptr &&
+                    SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)))
+                {
+                    budget = info.Budget;
+                    usage = info.CurrentUsage;
+                    ok = budget > 0;
+                    why = ok ? "" : "the adapter reports no shared-memory budget";
+                }
+                else
+                {
+                    why = "QueryVideoMemoryInfo failed";
+                }
+                if (a3 != nullptr)
+                    a3->Release();
+                a->Release();
+                break;
+            }
+            a->Release();
+        }
         factory->Release();
         FreeLibrary(dxgi);
         return ok;

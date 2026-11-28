@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+SWITCH = "LITOR_HIPBLASLT_TABLE"
+
+AUTO_USES_TABLE = False
+
+AUTO_ARCHS = ("gfx1151",)
+ENGINE_VAR = "LITOR_HIPBLASLT_TUNING"
+TABLE_DIR = "tuning"
+HEADER = "LITOR_HIPBLASLT_TUNING_V1"
+OFF_WORDS = ("off", "0", "no", "false", "none", "disable", "disabled")
+ON_WORDS = ("on", "1", "yes", "true", "force", "enable", "enabled")
+_NAME = re.compile(r"^(gfx[0-9a-f]+)-hipblaslt-(\d+)\.txt$")
+
+def table_name(arch: str, version: int) -> str:
+    return f"{arch}-hipblaslt-{version}.txt"
+
+def version_number(major: int, minor: int, patch: int) -> int:
+    return major * 100000 + minor * 100 + patch
+
+def header_ok(path: Path, arch: str, version: int) -> bool:
+    try:
+        with open(path, encoding="utf-8") as f:
+            head = [f.readline().strip(), f.readline().strip()]
+    except OSError:
+        return False
+    return f"{HEADER} {arch} {version}" in head
+
+def tables_in(folder) -> dict[tuple[str, int], Path]:
+    found = {}
+    try:
+        entries = sorted(Path(folder).iterdir())
+    except OSError:
+        return found
+    for path in entries:
+        m = _NAME.match(path.name)
+        if m and path.is_file():
+            found[(m.group(1), int(m.group(2)))] = path
+    return found
+
+def check_stage(stage, archs) -> list[str]:
+    stage, problems = Path(stage), []
+    version = package_version(stage)
+    if version is None:
+        problems.append("BUILD.json has no hipblaslt_version (packaging/stage_tuning.py writes it): a start could not match a tuning table to this hipBLASLt")
+    folder = stage / TABLE_DIR
+    if folder.is_dir():
+        for path in sorted(folder.iterdir()):
+            m = _NAME.match(path.name)
+            if not m:
+                problems.append(f"tuning/{path.name} is not named <arch>-hipblaslt-<version>.txt")
+            elif m.group(1) not in archs:
+                problems.append(f"tuning/{path.name} is for {m.group(1)}, which this package has no code for")
+            elif version is not None and int(m.group(2)) != version:
+                problems.append(f"tuning/{path.name} is for hipBLASLt {m.group(2)}, this package carries {version}")
+            elif not header_ok(path, m.group(1), int(m.group(2))):
+                problems.append(f"tuning/{path.name}: the header line does not say '{HEADER} {m.group(1)} {m.group(2)}'")
+    return problems
+
+@dataclass
+class Decision:
+    path: Path | None
+    message: str
+    level: str = "info"
+
+def package_version(folder) -> int | None:
+    try:
+        value = json.loads((Path(folder) / "BUILD.json").read_text(encoding="utf-8-sig")).get("hipblaslt_version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+def apply(cfg: dict, folder, archs_present=None, *, environ=None, say=print) -> dict:
+    if cfg.get("backend") not in (None, "hip"):
+        return cfg
+    folder = Path(folder)
+    if not (folder / TABLE_DIR).is_dir() and package_version(folder) is None:
+        return cfg
+    if archs_present is None:
+        archs_present = present_archs(cfg)
+    decision = resolve(folder, archs_present, environ=environ, cfg=cfg)
+    if decision.message:
+        say(("[litor] " if decision.level == "info" else "[litor] note: ") + decision.message)
+    value = cfg.get("hipblaslt_table")
+    env_now = os.environ if environ is None else environ
+    if isinstance(value, bool) and SWITCH not in (cfg.get("env") or {}) and not str(env_now.get(SWITCH, "")).strip() and not user_choice(environ, cfg):
+        out = dict(cfg)
+        out["env"] = {**(cfg.get("env") or {}), SWITCH: "on" if value else "off"}
+        return out
+    return cfg
+
+def present_archs(cfg: dict | None = None) -> list[str]:
+    try:
+        from litor_ctl import engine_component as ec
+        archs = ec.hip_archs_present()
+    except Exception:
+        return []
+    gpu = (cfg or {}).get("gpu")
+    picked = gpu if isinstance(gpu, list) else [gpu] if isinstance(gpu, int) and not isinstance(gpu, bool) else []
+    chosen = [archs[i] for i in picked if 0 <= i < len(archs)] if os.name != "nt" else []
+    return chosen or archs

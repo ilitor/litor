@@ -67,6 +67,48 @@ LOOP_TAIL_CHARS = 2048
 
 LOOP_TAIL_PERIOD = 64
 
+def reasoning_repeat_coverage(text):
+    tail = text[-6144:].lower()
+    norm = re.sub(r"\d+", "#", tail)
+    for src, reps in ((tail, 3), (norm, 4)):
+        if len(src) >= LOOP_TAIL_CHARS and any(src[-LOOP_TAIL_CHARS + p:] == src[-LOOP_TAIL_CHARS:-p]
+                                               for p in range(1, LOOP_TAIL_PERIOD + 1)):
+            return 1.0
+        if len(src) >= 160:
+            anchor = src[-24:]
+            pos = src.rfind(anchor, 0, len(src) - 24)
+            while pos >= 0:
+                p = len(src) - 24 - pos
+                if p > 2048:
+                    break
+                if p >= 20 and len(src) >= reps * p:
+                    seg = src[-p:]
+                    if all(src[-(k + 1) * p:-k * p] == seg for k in range(1, reps)):
+                        return 1.0
+                pos = src.rfind(anchor, 0, pos)
+    raw_lines = [ln.strip() for ln in tail.splitlines() if len(ln.strip()) >= 16][-40:]
+    if len(raw_lines) >= 8:
+        top_raw = collections.Counter(raw_lines).most_common(1)[0][1]
+        if top_raw >= 4 or (len(raw_lines) >= 12 and (len(set(raw_lines)) / len(raw_lines)) < 0.42):
+            return 1.0
+    norm_lines = [re.sub(r"\d+", "#", ln) for ln in raw_lines]
+    if len(norm_lines) >= 10:
+        top_norm = collections.Counter(norm_lines).most_common(1)[0][1]
+        if top_norm >= 6 or (len(norm_lines) >= 16 and (len(set(norm_lines)) / len(norm_lines)) < 0.35):
+            return 1.0
+    words = re.findall(r"\w+|[^\w\s]", tail)[-LOOP_HISTORY_WORDS:]
+    width, window = 10, 600
+    if len(words) < window:
+        return 0.0
+    grams = [tuple(words[i:i + width]) for i in range(len(words) - width + 1)]
+    counts = collections.Counter(grams)
+    start = max(0, len(words) - window)
+    covered = set()
+    for i in range(start, len(grams)):
+        if counts[grams[i]] >= 3:
+            covered.update(range(i, i + width))
+    return len(covered) / (len(words) - start)
+
 CONTENT_LOOP_CHECK_EVERY = 256
 CONTENT_LOOP_COVERAGE = 0.55
 

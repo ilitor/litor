@@ -92,6 +92,23 @@ class InklingDetokenizer:
             return self._close()
         return self._call() if state == "invoke" else ""
 
+def _norm_content(content) -> str:
+    if not content:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict) and p.get("type", "text") in ("text", "input_text", "output_text"):
+                t = p.get("text")
+                if isinstance(t, str):
+                    parts.append(t)
+        return "".join(parts).strip()
+    return ""
+
 def canonical_prefix_hash(ids: list[int] | tuple[int, ...], image_pad_id: int | None = None) -> bytes:
     if image_pad_id is not None and image_pad_id in ids:
         collapsed = []

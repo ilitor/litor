@@ -113,6 +113,22 @@ def _is_loopback(host: str) -> bool:
     except ValueError:
         return False
 
+def check_url_policy(url: str, environ=None) -> None:
+    environ = os.environ if environ is None else environ
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme == "https":
+        return
+    if parsed.scheme == "http":
+        if _is_loopback(parsed.hostname or "") or environ.get(ENV_ALLOW_HTTP) == "1":
+            return
+        raise TransferError(f"{url} is plain http; updates are fetched over https (a loopback address is the only exception)")
+    raise TransferError(f"{url} is not an https address")
+
+class _PolicyRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_url_policy(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
 _opener = netpolicy.build_opener(_PolicyRedirects)
 _USER_AGENT = "litor-updater/1"
 
@@ -135,6 +151,40 @@ def _open_small(request, timeout: float, limit: int) -> bytes:
     with _opener.open(request, timeout=timeout) as response:
         _remember_date(response)
         return response.read(limit + 1)
+
+def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, say=None, automatic: bool = False) -> bytes:
+    kind = kind_of(location)
+    _SERVER_DATE.clear()
+    try:
+        if kind in ("http", "https"):
+            check_url_policy(location)
+            request = urllib.request.Request(location, headers={"User-Agent": _USER_AGENT, "Cache-Control": "no-cache"})
+            try:
+                def attempt(req, timeout):
+                    _SERVER_DATE.clear()
+                    return _open_small(req, timeout, limit)
+                data = netpolicy.open_url(attempt, request, limits=(min(timeout, FIRST_TRY_SECONDS), timeout), say=say,
+                                        automatic=automatic)
+            except netpolicy.NetFailure as failure:
+                raise Unreachable(failure, "the update feed") from None
+        else:
+            path = _local_path(location)
+            if path.stat().st_size > limit:
+                raise TransferError(f"{location} is larger than {limit} bytes")
+            data = path.read_bytes()
+    except TransferError:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise TransferError(f"the update server answered {exc.code} for {location}") from None
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        reason = getattr(exc, "reason", exc)
+        hint = ""
+        if tls.is_certificate_error(exc):
+            raise TransferError(tls.explain(tls.host_of(location))) from None
+        raise TransferError(f"could not read {location} ({type(exc).__name__}: {reason}){hint}") from None
+    if len(data) > limit:
+        raise TransferError(f"{location} is larger than {limit} bytes")
+    return data
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()

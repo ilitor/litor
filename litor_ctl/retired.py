@@ -39,6 +39,12 @@ LEFT_AS_IS = "{name}: a DeepSeek model, left as it is (this version of Litor no 
 WHY = {"arch": "arch deepseek41", "engine": "engine litor-dsv41", "tokenizer": "DeepSeek tokenizer", "gguf": "DeepSeek model file",
        "name": "DeepSeek model name"}
 
+def is_name(word: Any) -> bool:
+    if not isinstance(word, str) or not word.strip():
+        return False
+    w = word.strip().lower()
+    return w in MODEL_NAMES or w.startswith(TAG) or w.startswith("deepseek-v4")
+
 def is_file_name(name: Any) -> bool:
     return isinstance(name, str) and bool(_FILE.match(Path(name).name))
 
@@ -90,6 +96,23 @@ def _tokenizer_pre(cfg: Mapping) -> str | None:
     except (OSError, ValueError, AttributeError, TypeError):
         return None
     return pre if isinstance(pre, str) else None
+
+def config_reason(cfg: Any) -> str | None:
+    if not isinstance(cfg, Mapping):
+        return None
+    arch = cfg.get("arch")
+    if isinstance(arch, str) and arch.strip().lower().startswith("deepseek"):
+        return "arch"
+    exe = cfg.get("exe")
+    if isinstance(exe, str) and re.split(r"[\\/]", exe)[-1].lower() in ENGINE_NAMES:
+        return "engine"
+    if isinstance(cfg.get("model_name"), str) and is_name(cfg["model_name"]):
+        return "name"
+    if not arch:
+        pre = _tokenizer_pre(cfg)
+        if pre and pre.lower().startswith("deepseek"):
+            return "tokenizer"
+    return None
 
 def read_config(path: Any) -> dict | None:
     try:
@@ -146,6 +169,18 @@ def _top_files(folder: Path) -> tuple[int, int]:
     except OSError:
         pass
     return total, count
+
+def _pack_model_dir(pack: Path) -> Path | None:
+    try:
+        with open(pack / "ds4.txt", "r", encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f):
+                if i > 400:
+                    break
+                if line.startswith("model_dir "):
+                    return Path(line[len("model_dir "):].strip())
+    except OSError:
+        return None
+    return None
 
 def config_folders(cfg: Mapping) -> list[Path]:
     args = [str(x) for x in (cfg.get("args") or []) if isinstance(x, (str, int, float))]

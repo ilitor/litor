@@ -28,6 +28,12 @@ SUPPORTED_SELECTIONS = frozenset({"qwen/Q2_0", "qwen/IQ2_XS", "qwen/IQ3_XXS", "q
                                    "unsloth/UD-Q3_K_XL", "unsloth/UD-IQ4_XS-v31",
                                    "unsloth/Q8_0", "gyro/Gyro-S", "gyro/Gyro-M"})
 
+def settings_path() -> Path:
+    return discovery.own_settings_file()
+
+def remembered_installs() -> list[Path]:
+    return discovery._installs_in(discovery._read_json(settings_path()))
+
 def _has_configs(directory: Path) -> bool:
     try:
         return directory.is_dir() and bool(_paths(directory))

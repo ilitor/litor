@@ -17,6 +17,7 @@ from litor_ctl import profiles
 from litor_ctl.profiles import ProfileError
 from litor_ctl import posix_owner
 
+KINDS = frozenset({"runtime.restart", "engine.calibrate.measure", "components.verify"})
 MAX_BYTES = 64 * 1024
 
 def _identity(profile: str, name: str) -> tuple[str, str]:
@@ -74,6 +75,67 @@ def _history_dir(profile: str, name: str, *, create: bool = False) -> Path:
 def _bytes(recipe: dict) -> bytes:
     return (json.dumps(recipe, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
 
+def _validate(recipe: object, profile: str, name: str) -> dict:
+    if not isinstance(recipe, dict) or set(recipe) != {"schema_version", "profile", "id", "kind", "params"}:
+        raise ProfileError("recipe needs schema_version, profile, id, kind and params")
+    if type(recipe["schema_version"]) is not int or recipe["schema_version"] != 1:
+        raise ProfileError("unsupported recipe schema version")
+    if recipe["profile"] != profile or recipe["id"] != name:
+        raise ProfileError("recipe profile or ID does not match its file")
+    kind, params = recipe["kind"], recipe["params"]
+    if not isinstance(kind, str) or kind not in KINDS or not isinstance(params, dict):
+        raise ProfileError("recipe kind or parameters are unsupported")
+    if kind == "runtime.restart":
+        if set(params) != {"startup_wait_s"} or type(params["startup_wait_s"]) is not int or \
+                not 1 <= params["startup_wait_s"] <= 600:
+            raise ProfileError("restart recipe needs startup_wait_s in 1..600")
+    elif kind == "engine.calibrate.measure":
+        directory = params.get("report_dir")
+        if set(params) != {"report_dir"} or not isinstance(directory, str) or not directory or "\x00" in directory or \
+                not Path(directory).is_absolute():
+            raise ProfileError("calibration recipe needs an absolute report_dir")
+    elif set(params) - {"live"} or ("live" in params and type(params["live"]) is not bool):
+        raise ProfileError("component verification recipe accepts only live=true|false")
+    return recipe
+
+def _default(profile: str, name: str, kind: str) -> dict:
+    if not isinstance(kind, str) or kind not in KINDS:
+        raise ProfileError("recipe kind is unsupported")
+    if kind == "runtime.restart":
+        params = {"startup_wait_s": 300}
+    elif kind == "engine.calibrate.measure":
+        params = {"report_dir": str(profiles.profile_dir().resolve() / ".reports")}
+    else:
+        params = {}
+    return _validate({"schema_version": 1, "profile": profile, "id": name,
+                      "kind": kind, "params": params}, profile, name)
+
+def initialize(profile: str) -> list[str]:
+    profiles.load(profile)
+    defaults = (("restart", "runtime.restart"),
+                ("calibrate", "engine.calibrate.measure"),
+                ("check", "components.verify"))
+    for name, kind in defaults:
+        path = _path(profile, name)
+        if path.exists() or path.is_symlink():
+            saved, _ = load(profile, name)
+            if saved["kind"] != kind:
+                raise ProfileError(f"recipe {name!r} exists with a different kind; choose another name")
+    created = []
+    for name, kind in defaults:
+        path = _path(profile, name)
+        if not path.exists() and not path.is_symlink():
+            try:
+                create(profile, name, kind)
+                created.append(name)
+            except ProfileError as exc:
+                if "already exists" not in str(exc):
+                    raise
+        saved, _ = load(profile, name)
+        if saved["kind"] != kind:
+            raise ProfileError(f"recipe {name!r} exists with a different kind; choose another name")
+    return created
+
 def save(profile: str, name: str, proposed: dict, expected_revision: str) -> tuple[dict, str]:
     _validate(proposed, profile, name)
     with profiles._lock(_lock_name(profile)):
@@ -110,4 +172,37 @@ def history(profile: str, name: str) -> list[dict]:
     return [{"revision": current, "current": True},
             *sorted((item for item in entries if item["revision"] != current),
                     key=lambda item: item["saved_at"], reverse=True)]
+
+def plan(profile: str, name: str) -> dict:
+    recipe, revision = load(profile, name)
+    kind = recipe["kind"]
+    if kind == "runtime.restart":
+        from litor_ctl import runtime
+        preflight = runtime.plan_restart(profile)
+        profile_revision = preflight.get("candidate_profile_revision")
+        operation = {"ok": preflight["ok"], "exit_code": preflight.get("exit_code", 6),
+                     "preflight": preflight, "startup_wait_s": recipe["params"]["startup_wait_s"],
+                     "run_effects": {"drain_current_instance": True, "start_new_instance": True,
+                                     "rollback_previous_launch_on_activation_failure": True}}
+    elif kind == "engine.calibrate.measure":
+        from litor_ctl import calibration
+        preflight = calibration.preview(profile)
+        profile_revision = preflight["profile_revision"]
+        operation = {"ok": preflight["component_preflight"]["ok"], "exit_code": 5,
+                     "preflight": preflight, "report_dir": recipe["params"]["report_dir"],
+                     "run_effects": {"start_engine_for_decode_sweep": True, "write_new_report": True,
+                                     "change_run_config": False, "requires_exclusive_acknowledgement": True}}
+    else:
+        from litor_ctl.doctor import inspect as inspect_components
+        path, _, _ = profiles.resolve(profile)
+        live = recipe["params"].get("live", False)
+        report = inspect_components(path, profile_id=profile, live=live)
+        profile_revision = profiles.load(profile)[1]
+        operation = {"ok": report["ok"], "exit_code": 5, "preflight": report,
+                     "run_effects": {"read_components": True, "query_host_gpus": live, "write_files": False}}
+    if profile_revision is not None and profile_revision != profiles.load(profile)[1]:
+        raise ProfileError("profile changed during recipe preview; retry", 6)
+    return {"profile": profile, "profile_revision": profile_revision,
+            "recipe": name, "recipe_revision": revision,
+            "kind": kind, "operation": operation, "would_execute": False}
 

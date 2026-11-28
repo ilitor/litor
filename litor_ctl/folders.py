@@ -46,3 +46,11 @@ def _is_system(full: str) -> bool:
         return True
     return False
 
+def words(problem_: tuple[str, str]) -> str:
+    return f"{problem_[0]} {problem_[1]}".strip()
+
+def without_nothing_changed(problem_: tuple[str, str]) -> str:
+    what, nxt = problem_
+    if nxt.endswith(SAID_NOTHING_CHANGED):
+        nxt = nxt[: -len(SAID_NOTHING_CHANGED)]
+    return f"{what} {nxt}".strip()

@@ -3,7 +3,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+_ALLOC = re.compile(r"allocating (\d+(?:\.\d+)?) MiB on device (\d+): (?:cuda|hip)Malloc failed: out of memory", re.I)
 _BUFFER = re.compile(r"failed to allocate (?:CUDA|ROCm|HIP|MUSA)(\d+) buffer of size (\d+)", re.I)
+_GENERIC = re.compile(r"(?:cuda|hip)Malloc failed: out of memory", re.I)
+
 READER_NEEDS_MIB = 1536
 READER_NEEDS_AT_LIMIT_MIB = 3674
 READER_LIMIT_DEFAULT = 1024
@@ -23,6 +26,18 @@ def whole_need_mib(failed_mib: float | None, max_tokens: int | None = None) -> f
 class NoRoom:
     device: int | None = None
     need_mib: float | None = None
+
+def physical_card(device: int | None, visible) -> int | None:
+    if device is None:
+        return None
+    if isinstance(visible, str):
+        visible = [x for x in re.split(r"[,\s]+", visible.strip()) if x]
+    if visible:
+        try:
+            return int(str(visible[device]).strip())
+        except (IndexError, ValueError):
+            return None
+    return device
 
 def _gb(mib: float) -> str:
     gb = mib / 1024.0

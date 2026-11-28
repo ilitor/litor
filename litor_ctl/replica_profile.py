@@ -15,6 +15,12 @@ SWITCHES = {"LITOR_QSA_SLOTS": "1", "LITOR_BATCH_SELF_COMMIT": "1", "LITOR_SLOT_
 OFF_VALUES = ("0", "off", "no", "false")
 ON_VALUES = ("1", "on", "yes", "true")
 
+def requested(cfg: dict | None = None, environ=None) -> bool:
+    environ = os.environ if environ is None else environ
+    if cfg and cfg.get("replica_profile") is not None:
+        return cfg.get("replica_profile") is True
+    return str(environ.get("LITOR_REPLICA_PROFILE", "")).strip().lower() in ON_VALUES
+
 def quant_of(cfg: dict) -> str | None:
     text = " ".join([str(cfg.get("model_name") or "")] + [str(a) for a in cfg.get("args") or []]).lower().replace("-", "_").replace(".", "_")
     if "qwen3_8" not in text:

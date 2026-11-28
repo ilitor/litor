@@ -48,6 +48,7 @@ namespace litor::kernels
     __device__ __forceinline__ void pdl_wait()
     {
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
     }
 

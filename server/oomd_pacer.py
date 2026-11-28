@@ -24,6 +24,16 @@ OOMD_FULL_SCALE = 4294967295.0
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 _USER_MANAGER = re.compile(r"/user@(\d+)\.service(?=/|$)")
 
+def kill_limit_percent(show_text: str) -> float | None:
+    values = dict(line.split("=", 1) for line in show_text.splitlines() if "=" in line)
+    if values.get("ManagedOOMMemoryPressure", "").strip() != "kill":
+        return None
+    try:
+        raw = float(values.get("ManagedOOMMemoryPressureLimit", "0").strip() or 0)
+    except ValueError:
+        return None
+    return 60.0 if raw <= 0 else round(raw / OOMD_FULL_SCALE * 100.0, 1)
+
 def _run(args: list[str]) -> str | None:
     try:
         done = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=5, encoding="utf-8", errors="replace")
@@ -34,6 +44,26 @@ def _run(args: list[str]) -> str | None:
 def avg10(text: str) -> float | None:
     m = re.match(r"\s*some\s+avg10=([0-9.]+)", text)
     return float(m.group(1)) if m else None
+
+def applicable(environ=None) -> tuple[Path, float] | None:
+    environ = os.environ if environ is None else environ
+    if not sys.platform.startswith("linux") or environ.get("LITOR_OOMD_PACER") == "0":
+        return None
+    cg = manager_cgroup()
+    if cg is None:
+        return None
+    pressure = CGROUP_ROOT / cg.lstrip("/") / "memory.pressure"
+    try:
+        if avg10(pressure.read_text(encoding="utf-8")) is None:
+            return None
+    except OSError:
+        return None
+    if _run(["systemctl", "is-active", "systemd-oomd"]) is None:
+        return None
+    unit = cg.rsplit("/", 1)[-1]
+    shown = _run(["systemctl", "show", unit, "-p", "ManagedOOMMemoryPressure", "-p", "ManagedOOMMemoryPressureLimit"])
+    limit = kill_limit_percent(shown) if shown else None
+    return (pressure, limit) if limit else None
 
 ROOM_MIN_CACHE = 1 << 30
 ROOM_FREE_FRACTION = 0.8
@@ -77,9 +107,37 @@ def _drop_cache(path: Path) -> bool:
     finally:
         os.close(fd)
 
+def _stat_value(cgroup_dir: Path, key: str) -> int | None:
+    try:
+        for line in (cgroup_dir / "memory.stat").read_text(encoding="utf-8").splitlines():
+            name, _, value = line.partition(" ")
+            if name == key:
+                return int(value)
+    except (OSError, ValueError):
+        pass
+    return None
+
 def in_container(environ=None) -> bool:
     environ = os.environ if environ is None else environ
     return sys.platform.startswith("linux") and (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv") or bool(environ.get("container")))
+
+def _meminfo_cached() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("Cached:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+def _mem_free() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemFree:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 def process_state(pid: int) -> str | None:
     try:
@@ -87,6 +145,15 @@ def process_state(pid: int) -> str | None:
         return text[text.rindex(")") + 2:].split()[0]
     except (OSError, ValueError, IndexError):
         return None
+
+def killed_words(rc, environ=None) -> str:
+    try:
+        if rc != -9 or applicable(environ) is None:
+            return ""
+    except Exception:
+        return ""
+    return ("\n  This desktop's memory guard (systemd-oomd) most likely ended it: it ends a program when memory has been under strain for 20 s, "
+            "and a large model loading can do that. Close other programs and start again; a text console or an ssh login is not watched by it.")
 
 def trim_files(args) -> list[Path]:
     items = [str(a) for a in args]

@@ -55,6 +55,23 @@ def _content(content, param):
                                  f"{param}[{j}].type", "unsupported_parameter")
     return _parts_of(parts)
 
+def _arguments(raw, param, declared=None) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if not isinstance(raw, str):
+        raise ResponsesError("function_call arguments must be a JSON string", param)
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        if declared is None or "arguments" not in declared:
+            cut = cut_arguments(raw)
+            if cut is not None:
+                return cut
+        return {"arguments": raw}
+    return value if isinstance(value, dict) else {"arguments": value}
+
 def _tool_output(item, param):
     out = item.get("output")
     if isinstance(out, dict):
@@ -173,6 +190,31 @@ def _turn_body(req: dict):
     except ValueError:
         return None
     return turn if isinstance(turn, dict) else None
+
+def _title_text(req: dict) -> str:
+    parts = []
+    items = req.get("input")
+    if isinstance(items, str):
+        items = [{"role": "user", "content": items}]
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict) or item.get("role") != "user":
+                continue
+            content = item.get("content")
+            if isinstance(content, str):
+                parts.append(content)
+            elif isinstance(content, list):
+                for piece in content:
+                    if isinstance(piece, dict) and isinstance(piece.get("text"), str):
+                        parts.append(piece["text"])
+    text = "\n".join(parts)
+    if "User prompt:" in text:
+        text = text.split("User prompt:", 1)[1]
+    line = next((x.strip() for x in text.splitlines() if x.strip()), "Untitled")
+    line = line.strip(" \"'`")
+    while line and line[-1] in ".。!！?？,，;；:：":
+        line = line[:-1].rstrip()
+    return line[:36].rstrip() or "Untitled"
 
 _kept_prompt_tools = (None, None)
 

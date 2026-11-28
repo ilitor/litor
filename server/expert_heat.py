@@ -24,3 +24,31 @@ def parse(blob: bytes) -> dict | None:
             ranked += 1
     return {"layers": nl, "experts": ne, "ranked": ranked, "rank": rank}
 
+def view(cfg: dict | None) -> tuple[int, dict]:
+    save = (cfg or {}).get("expert_profile_save")
+    if not isinstance(save, str) or not save.strip():
+        return 404, {"error": {"message": "this model does not save its expert profile (expert_profile_save in its config)"}}
+    every = (cfg or {}).get("expert_profile_save_every", DEFAULT_EVERY_MIN)
+    if isinstance(every, bool) or not isinstance(every, (int, float)) or every < 0:
+        every = DEFAULT_EVERY_MIN
+    path = save if os.path.isabs(save) else os.path.join((cfg or {}).get("cwd") or ".", save)
+    head = {"configured": True, "every_min": every, "saved_at": None}
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 200, head
+    if st.st_size > 24 + 4 * MAX_PAIRS:
+        return 200, {**head, "saved_at": st.st_mtime, "error": "the saved profile is too large to show"}
+    key = (path, st.st_size, st.st_mtime_ns)
+    if _cache.get("key") != key:
+        try:
+            with open(path, "rb") as f:
+                blob = f.read(24 + 4 * MAX_PAIRS)
+        except OSError:
+            return 200, head
+        _cache.clear()
+        _cache.update(key=key, parsed=parse(blob))
+    parsed = _cache["parsed"]
+    if parsed is None:
+        return 200, {**head, "saved_at": st.st_mtime, "error": "the saved file is not an expert profile"}
+    return 200, {**head, "saved_at": st.st_mtime, **parsed}

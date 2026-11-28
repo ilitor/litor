@@ -7,6 +7,12 @@ FALLBACK = "575.51"
 VARIANT = "cuda12"
 FEED_SECONDS = 10.0
 
+def major(version: str | None) -> int:
+    try:
+        return int(str(version or "").strip().split(".")[0])
+    except ValueError:
+        return 0
+
 def _key(version: str) -> tuple:
     return tuple(int(p) if p.isdigit() else 0 for p in str(version).replace("-", ".").split("."))
 

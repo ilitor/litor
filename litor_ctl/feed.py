@@ -26,6 +26,9 @@ class FeedError(RuntimeError):
         super().__init__(message)
         self.exit_code = exit_code
 
+class FeedUnreachable(FeedError):
+    pass
+
 class FeedDowngrade(FeedError):
 
     sequence: int | None = None
@@ -293,6 +296,14 @@ def _drafter_package(item: dict) -> DrafterPackage:
     return DrafterPackage(name=name, version=str(item.get("version") or ""), url=_need(item, "url", str, where), size=size,
                           sha256=_hex(item.get("sha256"), where), backends=tuple(backends), base=str(item.get("base") or ""),
                           licence=str(item.get("licence") or ""), notes=str(item.get("notes") or ""))
+
+def _model_text(item: dict, key: str, where: str, *, limit: int = 400, required: bool = True) -> str:
+    value = item.get(key)
+    if value is None and not required:
+        return ""
+    if not isinstance(value, str) or (required and not value.strip()) or len(value) > limit or any(ord(c) < 32 for c in value):
+        raise FeedError(f"{where} has no valid {key}")
+    return value.strip()
 
 def _model_file(item, where: str) -> ModelFile:
     if not isinstance(item, dict):

@@ -148,6 +148,34 @@ namespace litor::core::kfd_quiet
     {
         Node n;
         size_t i = 0;
+        while (i < text.size())
+        {
+            size_t e = text.find('\n', i);
+            if (e == std::string::npos)
+                e = text.size();
+            const std::string line = text.substr(i, e - i);
+            i = e + 1;
+            const size_t sp = line.find(' ');
+            if (sp == std::string::npos)
+                continue;
+            const std::string key = line.substr(0, sp);
+            int64_t *dst = key == "gfx_target_version" ? &n.gfx : key == "simd_count" ? &n.simds
+                                                                                      : nullptr;
+            if (dst == nullptr)
+                continue;
+            int64_t v = 0;
+            size_t j = sp;
+            while (j < line.size() && line[j] == ' ')
+                ++j;
+            bool any = false;
+            for (; j < line.size() && line[j] >= '0' && line[j] <= '9' && v < (int64_t)1000000000000000LL; ++j)
+            {
+                v = v * 10 + (line[j] - '0');
+                any = true;
+            }
+            if (any)
+                *dst = v;
+        }
         return n;
     }
 

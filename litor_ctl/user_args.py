@@ -9,6 +9,15 @@ WRITTEN_KEY = "args_written"
 USER_KEPT_FLAGS = frozenset({"--control-vector", "--control-vector-scaled", "--control-vector-layer-range", "--cvec-mode",
                              "--cvec-dir"})
 
+MULTI_VALUE_FLAGS = {"--control-vector-layer-range": 2}
+
+def value_tokens(flag: str, value: Any) -> list[str]:
+    n = MULTI_VALUE_FLAGS.get(flag, 1)
+    if n == 1:
+        return [str(value)]
+    parts = [str(v) for v in value] if isinstance(value, (list, tuple)) else re.split(r"[,;\s]+|(?<=\d)-(?=\d)", str(value).strip())
+    return [t for t in parts if t]
+
 def groups(args: Any) -> list[list[str]]:
     out: list[list[str]] = []
     for a in args if isinstance(args, list) else []:

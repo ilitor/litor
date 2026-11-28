@@ -14,6 +14,22 @@ def is_windows() -> bool:
 def system() -> str:
     return "Windows" if is_windows() else platform.system()
 
+def _windows_machine() -> str:
+    for key in ("PROCESSOR_ARCHITEW6432", "PROCESSOR_ARCHITECTURE"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return _WINDOWS_MACHINES.get(value.lower(), value)
+    try:
+        import sysconfig
+        tag = sysconfig.get_platform().lower()
+    except Exception:
+        tag = ""
+    if "arm64" in tag:
+        return "ARM64"
+    if "amd64" in tag or "x86_64" in tag:
+        return "AMD64"
+    return "x86" if tag in ("win32", "") else tag
+
 def machine() -> str:
     return _windows_machine() if is_windows() else platform.machine()
 
@@ -38,6 +54,11 @@ def _windows_version() -> tuple[int, int, int] | None:
     except Exception:
         return None
 
+def processor() -> str:
+    if is_windows():
+        return os.environ.get("PROCESSOR_IDENTIFIER", "").strip()
+    return platform.processor()
+
 def node() -> str:
     if is_windows():
         try:
@@ -46,3 +67,7 @@ def node() -> str:
             return os.environ.get("COMPUTERNAME", "")
     return platform.node()
 
+def platform_string() -> str:
+    if is_windows():
+        return f"Windows-{release()}-{version()}"
+    return platform.platform()

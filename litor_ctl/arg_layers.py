@@ -65,3 +65,13 @@ def stamp(cfg: dict) -> None:
     cfg[DERIVED_KEY] = list(written)
     cfg[user_args.WRITTEN_KEY] = list(written)
 
+def record_calibration(candidate: dict, before: Mapping[str, Any], settings: Mapping[str, Any]) -> None:
+    candidate[CALIBRATED_KEY] = calibration_record(settings, candidate)
+    if before.get(user_args.WRITTEN_KEY) is not None or before.get(user_args.USER_KEY):
+        mine = user_args.capture(dict(before))
+        mine = user_args.flat([g for g in user_args.groups(mine) if user_args.flag_of(g) not in settings])
+        user_args.stamp(candidate, mine)
+        if user_args.WRITTEN_KEY not in before:
+            candidate.pop(user_args.WRITTEN_KEY, None)
+    if isinstance(candidate.get(DERIVED_KEY), list):
+        stamp(candidate)

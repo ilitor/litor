@@ -41,6 +41,24 @@ CMD_NOT_FOUND = 9009
 
 _CMD_OPERATORS = set("&|<>^%")
 
+def _shell_could_not_run(command: str, returncode: int, env: dict[str, str]) -> bool:
+    if os.name != "nt":
+        return returncode in (126, 127)
+    if returncode == CMD_NOT_FOUND:
+        return True
+    if returncode != 1:
+        return False
+    text = command.strip()
+    if not text or _CMD_OPERATORS & set(text):
+        return False
+    if text.startswith('"'):
+        program = text[1:].split('"', 1)[0]
+    else:
+        program = text.split(None, 1)[0]
+    if program.lower() in _CMD_BUILTINS:
+        return False
+    return shutil.which(program, path=env.get("PATH") or env.get("Path")) is None
+
 def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
     if os.name != "nt":
         return subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, errors="replace",

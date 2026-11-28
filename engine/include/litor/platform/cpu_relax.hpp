@@ -8,9 +8,14 @@
 #define litor_store_fence() _mm_sfence()
 #define litor_load_fence() ((void)0)
 #elif defined(__aarch64__)
+inline void litor_cpu_pause() { __asm__ __volatile__("yield" :: : "memory"); }
 #if defined(__APPLE__)
+inline void litor_store_fence() { __asm__ __volatile__("dmb ishst" :: : "memory"); }
 #define litor_load_fence() ((void)0)
 #else
+inline void litor_store_fence() { __asm__ __volatile__("dmb oshst" :: : "memory"); }
+
+inline void litor_load_fence() { __asm__ __volatile__("dmb ishld" :: : "memory"); }
 #endif
 #else
 #include <atomic>

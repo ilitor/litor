@@ -109,11 +109,48 @@ namespace litor::core
         const uint64_t hard_mib = soft_mib / 4 > 64 ? soft_mib / 4 : 64;
         take(s.hard, s.hard_bytes, hard_mib);
         take(s.soft, s.soft_bytes, soft_mib);
+        std::fprintf(stderr, "litor: pinned-memory headroom: holding %llu MiB for the buffers allocated after the expert arena "
+                             "(released after it: %llu MiB; kept until needed: %llu MiB; LITOR_PIN_RESERVE_MIB changes it)\n",
+                     (unsigned long long)((s.soft_bytes + s.hard_bytes) >> 20), (unsigned long long)(s.soft_bytes >> 20),
+                     (unsigned long long)(s.hard_bytes >> 20));
+        if (s.soft_bytes + s.hard_bytes < ((soft_mib + hard_mib) << 20))
+            std::fprintf(stderr, "litor: WARNING: pinned-memory budget is already nearly spent before the expert arena "
+                                 "(got %llu of %llu MiB of headroom)\n",
+                         (unsigned long long)((s.soft_bytes + s.hard_bytes) >> 20), (unsigned long long)(soft_mib + hard_mib));
     }
     inline uint64_t pin_sim_peak() { return pin_detail::st().sim_peak; }
 
     inline cudaError_t host_alloc_guarded(void **p, size_t bytes, unsigned flags)
     {
+        {
+            std::lock_guard<std::mutex> g(s.mu);
+            const cudaError_t e = pin_detail::alloc_locked(s, p, bytes, flags);
+            if (e == cudaSuccess)
+                return e;
+            (void)cudaGetLastError();
+            if (s.hard == nullptr && s.soft == nullptr)
+                return e;
+            if (s.soft != nullptr)
+            {
+                pin_detail::free_locked(s, s.soft);
+                s.soft = nullptr;
+                s.soft_bytes = 0;
+            }
+            if (s.hard != nullptr)
+            {
+                pin_detail::free_locked(s, s.hard);
+                s.hard = nullptr;
+                s.hard_bytes = 0;
+            }
+            ++s.hard_retries;
+            std::fprintf(stderr, "litor: pinned-memory headroom: a %llu KiB pinned buffer was refused; the held headroom is handed back "
+                                 "and the allocation retried\n",
+                         (unsigned long long)(bytes >> 10));
+            const cudaError_t e2 = pin_detail::alloc_locked(s, p, bytes, flags);
+            if (e2 != cudaSuccess)
+                (void)cudaGetLastError();
+            return e2;
+        }
     }
 
 }

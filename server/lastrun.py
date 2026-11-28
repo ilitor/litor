@@ -32,6 +32,14 @@ def _gone(marker: dict) -> bool:
     token = _token(pid)
     return token is None or token != marker.get("token")
 
+def oomd_killed_since(epoch: float, run=subprocess.run) -> bool:
+    try:
+        done = run(["journalctl", "--user", "--no-pager", "-q", "-o", "cat", "--since", f"@{int(epoch) - 5}"],
+                   capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=JOURNAL_WAIT_S, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and any("systemd-oomd killed" in line for line in (done.stdout or "").splitlines())
+
 def end(path: Path | None) -> None:
     if path is None:
         return

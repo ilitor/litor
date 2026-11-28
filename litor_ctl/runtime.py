@@ -301,6 +301,9 @@ STOP_KILL_GRACE = 8.0
 STOP_REAP_WAIT = 10.0
 MAX_START_WAIT = 1800
 
+_NO_ROOM = re.compile(r"out of memory|not enough (?:free |graphics |gpu |video )?memory|cudaErrorMemoryAllocation|CUDA_ERROR_OUT_OF_MEMORY|"
+                      r"hipErrorOutOfMemory|cannot allocate memory|MemoryError|address already in use|port .* (?:in use|busy)", re.I)
+
 def _progress(on_status, first: dict):
     if on_status is not None:
         try:

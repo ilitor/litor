@@ -19,6 +19,58 @@ try:
 except ImportError:
     psutil = None
 
+def start_token(pid: int) -> str | None:
+    if type(pid) is not int or pid <= 0:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            fields = raw[raw.rindex(")") + 2:].split()
+            if fields[0] == "Z":
+                return None
+            return "l:" + fields[19]
+        except (OSError, ValueError, IndexError):
+            return None
+    if WINDOWS:
+        from litor_ctl import winproc
+        started = winproc.process_started(pid)
+        return None if started is None else f"w:{started}"
+    if psutil is not None:
+        try:
+            p = psutil.Process(pid)
+            if p.status() == psutil.STATUS_ZOMBIE:
+                return None
+            return f"p:{p.create_time():.3f}"
+        except (psutil.Error, OSError):
+            return None
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=,stat=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None if not out or out.endswith("Z") else "s:" + out.rsplit(None, 1)[0]
+
+def started_epoch(pid: int) -> float | None:
+    if type(pid) is not int or pid <= 0:
+        return None
+    if psutil is not None:
+        try:
+            return float(psutil.Process(pid).create_time())
+        except (psutil.Error, OSError):
+            return None
+    if WINDOWS:
+        from litor_ctl import winproc
+        ticks = winproc.process_started(pid)
+        return None if ticks is None else (ticks - 116444736000000000) / 1e7
+    if sys.platform.startswith("linux"):
+        token = start_token(pid)
+        try:
+            boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime "))
+            return boot + int(token[2:]) / os.sysconf("SC_CLK_TCK") if token else None
+        except (OSError, ValueError, StopIteration):
+            return None
+    return None
+
 def parent_of(pid: int) -> int | None:
     if sys.platform.startswith("linux"):
         try:
@@ -139,4 +191,41 @@ def _engine_candidates(engine_exe: str):
         except (psutil.Error, OSError):
             continue
         yield p
+
+def orphans_of(engine_exe: str) -> list[Ident]:
+    if psutil is None or not engine_exe:
+        return []
+    mine = {os.getpid()}
+    try:
+
+        mine.update(q.pid for q in psutil.Process().parents() if q.pid != 1 and q.name().lower() not in INIT_NAMES)
+    except psutil.Error:
+        pass
+    found = []
+    for p in _engine_candidates(engine_exe):
+        try:
+            cmd = p.info.get("cmdline") or []
+            if "--serve" not in cmd or p.pid in mine:
+                continue
+            if not same_file(p.exe(), engine_exe):
+                continue
+            parent, started = p.info.get("ppid"), p.info.get("create_time")
+            if parent is None or started is None:
+                continue
+            if parent in mine:
+                continue
+            if parent and parent != 1:
+                try:
+                    q = psutil.Process(parent)
+                    adopted = q.name().lower() in INIT_NAMES
+                    if not adopted and q.create_time() <= started + 1.0                             and q.status() != psutil.STATUS_ZOMBIE:
+                        continue
+                except psutil.NoSuchProcess:
+                    pass
+            ident = identify(p.pid)
+            if ident is not None:
+                found.append(ident)
+        except (psutil.Error, OSError):
+            continue
+    return found
 

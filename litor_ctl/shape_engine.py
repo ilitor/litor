@@ -17,6 +17,30 @@ KEEP_VERSIONS = 2
 
 USE_TITLE = True
 
+WORDS = {
+    "checking": "Checking the engine for {model}\u2026",
+    "fetching": "{model} needs its own engine. It downloads separately, and the Litor engine stays as it is.",
+    "installed": "Engine for {model} {version} ({backend}) is installed.",
+    "ready": "Engine for {model} {version} ({backend}) is installed.",
+    "updated": "Engine for {model} updated from {old} to {new}.",
+    "not_in_feed": "The update feed has no engine for {model} for this computer.",
+    "start_failed": "The engine for {model} {version} was not installed because it did not start correctly ({why}). The Litor engine is unchanged.",
+    "fetch_failed": "The engine for {model} could not be downloaded: {why}",
+    "newer_failed": "A newer engine for {model} is available but could not be installed ({why}). Still using {have}.",
+    "missing": ("{model} needs its own engine, which is not installed or does not fit this PC: {reason}. Run `litor launch` again, or Download / repair in the app, "
+                "to fetch it. Starting a model never downloads an engine."),
+    "current": "The engine for {model} is up to date.",
+
+    "setup_failed": "the engine for {model} could not be installed",
+    "setup_failed_hint": "See the line above. Nothing was downloaded for the model. Run this again when the update feed has it.",
+    "setup_ok": "engine for {model}: {version} in {folder}",
+    "setup_skip": "no engine for {model} is installed: the model is downloaded and prepared now; set it up again when the engine can be fetched",
+    "update_label": "Model engine",
+}
+
+def shown(shape: str, title: str | None = None) -> str:
+    return title.strip() if USE_TITLE and isinstance(title, str) and title.strip() else shape
+
 def title_from_feed(feed, shape: str) -> str | None:
     for model in getattr(feed, "models", ()) or ():
         if model.shape == shape and model.title:
@@ -103,6 +127,40 @@ def status(components: Path | None = None) -> list[dict]:
             row["notice"] = str(exc)
         rows.append(row)
     return rows
+
+def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> tuple[bool, str]:
+    import subprocess
+    env = dict(os.environ)
+    var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+    dirs = [d for d in ec.package_lib_dirs(Path(exe).parent) if Path(d).is_dir()]
+    if dirs:
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    try:
+        done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"it could not be started ({exc})"
+    first = ((done.stdout or "").strip().splitlines() or [""])[0]
+    if done.returncode != 0 or not first.startswith("litor"):
+        tail = ((done.stderr or "").strip().splitlines() or [first or f"exit {done.returncode}"])[-1]
+        return False, tail[:160]
+    if shape:
+        ok, why = check_geometry(exe, shape, env, timeout)
+        if not ok:
+            return False, why
+    return True, first
+
+def check_geometry(exe: Path, shape: str, env: dict | None = None, timeout: float = 60.0) -> tuple[bool, str]:
+    import subprocess
+    try:
+        done = subprocess.run([str(exe), "--geometry"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env)
+    except (OSError, subprocess.SubprocessError):
+        return False, NO_SHAPE_ANSWER
+    named = ((done.stdout or "").strip().splitlines() or [""])[0].strip()
+    if done.returncode != 0 or not named or named.startswith("litor") or " " in named:
+        return False, NO_SHAPE_ANSWER
+    if named != shape:
+        return False, f"it was built for a different model shape ({named})"
+    return True, ""
 
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
     from litor_ctl import folder_use, longpath

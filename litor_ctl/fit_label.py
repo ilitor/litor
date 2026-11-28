@@ -18,3 +18,10 @@ def files_gb(family: str | None, model: str | None, d: dict) -> float:
         return _PACK_GB[(family, model)]
     return round(float(d["download_gb"]) - table_gb(family, model, d), 1)
 
+def card_room_gb(cards: list[dict] | None) -> float:
+    best = 0.0
+    for c in cards or []:
+        gb = float(c.get("dedicated_gb") or 0.0) if c.get("uma") else float(c.get("vram_gb") or 0.0)
+        best = max(best, gb)
+    return best
+

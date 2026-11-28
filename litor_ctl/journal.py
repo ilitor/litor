@@ -17,11 +17,23 @@ MAX_RECORDS = 500
 MAX_RECORD_BYTES = 64 * 1024
 ID = re.compile(r"[0-9a-f]{32}\Z")
 TERMINAL = frozenset({"succeeded", "failed", "completion_unknown"})
+RESULT_KEYS = frozenset({"ok", "state", "instance_id", "previous_instance_id", "restarted",
+                         "source_switched", "source_migrated", "rollback_source_config",
+                         "rollback_snapshot_cleanup_pending",
+                         "rolled_back", "error", "exit_code", "report_path", "report_id",
+                         "applicable", "issue_codes", "error_type", "changed",
+                         "application_record", "setup_settings_removed", "generation_ready",
+                         "api_identity_verified", "launch_attested", "readiness_state", "verified_now",
+                         "run_id", "successful", "cancelled"})
 RECORD_KEYS = frozenset({"schema_version", "operation_id", "profile", "recipe", "kind",
                          "recipe_revision", "profile_revision", "owner_pid", "intent",
                          "state", "started_at", "finished_at", "cancellation_policy",
                          "events", "result"})
 DIRECT_RECORD_KEYS = (RECORD_KEYS - {"recipe", "recipe_revision"}) | {"origin"}
+DIRECT_KINDS = frozenset({"runtime.start", "runtime.stop", "runtime.restart", "runtime.verify",
+                          "bench.run",
+                          "engine.calibrate.measure", "engine.calibrate.apply", "engine.calibrate.rollback"})
+
 def _directory(profile: str, *, create: bool = False) -> Path:
     directory = recipes._directory(profile, create=create) / ".runs"
     if create:
@@ -132,3 +144,79 @@ def begin(profile: str, recipe: str, kind: str, recipe_revision: str,
               "recipe": recipe, "recipe_revision": recipe_revision}
     return _save_new(profile, record)
 
+def begin_direct(profile: str, kind: str, profile_revision: str, intent: dict,
+                 *, operation_id: str | None = None) -> dict:
+    _, current_revision = profiles.load(profile)
+    _validate_direct_intent(kind, intent)
+    if not isinstance(profile_revision, str) or not re.fullmatch(r"[0-9a-f]{16}", profile_revision):
+        raise ProfileError("operation profile revision must be a full 16-character value")
+    if profile_revision != current_revision:
+        raise ProfileError("profile changed before direct operation; preview again", 6)
+    if operation_id is not None and (not isinstance(operation_id, str) or
+                                     not ID.fullmatch(operation_id)):
+        raise ProfileError("operation ID must be a 32-character hex value")
+    record = {"schema_version": 2, **_running_base(profile, kind, profile_revision, dict(intent), operation_id),
+              "origin": "direct"}
+    return _save_new(profile, record)
+
+def run_direct(profile: str, kind: str, profile_revision: str, intent: dict, action) -> tuple[str, dict]:
+    record = begin_direct(profile, kind, profile_revision, intent)
+    try:
+        result = action()
+        if not isinstance(result, dict):
+            raise ProfileError("direct operation returned an invalid result", 6)
+    except BaseException as exc:
+        unknown = isinstance(exc, (KeyboardInterrupt, SystemExit)) or \
+            (isinstance(exc, ProfileError) and exc.exit_code == 8)
+        finish(profile, record["operation_id"], "completion_unknown" if unknown else "failed",
+               {"error_type": type(exc).__name__,
+                "exit_code": exc.exit_code if isinstance(exc, ProfileError) else 130 if unknown else 6})
+        raise
+    state = ("succeeded" if result.get("ok", True) else
+             "completion_unknown" if result.get("exit_code") == 8 else "failed")
+    finish(profile, record["operation_id"], state, compact_direct_result(kind, result))
+    return record["operation_id"], result
+
+def compact_direct_result(kind: str, result: dict) -> dict:
+    if kind == "bench.run":
+        summary = result.get("summary") or {}
+        return {"ok": result.get("ok", True), "report_path": result.get("path"),
+                "run_id": summary.get("run_id"), "instance_id": summary.get("instance_id"),
+                "successful": result.get("successful"), "cancelled": summary.get("cancelled")}
+    if kind == "runtime.verify":
+        return {key: result.get(key) for key in ("ok", "state", "instance_id", "error", "exit_code",
+                                                  "api_identity_verified", "launch_attested", "generation_ready",
+                                                  "readiness_state", "verified_now")}
+    if kind.startswith("runtime."):
+        return {key: result.get(key) for key in ("ok", "state", "instance_id", "previous_instance_id",
+                                                  "restarted", "rolled_back", "source_switched",
+                                                  "source_migrated", "rollback_source_config",
+                                                  "rollback_snapshot_cleanup_pending", "launch_attested",
+                                                  "error", "exit_code")}
+    if kind == "engine.calibrate.measure":
+        report = result.get("report") or {}
+        return {"ok": result.get("ok", True), "report_path": result.get("report_path"),
+                "report_id": report.get("report_id"), "applicable": report.get("applicable")}
+    if kind == "engine.calibrate.apply":
+        application = result.get("application") or {}
+        return {"ok": result.get("ok", True), "report_id": application.get("report_id"),
+                "changed": application.get("changed"),
+                "application_record": application.get("application_record")}
+    rollback = result.get("rollback") or {}
+    return {"ok": result.get("ok", True), "report_id": rollback.get("report_id"),
+            "changed": rollback.get("changed"),
+            "setup_settings_removed": rollback.get("setup_settings_removed")}
+
+def compact_result(kind: str, result: dict) -> dict:
+    if kind == "runtime.restart":
+        return {key: result.get(key) for key in ("ok", "state", "instance_id", "previous_instance_id",
+                                                  "restarted", "rolled_back", "source_switched",
+                                                  "source_migrated", "rollback_source_config",
+                                                  "rollback_snapshot_cleanup_pending", "launch_attested",
+                                                  "error", "exit_code")}
+    if kind == "engine.calibrate.measure":
+        report = result.get("report") or {}
+        return {"ok": result.get("ok"), "report_path": result.get("report_path"),
+                "report_id": report.get("report_id"), "applicable": report.get("applicable")}
+    report = result.get("report") or {}
+    return {"ok": result.get("ok"), "issue_codes": [item.get("code") for item in report.get("issues", [])][:50]}

@@ -1,0 +1,437 @@
+from __future__ import annotations
+
+from litor_ctl.private_files import private_mkdir as _private_mkdir
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import socket
+import stat
+import tempfile
+import threading
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from litor_ctl import profiles
+from litor_ctl.doctor import inspect as inspect_components
+from litor_ctl.profiles import ProfileError
+from litor_ctl import atomic as _atomic_mod
+from litor_ctl import posix_owner
+
+SUITE = "legacy-decode-v1"
+MAX_REPORT_BYTES = 2 * 1024 * 1024
+MAX_APPLICATION_BYTES = 8 * 1024
+MAX_AGE_SECONDS = 30 * 24 * 3600
+ALLOWED_SETTINGS = {"--pcie-frac", "--spec-min-p", "--pool-workers",
+                    "--adapt-every", "--adapt-swaps", "--adapt-decay"}
+
+def _full_folder(name: str):
+    import importlib
+    import sys
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        pass
+    raw = os.environ.get("LITOR_INSTALL_DIR")
+    if raw:
+        folder = Path(raw).expanduser()
+        if (folder / "setup.py").is_file() and (folder / "tools" / "calibrate.py").is_file():
+            if str(folder) not in sys.path:
+                sys.path.append(str(folder))
+            try:
+                return importlib.import_module(name)
+            except ImportError:
+                pass
+    raise ProfileError(
+        "engine calibrate needs a full Litor folder (setup.py and tools/calibrate.py); this terminal archive has "
+        "neither. Set LITOR_INSTALL_DIR to such a folder, or use `litor tune run --mode api` to tune from the "
+        "archive", 5) from None
+
+def _tools_available() -> bool:
+    import importlib.util
+    try:
+        if importlib.util.find_spec("setup") and importlib.util.find_spec("tools.calibrate"):
+            return True
+    except (ImportError, ValueError):
+        pass
+    raw = os.environ.get("LITOR_INSTALL_DIR")
+    if raw:
+        folder = Path(raw).expanduser()
+        return (folder / "setup.py").is_file() and (folder / "tools" / "calibrate.py").is_file()
+    return False
+
+def _digest(path: Path) -> str:
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+def _target(ref: str) -> tuple[Path, dict | None, str | None, dict]:
+    path, profile, revision = profiles.resolve(ref)
+    return path, profile, revision, profiles.read_run_config(path)
+
+def preview(ref: str) -> dict:
+    path, profile, revision, cfg = _target(ref)
+    components = inspect_components(path, profile_id=profile["id"] if profile else None)
+    source_bytes = path.read_bytes()
+    if json.loads(source_bytes.decode("utf-8-sig")) != cfg:
+        raise ProfileError("run config changed during calibration preview; retry", 6)
+    return {"profile": profile["id"] if profile else None, "profile_revision": revision,
+            "source_config": str(path), "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
+            "model_name": cfg.get("model_name"), "backend": cfg.get("backend") or "unverified",
+            "devices_selected": cfg.get("gpu"), "tool": "tools/calibrate.py",
+            "tool_available": _tools_available(),
+            "estimated_minutes": [15, 30], "requires_exclusive_engine": True,
+            "settings_measured": ["--pcie-frac", "--spec-min-p", "--pool-workers",
+                                  "--adapt-every", "--adapt-swaps", "--adapt-decay"],
+            "component_preflight": components, "hardware_identity": "unverified_until_measurement",
+            "would_start_engine": False, "would_write_config": False}
+
+def _resolved(raw: str, cfg: dict, path: Path) -> Path:
+    from litor_ctl import engine_component
+    if engine_component.is_reference(raw):
+        return Path(engine_component.expand(raw, cfg))
+    value = Path(raw).expanduser()
+    if value.is_absolute():
+        return value
+    cwd = cfg.get("cwd")
+    return (Path(cwd) if isinstance(cwd, str) and cwd else path.parent) / value
+
+def _runtime_cfg(cfg: dict, profile: dict | None) -> dict:
+    effective = copy.deepcopy(cfg)
+    if profile is None:
+        return effective
+    overrides = profile["overrides"]
+    if "parallel" in overrides:
+        if any(flag in effective["args"] for flag in ("--batch", "--slots")):
+            raise ProfileError("parallel profile override conflicts with engine args")
+        effective["parallel"] = overrides["parallel"]
+    if "batch_groups" in overrides:
+        if "--batch-groups" in effective["args"]:
+            raise ProfileError("batch_groups profile override conflicts with engine args")
+        effective["args"] += ["--batch-groups", str(overrides["batch_groups"])]
+    return effective
+
+def _hardware_key(cfg: dict) -> str:
+    return _full_folder("setup").hardware_key(cfg)
+
+def _identity(path: Path, cfg: dict, profile: dict | None, revision: str | None) -> dict:
+    cal = _full_folder("tools.calibrate")
+    engine = _resolved(cfg["exe"], cfg, path)
+    components = inspect_components(path, profile_id=profile["id"] if profile else None)
+    if not components["ok"]:
+        raise ProfileError("required engine/model components are missing; run litor doctor --profile first", 5)
+    files = []
+    for item in components["components"]:
+        if item.get("required") and item.get("kind") == "file" and item.get("name") != "engine":
+            file_path = Path(item["path"])
+            try:
+                details = file_path.stat()
+            except OSError:
+                raise ProfileError(f"component changed during calibration: {item['name']}", 5) from None
+            files.append({"name": item["name"], "path": str(file_path),
+                          "size": details.st_size, "modified_ns": details.st_mtime_ns})
+    return {"source_sha256": _digest(path), "engine_sha256": _digest(engine),
+            "suite_sha256": _digest(Path(cal.__file__)), "hardware_key": _hardware_key(cfg),
+            "model_name": cfg.get("model_name"), "backend": cfg.get("backend"), "gpu": cfg.get("gpu"),
+            "profile_id": profile["id"] if profile else None, "profile_revision": revision,
+            "required_file_metadata": files, "model_integrity": "metadata_only_unverified"}
+
+def _port_active(cfg: dict) -> bool:
+    port = cfg.get("port", 8095)
+    if type(port) is not int or not 1 <= port <= 65535:
+        return False
+    host = cfg.get("host") or "127.0.0.1"
+    address = "127.0.0.1" if host in ("0.0.0.0", "::", "localhost") else host
+    try:
+        with socket.create_connection((address, port), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
+def _exclusive_preflight(cfg: dict, profile: dict | None = None) -> None:
+    endpoints = [cfg]
+    overrides = profile["overrides"] if profile else {}
+    if "host" in overrides or "port" in overrides:
+        endpoints.append({**cfg, **{key: overrides[key] for key in ("host", "port") if key in overrides}})
+    if any(_port_active(endpoint) for endpoint in endpoints):
+        raise ProfileError("a server is listening on this profile's port; stop it before calibration", 6)
+
+@contextmanager
+def _managed_exclusive():
+    if os.name not in ("posix", "nt"):
+        yield
+        return
+    from litor_ctl import runtime
+    lease = runtime.acquire_activity_lease(shared=False)
+    try:
+        active = runtime.active_managed_instances()
+        if active:
+            raise ProfileError("stop managed Litor runtime instances before calibration: " +
+                               ", ".join(item["profile"] for item in active), 6)
+        yield
+    finally:
+        os.close(lease)
+
+def _report_bytes(report: dict) -> bytes:
+    try:
+        payload = (json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError):
+        raise ProfileError("calibration returned an invalid report", 6) from None
+    if len(payload) > MAX_REPORT_BYTES:
+        raise ProfileError("calibration report exceeds 2 MiB", 6)
+    return payload
+
+def _body_sha256(report: dict) -> str:
+    body = {key: value for key, value in report.items() if key != "body_sha256"}
+    try:
+        encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                             allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        raise ProfileError("calibration report has invalid values", 5) from None
+    return hashlib.sha256(encoded).hexdigest()
+
+def _lock_name(path: Path) -> str:
+    return "cal" + hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:24]
+
+def load_report(path: Path) -> dict:
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size > MAX_REPORT_BYTES:
+            raise ProfileError("calibration report must be a regular file under 2 MiB", 5)
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        if isinstance(exc, ProfileError):
+            raise
+        raise ProfileError(f"cannot read calibration report ({type(exc).__name__})", 5) from None
+    if not isinstance(report, dict) or type(report.get("schema_version")) is not int or \
+            report["schema_version"] != 1 or \
+            report.get("kind") != "litor.engine.calibration" or report.get("suite") != SUITE or \
+            not isinstance(report.get("identity"), dict) or not isinstance(report.get("measurements"), dict) or \
+            not isinstance(report.get("source_config"), str) or \
+            type(report.get("created_at")) not in (int, float) or \
+            not math.isfinite(report["created_at"]) or \
+            not re.fullmatch(r"[0-9a-f]{32}", str(report.get("report_id", ""))):
+        raise ProfileError("unsupported calibration report", 5)
+    _validate_settings(report.get("settings"))
+    if report.get("body_sha256") != _body_sha256(report):
+        raise ProfileError("calibration report contents changed after measurement", 5)
+    return report
+
+def _smoke(cfg: dict, source_path: Path) -> int:
+    import litor_tokenizer as st
+    from server.server import LitorEngine, child_env, engine_args
+    cal = _full_folder("tools.calibrate")
+    tokdir = _resolved(cfg["tokenizer"], cfg, source_path)
+    vocab = json.loads((tokdir / "vocab.json").read_text(encoding="utf-8"))
+    tokens = [None] * len(vocab)
+    for token, index in vocab.items():
+        tokens[index] = token
+    tok = st.Tokenizer(tokens, (tokdir / "merges.txt").read_text(encoding="utf-8").split("\n"),
+                       json.loads((tokdir / "token_type.json").read_text(encoding="utf-8")))
+    engine = LitorEngine(str(_resolved(cfg["exe"], cfg, source_path)), engine_args(cfg),
+                          cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg))
+    try:
+        ids = cal.chat_ids(tok, "Say OK.")
+        count = sum(token is not None for token in engine.generate(ids, 16, {"temperature": 0}, threading.Event()))
+        if count < 1:
+            raise ProfileError("candidate engine produced no tokens in smoke generation", 6)
+        return count
+    finally:
+        cal.close(engine)
+
+def _backup_directory(path: Path, *, create: bool = False) -> Path:
+    directory = path.parent / ".litor-calibration-backups"
+    try:
+        if create:
+            _private_mkdir(directory, exist_ok=True)
+        details = directory.lstat()
+    except FileNotFoundError:
+        raise ProfileError("calibration backup directory is missing", 5) from None
+    except OSError as exc:
+        raise ProfileError(f"cannot access calibration backup directory ({type(exc).__name__})", 5) from None
+    if not stat.S_ISDIR(details.st_mode) or (os.name == "posix" and
+                                            (posix_owner.owner_only_wrong(directory, details))):
+        raise ProfileError(posix_owner.owner_only_text("calibration backup directory must be owner-only and not a symlink", directory), 5)
+    return directory
+
+def _application_paths(path: Path, report_id: str, *, create: bool = False) -> tuple[Path, Path, Path]:
+    directory = _backup_directory(path, create=create)
+    return (directory / f"{path.stem}-{report_id}.json",
+            directory / f"settings-{report_id}.json",
+            directory / f"{path.stem}-{report_id}.apply.json")
+
+def _sha256(payload: bytes | None) -> str | None:
+    return hashlib.sha256(payload).hexdigest() if payload is not None else None
+
+def _load_application(path: Path, report: dict) -> dict:
+    backup, settings_backup, manifest = _application_paths(path, report["report_id"])
+    try:
+        details = manifest.lstat()
+        if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_APPLICATION_BYTES or \
+                (os.name == "posix" and (posix_owner.owner_only_wrong(manifest, details))):
+            raise ProfileError(posix_owner.owner_only_text("calibration application record is not an owner-only regular file", manifest), 5)
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ProfileError("calibration application record was not found", 5) from None
+    except (OSError, ValueError, UnicodeError) as exc:
+        if isinstance(exc, ProfileError):
+            raise
+        raise ProfileError(f"cannot read calibration application record ({type(exc).__name__})", 5) from None
+    expected_keys = {"schema_version", "kind", "report_id", "report_body_sha256", "source_config",
+                     "profile_revision", "before_config_sha256", "after_config_sha256",
+                     "settings_path", "before_settings_sha256", "after_settings_sha256"}
+    if not isinstance(data, dict) or set(data) != expected_keys or \
+            type(data.get("schema_version")) is not int or data["schema_version"] != 1 or \
+            data.get("kind") != "litor.engine.calibration.application" or \
+            data.get("report_id") != report["report_id"] or \
+            data.get("report_body_sha256") != report["body_sha256"] or \
+            data.get("source_config") != str(path) or \
+            data.get("profile_revision") != report["identity"].get("profile_revision") or \
+            not isinstance(data.get("settings_path"), str) or \
+            not Path(data["settings_path"]).is_absolute() or \
+            not (data.get("before_settings_sha256") is None or
+                 isinstance(data["before_settings_sha256"], str) and
+                 re.fullmatch(r"[0-9a-f]{64}", data["before_settings_sha256"])) or \
+            not isinstance(data.get("after_settings_sha256"), str) or \
+            not re.fullmatch(r"[0-9a-f]{64}", data["after_settings_sha256"]) or \
+            not all(isinstance(data.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", data[key])
+                    for key in ("before_config_sha256", "after_config_sha256")) or \
+            data["before_config_sha256"] != report["identity"].get("source_sha256"):
+        raise ProfileError("calibration application record has an unsupported shape", 5)
+    try:
+        if data["settings_path"] != str(_full_folder("setup").settings_path()):
+            raise ProfileError("setup settings path changed since calibration apply", 5)
+    except (OSError, ValueError):
+        raise ProfileError("setup settings path is unavailable", 5) from None
+    return {**data, "backup": backup, "settings_backup": settings_backup, "manifest": manifest}
+
+def apply_result(ref: str, report_path: Path, *, exclusive_ack: bool = False, smoke=None,
+                 expected_report_sha256: str | None = None) -> dict:
+    if not exclusive_ack:
+        raise ProfileError("calibration apply requires an exclusive-access acknowledgement")
+    path, profile, revision, cfg = _target(ref)
+    with profiles._lock(_lock_name(path)), _managed_exclusive():
+        return _apply_locked(ref, path, profile, revision, cfg, report_path, smoke=smoke,
+                             expected_report_sha256=expected_report_sha256)
+
+def _saved_bytes(path: Path, *, required: bool = True, owner_only: bool = False) -> bytes | None:
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        if not required:
+            return None
+        raise ProfileError("calibration rollback file is missing", 5) from None
+    if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_REPORT_BYTES or \
+            (owner_only and os.name == "posix" and
+             (posix_owner.owner_only_wrong(path, details))):
+        raise ProfileError(posix_owner.owner_only_text("calibration rollback file must be a regular owner-only file under 2 MiB", path), 5)
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise ProfileError(f"cannot read calibration rollback file ({type(exc).__name__})", 5) from None
+
+def review_rollback(ref: str, report_path: Path) -> dict:
+    path, profile, revision, cfg = _target(ref)
+    report = load_report(report_path)
+    application = _load_application(path, report)
+    reasons: list[str] = []
+    if report["source_config"] != str(path):
+        reasons.append("source_config_mismatch")
+    before_config = _saved_bytes(application["backup"], owner_only=True)
+    if _sha256(before_config) != application["before_config_sha256"]:
+        reasons.append("config_backup_changed")
+    settings_backup = _saved_bytes(application["settings_backup"], required=False, owner_only=True)
+    if _sha256(settings_backup) != application["before_settings_sha256"]:
+        reasons.append("settings_backup_changed")
+    current_config = _saved_bytes(path)
+    if _sha256(current_config) != application["after_config_sha256"]:
+        reasons.append("run_config_changed_after_apply")
+    current_settings = _saved_bytes(Path(application["settings_path"]), required=False)
+    if _sha256(current_settings) != application["after_settings_sha256"]:
+        reasons.append("setup_settings_changed_after_apply")
+    try:
+        identity = _identity(path, cfg, profile, revision)
+        expected = {**report["identity"], "source_sha256": application["after_config_sha256"]}
+        if identity != expected:
+            reasons.append("engine_model_hardware_or_profile_changed")
+    except ProfileError as exc:
+        reasons.append(f"identity_unavailable:{exc.exit_code}")
+    if _port_active(cfg):
+        reasons.append("profile_port_is_active")
+    return {"schema_version": 1, "report_id": report["report_id"],
+            "profile": profile["id"] if profile else None, "source_config": str(path),
+            "applicable": not reasons, "reasons": reasons,
+            "config_would_change": application["before_config_sha256"] != application["after_config_sha256"],
+            "setup_settings_would_be_removed": application["before_settings_sha256"] is None,
+            "backup": str(application["backup"]), "application_record": str(application["manifest"]),
+            "model_integrity": "metadata_only_unverified"}
+
+def rollback_result(ref: str, report_path: Path, *, exclusive_ack: bool = False, smoke=None,
+                    expected_report_sha256: str | None = None) -> dict:
+    if not exclusive_ack:
+        raise ProfileError("calibration rollback requires an exclusive-access acknowledgement")
+    path, profile, revision, cfg = _target(ref)
+    with profiles._lock(_lock_name(path)), _managed_exclusive():
+        _exclusive_preflight(cfg, profile)
+        if expected_report_sha256 is not None and \
+                load_report(report_path)["body_sha256"] != expected_report_sha256:
+            raise ProfileError("calibration report changed after review; review again", 6)
+        preview = review_rollback(ref, report_path)
+        if not preview["applicable"]:
+            raise ProfileError("calibration rollback is stale: " + ", ".join(preview["reasons"]), 6)
+        report = load_report(report_path)
+        if expected_report_sha256 is not None and report["body_sha256"] != expected_report_sha256:
+            raise ProfileError("calibration report changed after review; review again", 6)
+        application = _load_application(path, report)
+        before_config = _saved_bytes(application["backup"], owner_only=True)
+        before_settings = _saved_bytes(application["settings_backup"], required=False, owner_only=True)
+        current_config = _saved_bytes(path)
+        settings_path = Path(application["settings_path"])
+        current_settings = _saved_bytes(settings_path, required=False)
+        candidate = profiles.read_run_config(application["backup"])
+        smoke_candidate = _runtime_cfg(candidate, profile)
+        try:
+            token_count = smoke(smoke_candidate) if smoke else _smoke(smoke_candidate, path)
+        except ProfileError:
+            raise
+        except Exception as exc:
+            raise ProfileError(f"rollback smoke generation failed ({type(exc).__name__}); config unchanged", 6) from None
+        if type(token_count) is not int or token_count < 1:
+            raise ProfileError("rollback smoke generation produced no tokens; config unchanged", 6)
+        repeated = review_rollback(ref, report_path)
+        if not repeated["applicable"] or _saved_bytes(path) != current_config or \
+                _saved_bytes(settings_path, required=False) != current_settings:
+            raise ProfileError("config or setup settings changed during rollback smoke; config unchanged", 6)
+        try:
+            if before_config != current_config:
+                _replace_bytes(path, before_config)
+            if before_settings is None:
+                settings_path.unlink(missing_ok=True)
+            elif before_settings != current_settings:
+                _replace_bytes(settings_path, before_settings)
+        except Exception as exc:
+            failed = False
+            try:
+                _replace_bytes(path, current_config)
+            except OSError:
+                failed = True
+            try:
+                if current_settings is None:
+                    settings_path.unlink(missing_ok=True)
+                else:
+                    _replace_bytes(settings_path, current_settings)
+            except OSError:
+                failed = True
+            if failed:
+                raise ProfileError(f"calibration rollback failed ({type(exc).__name__}); "
+                                   f"manual recovery may be needed from {application['backup']}", 6) from None
+            raise ProfileError(f"calibration rollback failed ({type(exc).__name__}); applied state restored", 6) from None
+        return {"changed": before_config != current_config or before_settings != current_settings,
+                "report_id": report["report_id"], "source_config": str(path),
+                "restored_config_sha256": _sha256(before_config),
+                "setup_settings_removed": before_settings is None,
+                "smoke_output_tokens": token_count, "backup": str(application["backup"])}

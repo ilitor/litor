@@ -53,9 +53,49 @@ GPU_SHARE = 0.75
 RESIDENT_LEAVE_SHARE = 0.30
 BIG_MAC_GB = 64.0
 GIB_GB = 1.073741824
+MAC_ABOUT = {"UD-IQ1_M": "~1-bit (Unsloth Dynamic v3.1), the smallest download",
+             "UD-Q2_0": "2-bit (Unsloth Dynamic v3.1)",
+             "UD-IQ2_XS": "2-bit i-quant (Unsloth Dynamic v3.1)",
+             "UD-Q2_K_XL": "2-bit (Unsloth Dynamic v3.1) with some 3-bit experts",
+             "UD-IQ3_XXS": "3-bit i-quant (Unsloth Dynamic v3.1)",
+             "UD-Q3_K_XL": "3-bit (Unsloth Dynamic v3.1) with some 4-bit experts",
+             "UD-IQ4_XS-v31": "~4-bit i-quant (Unsloth Dynamic v3.1), a newer file than UD-IQ4_XS with other tensor types",
+                          "Q2_0": "2-bit, the fastest", "IQ3_XXS": "3-bit i-quant, better quality",
+             "IQ3_S": "3.5-bit i-quant, the best quality (matches the full model), the slowest",
+             "UD-Q4_K_XL": "Unsloth ~4.5-bit (111 GB download)", "UD-Q5_K_XL": "Unsloth ~5.5-bit (158 GB download)",
+             "UD-Q6_K_XL": "Unsloth ~6.5-bit (169 GB download)",
+             "Gyro-S": "agentionai's trellis experts, the smallest (58 GB download, the n-gram table is inside it)",
+             "Gyro-M": "agentionai's trellis experts, about IQ3_XXS quality in less memory (92 GB download)"}
 TESTED_CONTEXT = 32768
 
 MIN_STREAM_RAM_GB = 16.0
+
+def _sysctl(name: str, run=subprocess.run) -> str:
+    try:
+        return run(["sysctl", "-n", name], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+def mac_info(run=subprocess.run) -> dict:
+    chip = _sysctl("machdep.cpu.brand_string", run) or "unknown chip"
+    try:
+        ram = int(_sysctl("hw.memsize", run) or 0) / 2 ** 30
+    except ValueError:
+        ram = 0.0
+    try:
+        ver = run(["sw_vers", "-productVersion"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        ver = ""
+    try:
+        clt = run(["xcode-select", "-p"], capture_output=True, text=True, timeout=10)
+        clt_path = clt.stdout.strip() if clt.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        clt_path = ""
+
+    python_arm = platform.machine() == "arm64"
+    mac_arm = python_arm or _sysctl("hw.optional.arm64", run) == "1" or chip.startswith("Apple")
+    return {"chip": chip, "ram_gb": ram, "macos": ver, "arm64": mac_arm, "rosetta_python": mac_arm and not python_arm,
+            "clt": clt_path, "perf_cores": int(_sysctl("hw.perflevel0.physicalcpu", run) or 0)}
 
 def macos_tuple(ver: str) -> tuple:
     try:
@@ -96,6 +136,21 @@ def install_disk_gb(model: str, download_left_gb: float) -> float:
 
 def model_need_gb(model: str) -> float:
     return MAC_MODELS[model]["shard1_gb"] + OVERHEAD_GB
+
+def recommend_model(ram_gb: float) -> tuple[str, list[str]]:
+    if not streams("IQ3_S", ram_gb):
+        notes = []
+        if not streams("UD-Q4_K_XL", ram_gb):
+            notes.append("UD-Q4_K_XL (recommended too) also fits this Mac: higher quality than IQ3_S (92.8% top-1 against "
+                         "Q8_0 where IQ3_S has 87.9%), about 20% slower on a story; choose it with --model UD-Q4_K_XL")
+        return "IQ3_S", notes
+    for m in ("IQ3_XXS", "Q2_0"):
+        if not streams(m, ram_gb):
+            return m, []
+    return "Q2_0", [f"{ram_gb:.0f} GB of memory: no pack fits whole, so the engine streams the experts from the SSD "
+                    f"(automatic; measured on a 32 GB M4: Q2_0 {STREAM_MEASURED['Q2_0']}, IQ3_XXS "
+                    f"{STREAM_MEASURED['IQ3_XXS']}; smaller Macs are untested). Recommended: Q2_0, without the MTP "
+                    "draft layer (slower when streaming)"]
 
 def stream_mtp(stream: bool, ram_gb: float) -> bool:
     return (not stream) or ram_gb >= STREAM_MTP_FROM_GB

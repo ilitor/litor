@@ -10,6 +10,11 @@ PROMPT_CACHE_OFF = False
 MIN_CARD_GB = 28.0
 OFF_VALUES = ("0", "off", "no", "false")
 
+def disabled(cfg: dict | None = None) -> bool:
+    if str(os.environ.get("LITOR_FOUR_CARD_PROFILE", "")).strip().lower() in OFF_VALUES:
+        return True
+    return bool(cfg) and cfg.get("four_card_profile") is False
+
 def model_ok(cfg: dict) -> bool:
     text = " ".join([str(cfg.get("model_name") or "")] + [str(a) for a in cfg.get("args") or []]).lower().replace("-", "_").replace(".", "_")
     return "qwen3_8" in text and "iq3_s" in text

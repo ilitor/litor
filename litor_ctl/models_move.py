@@ -16,6 +16,9 @@ STATE_FILE = "models-move.json"
 MARGIN = 1.05
 CHUNK = 8 * 1024 * 1024
 
+class Stopped(Exception):
+    pass
+
 @dataclass
 class Entry:
     rel: str
@@ -102,6 +105,20 @@ def plan(old: Path, new: Path, *, free=None, write_test: bool = True) -> dict:
 def _gb(n: int) -> str:
     g = n / 1e9
     return f"{g:.0f} GB" if g >= 10 else f"{g:.1f} GB"
+
+def _sha256_of(path: Path, stop: Callable[[], bool], tick: Callable[[int], None] | None = None) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            if stop():
+                raise Stopped()
+            block = f.read(CHUNK)
+            if not block:
+                break
+            h.update(block)
+            if tick:
+                tick(len(block))
+    return h.hexdigest()
 
 def _disk_full(e: OSError) -> bool:
     return e.errno in (errno.ENOSPC, errno.EDQUOT) or getattr(e, "winerror", None) in (112, 39)

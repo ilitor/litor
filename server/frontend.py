@@ -47,6 +47,17 @@ def use_family(family: str | None) -> None:
     EFFORT.clear()
     EFFORT.update(_EFFORT_QWEN)
 
+def effort_kwargs(value) -> dict:
+    if value is None or value == "":
+        return {}
+    if value is False:
+        return {"enable_thinking": False}
+    key = str(value).strip().lower()
+    if key not in EFFORT:
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+    level = EFFORT[key]
+    return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+
 def budget_effort(tokens) -> dict:
     try:
         n = int(tokens)
@@ -124,6 +135,37 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     return False
 
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
+
+def _keep_tool_result_wrap(content, tags: dict[str, str]):
+    o, c = _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE
+
+    def wrap(text: str, first: bool, last: bool) -> str:
+        i = text.index(o) + len(o) if first else 0
+        j = text.rindex(c) if last else len(text)
+        head = _mark(text[:i - len(o)], tags) + o if first else ""
+        tail = c + _mark(text[j + len(c):], tags) if last else ""
+        return head + _mark(text[i:j], tags) + tail
+
+    if isinstance(content, str):
+        body = content.strip()
+        if len(body) >= len(o) + len(c) and body.startswith(o) and body.endswith(c):
+            return wrap(content, True, True)
+        return None
+    if not (isinstance(content, list) and content and all(isinstance(x, dict) and "text" in x for x in content)):
+        return None
+    texts = [x["text"] for x in content]
+    if not all(isinstance(t, str) for t in texts):
+        return None
+    body = "".join(texts).strip()
+    if not (len(body) >= len(o) + len(c) and body.startswith(o) and body.endswith(c)):
+        return None
+    if not (texts[0].lstrip().startswith(o) and texts[-1].rstrip().endswith(c)):
+        return None
+    if len(content) == 1:
+        return [{**content[0], "text": wrap(texts[0], True, True)}]
+    return ([{**content[0], "text": wrap(texts[0], True, False)}] +
+            [_mark_deep(x, tags) for x in content[1:-1]] +
+            [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
@@ -241,6 +283,23 @@ def declared_parameters(tools, name):
             props = schema.get("properties") if isinstance(schema, dict) else None
             return set(props) if isinstance(props, dict) else set()
     return None
+
+def tool_arguments(raw, declared=None) -> dict:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            if declared is None or "arguments" not in declared:
+                cut = cut_arguments(raw)
+                if cut is not None:
+                    return cut
+            return {"arguments": raw}
+        return value if isinstance(value, dict) else {"arguments": raw}
+    return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 def require_messages(messages: list) -> None:
     if not messages:
@@ -395,6 +454,62 @@ def _close_verdict(after: str, final: bool) -> str:
         return "end"
     return "hold"
 
+def param_end(text: str, final: bool = False, name: str | None = None, hold: bool = True,
+              allow_reopen: bool = False, names=None, closer: str | None = None) -> int:
+    def nxt(start):
+        a = text.find(PARAM_END, start)
+        b = text.find(closer, start) if closer else -1
+        return a if b < 0 or 0 <= a < b else b
+    at = nxt(0)
+    while at >= 0:
+        if len(_QUOTED_OPEN.findall(text, 0, at)) <= text.count(FUNC_END, 0, at):
+            if hold and text.startswith(PARAM_END, at) and _nested_close(text, at):
+
+                skip_to = at + len(PARAM_END)
+                nafter = text[skip_to:].lstrip()
+                if nafter.startswith((FUNC_END, CALL_END)):
+                    verdict = _close_verdict(nafter, final)
+                    if verdict == "end":
+                        return skip_to
+                    if verdict == "hold":
+                        return -2
+                elif nafter.startswith(PARAM_START):
+                    gt = nafter.find(">")
+                    if gt < 0:
+                        return skip_to if final else -2
+                    if not names or param_name(nafter[len(PARAM_START):gt]) in names:
+                        return skip_to
+                elif not final and (not nafter or FUNC_END.startswith(nafter) or CALL_END.startswith(nafter) or PARAM_START.startswith(nafter)):
+                    return -2
+                at = nxt(at + 1)
+                continue
+            after = text[at + close_len(text, at, closer):].lstrip()
+            if after.startswith(PARAM_START):
+                gt = after.find(">")
+                if gt < 0:
+                    return at if final else -2
+                if not allow_reopen or name is None or after[len(PARAM_START):gt].strip() != name:
+                    return at
+            elif after.startswith((FUNC_END, CALL_END)):
+                verdict = _close_verdict(after, final) if hold else "end"
+                if verdict == "end":
+                    return at
+                if verdict == "hold":
+                    return -2
+            elif after.startswith(FOLLOWERS) or _follower_form(after):
+                return at
+            elif names and opener_at(after, names, final) not in (None, "pending"):
+                return at
+            elif names is not None and _stub_follows(after):
+                return at
+            elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after) or CALL_END.startswith(after) \
+                    or any(t.startswith(after) for t in FOLLOWERS) or _follower_form(after) is None \
+                    or (names and opener_at(after, names, final) == "pending") \
+                    or (names is not None and _stub_follows(after) is None):
+                return at if final else -2
+        at = nxt(at + 1)
+    return -1
+
 def _nested_close(text: str, at: int) -> bool:
     opens = [m.start() for m in re.finditer(re.escape(PARAM_START), text[:at])]
     if len(opens) <= text.count(PARAM_END, 0, at):
@@ -473,6 +588,44 @@ _COLON_OPENER = re.compile(r"<parameter=([^<>\s:=]+):[ \t]*([^\n<>]*)\n")
 _BARE_OPENER = re.compile(r"<(?:/|=)?([^<>\s=/]+)>")
 
 _NAMED_OPENER = re.compile(r'<parameter\s+name\s*=\s*"?([^"<>\s]+)"?\s*>')
+
+def opener_at(s: str, names=None, final: bool = False):
+    if s.startswith(PARAM_START):
+        line = s.split("\n", 1)[0]
+        gt = line.find(">")
+        if gt >= 0:
+            return param_name(s[len(PARAM_START):gt]), gt + 1, None
+        m = _COLON_OPENER.match(s)
+        if m:
+            value = m.group(2).strip()
+            if value.startswith('"'):
+                value = value[1:]
+                value = value[:-1] if value.endswith('"') else value
+            tail = re.match(r"\s*" + re.escape(PARAM_END), s[m.end():])
+            if tail is None and not final and PARAM_END.startswith(s[m.end():].lstrip()):
+                return "pending"
+            return param_name(m.group(1)), m.end() + (tail.end() if tail else 0), value
+        if "\n" not in s:
+
+            if s.find(">") < 0 and not final:
+                return "pending"
+            gt = s.find(">")
+            return (param_name(s[len(PARAM_START):gt]), gt + 1, None) if gt >= 0 else None
+        return None, len(line), None
+    if names:
+        m = _NAMED_OPENER.match(s)
+        if m:
+            return (m.group(1), m.end(), None) if m.group(1) in names else None
+        if not final and any(f'<parameter name="{n}">'.startswith(s) or f"<parameter name={n}>".startswith(s)
+                             for n in names):
+            return "pending"
+        m = _BARE_OPENER.match(s)
+        if m:
+            return (m.group(1), m.end(), None) if m.group(1) in names else None
+        if not final and re.fullmatch(r"<[/=]?[^<>\s=/]*", s) and any(
+                n.startswith(s.lstrip("</=")) for n in names):
+            return "pending"
+    return None
 
 def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> int:
     seen = set()
@@ -556,7 +709,181 @@ def function_end(text: str) -> int:
 
 _JSON_FENCE = re.compile(r"```[ \t]*(?:json)?[ \t]*\r?\n\s*", re.I)
 
+def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
+    body = body.strip()
+    m = _JSON_FENCE.match(body)
+    if m:
+        body = body[m.end():].rstrip()
+        body = body[:-3] if body.endswith("```") else body
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or obj["name"] not in schemas:
+        return None
+    args = obj.get("arguments", obj.get("parameters", {}))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    if args is None:
+        args = {}
+    return ToolCall(name=obj["name"], arguments=args) if isinstance(args, dict) else None
+
 LENIENT_MAX = 1 << 20
+
+class _Lenient:
+
+    _WORDS = {"true": True, "false": False, "null": None, "True": True, "False": False, "None": None}
+    _ESC = {'"': '"', "'": "'", "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    _TOKEN = re.compile(r"[^\s,\]}:]+")
+
+    def __init__(self, text: str):
+        self.s, self.i = text, 0
+        self.cut_ok = False
+        self.cut = False
+
+    def peek(self) -> str:
+        s, n = self.s, len(self.s)
+        while self.i < n and s[self.i] in " \t\r\n":
+            self.i += 1
+        return s[self.i:self.i + 1]
+
+    def string(self) -> str:
+        s, q = self.s, self.s[self.i]
+        self.i += 1
+        out = []
+        while self.i < len(s):
+            c = s[self.i]
+            if c == q:
+                self.i += 1
+                return "".join(out)
+            if c == "\\":
+                self.i += 1
+                e = s[self.i:self.i + 1]
+                if self.cut_ok and (not e or (e == "u" and len(s) - self.i - 1 < 4 and re.fullmatch(r"[0-9a-fA-F]*", s[self.i + 1:]))):
+                    self.i = len(s)
+                    self.cut = True
+                    return "".join(out)
+                if e == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", s[self.i + 1:self.i + 5]):
+                    out.append(chr(int(s[self.i + 1:self.i + 5], 16)))
+                    self.i += 5
+                    continue
+                if e not in self._ESC:
+                    raise ValueError("bad escape")
+                out.append(self._ESC[e])
+            else:
+                out.append(c)
+            self.i += 1
+        if self.cut_ok:
+            self.cut = True
+            return "".join(out)
+        raise ValueError("string not closed")
+
+    def value(self, depth: int = 0):
+        if depth > 64:
+            raise ValueError("too deep")
+        c = self.peek()
+        if c == "{":
+            return self.obj(depth + 1)
+        if c == "[":
+            return self.arr(depth + 1)
+        if c in ('"', "'"):
+            return self.string()
+        m = self._TOKEN.match(self.s, self.i)
+        if not m:
+            raise ValueError("no value")
+        self.i = m.end()
+        if m.group() in self._WORDS:
+            return self._WORDS[m.group()]
+        return json.loads(m.group())
+
+    def obj(self, depth: int):
+        self.i += 1
+        out: dict = {}
+        while True:
+            c = self.peek()
+            if not c or c == "}":
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            if c not in ('"', "'"):
+                raise ValueError("object member")
+            key = self.string()
+            if self.peek() == ":":
+                self.i += 1
+                out[key] = self.value(depth)
+            elif self.peek() not in (",", "}", ""):
+                raise ValueError("object member")
+
+    def arr(self, depth: int):
+        self.i += 1
+        out: list = []
+        while True:
+            c = self.peek()
+            if not c or c == "]":
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            out.append(self.value(depth))
+            if self.peek() not in (",", "]", ""):
+                raise ValueError("array element")
+
+def lenient_json(text: str):
+    t = text.strip()
+    m = _JSON_FENCE.match(t)
+    if m:
+        t = t[m.end():].rstrip()
+        t = t[:-3].rstrip() if t.endswith("```") else t
+    if not t.startswith(("[", "{")) or len(t) > LENIENT_MAX:
+        raise ValueError("not an array or object")
+    r = _Lenient(t)
+    v = r.value()
+    if t[r.i:].strip("]}) \t\r\n"):
+        raise ValueError("text after the value")
+    return v
+
+def cut_arguments(text: str):
+    t = text.strip()
+    if not t.startswith("{") or len(t) > LENIENT_MAX:
+        return None
+    r = _Lenient(t)
+    r.cut_ok = True
+    r.i = 1
+    first = r.peek()
+    if first and first not in ('"', "'"):
+        return None
+    out: dict = {}
+    while True:
+        c = r.peek()
+        if not c or c == "}":
+            break
+        if c == ",":
+            r.i += 1
+            continue
+        if c not in ('"', "'"):
+            break
+        try:
+            key = r.string()
+            if r.cut or r.peek() != ":":
+                break
+            r.i += 1
+            value = r.value()
+        except (ValueError, RecursionError):
+            break
+        if r.cut:
+            if isinstance(value, str):
+                out[key] = value
+            break
+        if r.i >= len(t) and not isinstance(value, str):
+            break
+        out[key] = value
+    return out
 
 def declared_type(prop, depth: int = 0):
     if not isinstance(prop, dict) or depth > 8:
@@ -582,6 +909,69 @@ _SKIP = object()
 
 def _declares(declared, kind: str) -> bool:
     return declared == kind or (isinstance(declared, list) and kind in declared)
+
+def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = None, recover: bool = False) -> ToolCall:
+    body = body.strip()
+    if not body.startswith("<function=") or ">" not in body:
+        raise ValueError("malformed tool call: " + body[:80])
+    name = body[len("<function="):body.index(">")].strip()
+    rest = body[body.index(">") + 1:]
+    props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    args = {}
+    if recover and rest.lstrip().startswith(ARGS_START):
+        got = json_args(rest.lstrip(), props, notes)
+        if got is None:
+            raise ValueError("malformed tool call: " + body[:80])
+        args.update(got[0])
+        rest = rest.lstrip()[got[1]:]
+    elif recover and rest.lstrip().startswith("{"):
+
+        got = json_args(ARGS_START + rest.lstrip(), props, notes)
+        if got is not None and re.fullmatch(r"\s*(?:</function>)?\s*", rest.lstrip()[got[1] - len(ARGS_START):]):
+            args.update(got[0])
+            rest = ""
+    openers = dropped = 0
+    while True:
+
+        unset = {n for n in props if n not in args} if recover else None
+        s = rest.lstrip()
+        got = opener_at(s, unset, final=True) if (recover and not s.startswith(PARAM_START)) else None
+        if got is None:
+            if "<parameter=" not in rest:
+                break
+            rest = rest[rest.index("<parameter="):]
+            if recover:
+                got = opener_at(rest, unset, final=True)
+            if got is None:
+                got = (param_name(rest[len(PARAM_START):rest.index(">")]), rest.index(">") + 1, None)
+            s = rest
+        pname, length, inline = got
+        openers += 1
+        dropped += pname is None
+        closer = "</%s>" % pname if recover and pname and s.startswith("<%s>" % pname) else None
+        rest = s[length:]
+        declared = declared_type(props.get(pname)) if pname else None
+        if inline is not None:
+            value = inline
+        else:
+
+            end = param_end(rest, final=True, name=pname, allow_reopen=(declared is None or _declares(declared, "string")),
+                            names={n for n in props if n not in args and n != pname} if recover else None, closer=closer)
+            value = rest[:end] if end >= 0 else rest
+            rest = rest[end + close_len(rest, end, closer):] if end >= 0 else ""
+            if value.startswith("\n"):
+                value = value[1:]
+            if value.endswith("\n"):
+                value = value[:-1]
+        v = coerce_value(value, declared, notes) if pname else _SKIP
+        if v is not _SKIP:
+            args[pname] = v
+    if recover and openers and dropped == openers and not args:
+
+        raise ValueError("malformed tool call: no readable parameter: " + body[:80])
+    if recover and unwrap_arguments(args, props):
+        args = args["arguments"]
+    return ToolCall(name=name, arguments=args)
 
 def unwrap_arguments(args: dict, props: dict) -> bool:
     return list(args) == ["arguments"] and isinstance(args["arguments"], dict) and "arguments" not in props

@@ -56,6 +56,21 @@ LIBRARY_PACKAGES = {
 }
 _INSTALL = {"debian": "sudo apt install {}", "fedora": "sudo dnf install {}", "arch": "sudo pacman -S {}"}
 
+def linux_family(os_release: str = "/etc/os-release") -> str | None:
+    try:
+        text = Path(os_release).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    words = []
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() in ("ID", "ID_LIKE"):
+            words += value.strip().strip("\"'").lower().split()
+    for family, names in (("debian", ("debian", "ubuntu")), ("fedora", ("fedora", "rhel", "centos")), ("arch", ("arch", "archlinux"))):
+        if any(w in names for w in words):
+            return family
+    return None
+
 def library_hint(library: str, family: str | None = None) -> str:
     packages = LIBRARY_PACKAGES.get(library)
     if packages and family in packages:
@@ -139,6 +154,12 @@ def serving_now() -> list[dict]:
         pass
     return []
 
+def idle_gate(ctx: "Context") -> None:
+    gate = getattr(ctx, "gate", None)
+    if gate is not None:
+        gate.release(ctx.serving)
+    wait_until_idle(ctx.serving, wait=ctx.wait, emit=ctx.emit, cancel=ctx.cancel, poll=ctx.poll)
+
 def require_acquisition(what: str) -> None:
     acquisition.require(what, "`litor update` from a terminal")
 
@@ -155,6 +176,13 @@ def folder_name(pkg: feedmod.EnginePackage) -> str:
 
 def _manifest_sha(folder: Path) -> str:
     return transfer.sha256_file(folder / ec.MANIFEST)
+
+def _engine_view(component: ec.EngineComponent | None) -> dict | None:
+    if component is None:
+        return None
+    return {"version": component.version, "platform": component.platform, "backend": component.backend,
+            "variant": component.variant, "build_id": component.build_id, "folder": component.root.name,
+            "signed": bool(component.signature)}
 
 def decide_engine(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
     return _choose_engine(feed, ctx, state)[0]
@@ -340,6 +368,7 @@ def light_test_args(args: list) -> list:
             i += 1
     return out
 
+LOW_MEMORY_MODE = "binary-low-memory"
 TABLE_OS_SHARE_GB = 4.0
 _SETUP_MODELS: list = []
 
@@ -387,6 +416,14 @@ def test_ram_need_gb(cfg: dict) -> float | None:
             except OSError:
                 pass
     return total / 1e9 + extra if total else None
+
+def free_ram_gb() -> float | None:
+    try:
+        from litor_ctl import tune_machine
+        mib = tune_machine.memory().get("available_mib")
+        return None if mib is None else mib * 1048576 / 1e9
+    except Exception:
+        return None
 
 def low_memory(cfg: dict) -> tuple[float, float] | None:
     need, free = test_ram_need_gb(cfg), free_ram_gb()
@@ -485,6 +522,20 @@ def pending_changes(feed: feedmod.Feed, ctx: Context, state: State, *, engine: b
         if decision["status"] == "available":
             out.append(f"Control {decision['installed']} -> {decision['offered']}")
     return out
+
+def _model_check(ctx: Context, feed: feedmod.Feed, state: State, *, engine: bool, control: bool) -> None:
+    changes = pending_changes(feed, ctx, state, engine=engine, control=control)
+    if not changes:
+        return
+    if ctx.wait:
+        wait_until_idle(ctx.serving, wait=ctx.wait, emit=ctx.emit, cancel=ctx.cancel, poll=ctx.poll)
+    serving = ctx.serving()
+    if not serving:
+        return
+    gate = getattr(ctx, "gate", None)
+    if gate is None:
+        raise Busy(serving)
+    gate.consent(serving, "It would update the " + " and the ".join(changes) + ".")
 
 def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
     if not engine:

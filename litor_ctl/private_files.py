@@ -6,6 +6,40 @@ from pathlib import Path
 
 WINDOWS = os.name == "nt"
 
+if WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    _advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    _kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    _kernel.LocalFree.restype = ctypes.c_void_p
+    _kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    _advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    _advapi.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                            ctypes.POINTER(wintypes.DWORD)]
+    _advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    _advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    _advapi.GetSecurityDescriptorDacl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+                                                  ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)]
+    _advapi.SetNamedSecurityInfoW.argtypes = [wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+                                              ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    _advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    _advapi.GetNamedSecurityInfoW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+                                              ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+                                              ctypes.POINTER(ctypes.c_void_p)]
+    _advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    _advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR), ctypes.c_void_p]
+    _advapi.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    _advapi.SetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _advapi.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p]
+    _advapi.AdjustTokenPrivileges.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p, wintypes.DWORD,
+                                              ctypes.c_void_p, ctypes.c_void_p]
+
 _SE_FILE_OBJECT = 1
 _DACL = 0x4
 _PROTECTED_DACL = 0x80000000
@@ -126,6 +160,23 @@ def is_unshared(path: str | os.PathLike) -> bool:
     if not volume_has_acls(path):
         return True
     return not unshared_offenders(dacl_sddl(path))
+
+def volume_has_acls(path: str | os.PathLike) -> bool:
+    if not WINDOWS:
+        return True
+    try:
+        drive = os.path.splitdrive(os.path.abspath(os.fspath(path)))[0]
+        if not drive:
+            return True
+        flags = wintypes.DWORD()
+        fn = _kernel.GetVolumeInformationW
+        fn.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                       ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD]
+        if not fn(drive.rstrip("\\") + "\\", None, 0, None, None, ctypes.byref(flags), None, 0):
+            return True
+        return bool(flags.value & 0x00000008)
+    except (OSError, ValueError):
+        return True
 
 _ACCOUNT_NAMES = {"WD": "Everyone", "BU": "Users", "AU": "Authenticated Users", "IU": "Interactive users",
                   "NU": "Network users", "AN": "Anonymous", "DU": "Domain Users", "S-1-1-0": "Everyone",

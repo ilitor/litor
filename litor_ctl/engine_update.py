@@ -14,6 +14,17 @@ NEXT_STEP = "`litor update`"
 def _installed_words(root) -> dict:
     return {"engine": ec.newest_installed_version(root)}
 
+def notice(root=None) -> dict | None:
+    offers = ec.cached_offers(root)
+    engine = offers.get("engine")
+    if not engine:
+        return None
+    have = _installed_words(root)
+    if not have["engine"]:
+        return None
+    head ="A new " + f"engine {engine}" + (f" (you have {have['engine']})" if have["engine"] else "") + " is available"
+    return {"engine": engine, "have": have, "line": head}
+
 ATTEMPT_FILE = "notice-attempt.json"
 CHECK_TIMEOUT_S = 5.0
 CHECK_ENV = "LITOR_UPDATE_CHECK"
@@ -23,6 +34,35 @@ def _hours_since(text) -> float | None:
         return (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(str(text))).total_seconds() / 3600.0
     except (TypeError, ValueError):
         return None
+
+def refresh_cache(check: Callable[[], object], root=None, *, max_age_hours: float = 24.0) -> bool:
+    import os
+    if os.environ.get(CHECK_ENV, "").strip().lower() in ("0", "off", "no", "false", "never"):
+        return False
+    base = Path(root) if root else ec.components_dir()
+    try:
+        last = json.loads((base / ec.UPDATE_STATE).read_text(encoding="utf-8-sig")).get("last_check", {}).get("at")
+    except (OSError, ValueError, AttributeError):
+        last = None
+    try:
+        tried = json.loads((base / updater.STATE_DIR / ATTEMPT_FILE).read_text(encoding="utf-8")).get("at")
+    except (OSError, ValueError, AttributeError):
+        tried = None
+    for stamp in (last, tried):
+        age = _hours_since(stamp)
+        if age is not None and age < max_age_hours:
+            return False
+    try:
+        folder = base / updater.STATE_DIR
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ATTEMPT_FILE).write_text(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat()}), encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        check()
+    except BaseException:
+        return False
+    return True
 
 def _start_wait(model: RunningModel) -> float:
     try:

@@ -19,6 +19,10 @@ from litor_ctl import gpu_roles
 
 from server.server_parts.base import ENGINE_SILENCE_S
 
+class Engine(Protocol):
+    max_context: int
+    def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
+
 class EngineDied(RuntimeError):
     restarts = True
 
@@ -52,6 +56,19 @@ class EngineSilent(EngineDied):
 class EngineNonFinite(ValueError):
     pass
 
+class SessionRefused(ValueError):
+
+    STATUS = {"invalid": 400, "storage": 507, "memory": 503, "io": 500}
+
+    def __init__(self, kind: str, message: str, published: bool = False):
+        super().__init__(message)
+        self.kind = kind if kind in self.STATUS else "io"
+        self.published = published
+
+    @property
+    def status(self) -> int:
+        return self.STATUS[self.kind]
+
 class EngineStuck(RuntimeError):
     pass
 
@@ -66,6 +83,14 @@ def hook_text(output) -> str:
         import locale
         return output.decode(locale.getpreferredencoding(False) or "utf-8", "replace")
 
+def hook_reason(output, limit: int = HOOK_REASON_MAX, stderr=None) -> str:
+    for text in (stderr, output):
+        for line in reversed(hook_text(text).splitlines()):
+            s = " ".join("".join(" " if unicodedata.category(c)[0] == "C" else c for c in line).split())
+            if s:
+                return s if len(s) <= limit else s[:limit - 3].rstrip() + "..."
+    return ""
+
 def hook_echo(output, stream=None) -> None:
     if not output:
         return
@@ -79,6 +104,19 @@ class GpuBusy(RuntimeError):
         super().__init__(message)
         self.retry_after = retry_after
 
+def unload_wait(value, default: float) -> float:
+    if value is None:
+        return 0.0
+    v = str(value).strip().lower()
+    if v in ("", "0", "false", "no", "off"):
+        return 0.0
+    if v in ("1", "true", "yes", "on"):
+        return default
+    try:
+        return min(3600.0, max(0.0, float(v)))
+    except ValueError:
+        return default
+
 ENGINE_REQUEST = re.compile(
 
     r"prompt (?P<prompt>\d+) tokens = (?P<reused>\d+) reused \+ \d+(?: of \d+)? read in (?P<read>[\d.]+) ms "
@@ -89,6 +127,33 @@ _echoing: set[str] = set()
 
 DRAFT_HEAD_FAIL = "the draft head does not fit"
 
+COMMIT_FAIL_HINT = ("Windows could promise only {left:.1f} GiB more memory (RAM + page file) while this start plans {planned:.1f} GiB "
+                    "and keeps {floor:.1f} GiB free, so the engine may have run out of memory it can be given while RAM was still "
+                    "free. A bigger page file helps: set it to \"System managed\" (System > About > Advanced system settings > "
+                    "Performance > Advanced > Virtual memory), or start with a smaller context.")
+
+def commit_failure_hint(text: str) -> str:
+    from server import commit_limit
+    warned = commit_limit.commit_warning(text)
+    if not warned:
+        return ""
+    return ". memory: " + COMMIT_FAIL_HINT.format(left=warned["left_gib"], planned=warned["planned_gib"], floor=warned["floor_gib"])
+
+def start_failure_hint(log: str | None, offset: int) -> str:
+    if not log:
+        return ""
+    try:
+        with open(log, "rb") as f:
+            f.seek(offset)
+            text = f.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+    if DRAFT_HEAD_FAIL not in text:
+        return commit_failure_hint(text)
+    said = [x.strip()[len("litor mtp: "):] for x in text.splitlines()
+            if x.strip().startswith("litor mtp: ") and ("draft head over" in x or "hint:" in x)]
+    return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
+
 def start_log_text(log: str | None, offset: int, limit: int = 1 << 20) -> str:
     if not log:
         return ""
@@ -98,6 +163,23 @@ def start_log_text(log: str | None, offset: int, limit: int = 1 << 20) -> str:
             return f.read(limit).decode("utf-8", "replace")
     except (OSError, ValueError):
         return ""
+
+def start_log_tail(log: str | None, offset: int, n: int = 20) -> str:
+    if not log:
+        return ""
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, 2)
+            start = max(offset, f.tell() - 64 * 1024)
+            f.seek(start)
+            text = f.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+    lines = text.splitlines()[1 if start > offset else 0:]
+    lines = [x.rstrip() for x in lines if x.strip()][-n:]
+    if not lines:
+        return ""
+    return "\nthe engine log's last lines:\n" + "\n".join("  " + x for x in lines)
 
 _WIN_CRASH = {0xC000001D: "illegal instruction (the CPU lacks an instruction the program uses)",
               0xC0000005: "access violation", 0xC0000409: "stack buffer overrun / fast-fail",
@@ -128,6 +210,44 @@ def engine_crashed(rc: int | None) -> bool:
         return -rc in {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
                        if hasattr(signal, n)}
     return 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000
+
+def cpu_isa_words() -> tuple:
+    try:
+        text = Path("/proc/cpuinfo").read_text(errors="replace")
+    except OSError:
+        return "", []
+    model = next((x.split(":", 1)[1].strip() for x in text.splitlines() if x.lower().startswith("model name")), "")
+    flags = next((x.split(":", 1)[1].split() for x in text.splitlines() if x.lower().startswith("flags")), [])
+    have = ", ".join(f"{f} {'yes' if f in flags else 'NO'}" for f in ("avx", "avx2", "fma", "f16c", "avx512f"))
+    missing = [f for f in ("avx", "avx2", "fma", "f16c") if f not in flags]
+    return f"{model or 'this CPU'} ({have})", missing
+
+def start_exit_note(rc: int | None, exe=None) -> str:
+    words = engine_exit_words(rc)
+    if not words:
+        return ""
+    note = f"\nthe engine process ended: {words}"
+    if sys.platform.startswith("linux"):
+        try:
+            from server.oomd_pacer import killed_words
+            note += killed_words(rc)
+        except Exception:
+            pass
+    try:
+        from server.loader_diag import missing_note
+        note += missing_note(rc, exe)
+    except Exception:
+        pass
+    if rc is not None and ((rc < 0 and os.name != "nt" and -rc == int(getattr(signal, "SIGILL", 4))) or
+                           (rc & 0xFFFFFFFF) == 0xC000001D):
+        isa, missing = cpu_isa_words()
+        note += "\n  An illegal instruction: the engine ran an instruction this CPU cannot execute"
+        if isa and missing:
+            note += f" ({', '.join(m.upper() for m in missing)} missing; {isa})"
+        elif isa:
+            note += f"; the CPU reports AVX, AVX2, FMA and F16C ({isa}), so this is a bug in the engine"
+        note += ".  Please report it with the CPU model (github.com/Niko1221/Litor/issues)."
+    return note
 
 def start_log_marks(log: str | None, offset: int) -> list:
     if not log:
@@ -188,6 +308,28 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished",
                   "ERR verify: the GPU stopped waiting")
 
+def parse_engine_stage_line(line: str) -> list[dict] | None:
+    prefix = "litor serve: layer split: layers "
+    suffix = ", one hand-off per window"
+    if not line.startswith(prefix) or not line.rstrip("\r\n").endswith(suffix):
+        return None
+    body = line.rstrip("\r\n")[len(prefix):-len(suffix)]
+    parts = body.split(", ")
+    if not 2 <= len(parts) <= 16:
+        return None
+    stages, next_layer = [], 0
+    for i, part in enumerate(parts):
+        match = re.fullmatch(r"([0-9]{1,5})-([0-9]{1,5}) \(CUDA([0-9]{1,2})\)", part)
+        if match is None:
+            return None
+        first, last, ordinal = map(int, match.groups())
+        if first != next_layer or last < first or last > 65535 or ordinal > 15:
+            return None
+        stages.append({"stage": i, "layer_start": first, "layer_end": last,
+                       "engine_ordinal": ordinal})
+        next_layer = last + 1
+    return stages
+
 def visible_device_order(env: dict | None, backend: str | None) -> list[int]:
     if backend not in (None, "cuda", "hip"):
         return []
@@ -205,6 +347,31 @@ def monitored_gpu(cards: list[int], env: dict | None, backend: str | None) -> in
         return cards[0]
     order = visible_device_order(env, backend)
     return order[0] if order else 0
+
+def parse_batch_window_sample(line: str) -> dict | None:
+    if len(line) > 80:
+        return None
+    match = re.fullmatch(r"BSTAT ([1-9][0-9]{0,8}) ([1-9][0-9]{0,9}) "
+                         r"([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})\r?\n?", line)
+    if match is None:
+        return None
+    windows, rows, active, elapsed_ms = map(int, match.groups())
+    if rows > windows * 8 or active > rows or elapsed_ms > 86_400_000:
+        return None
+    return {"windows": windows, "processed_rows": rows, "active_rows": active,
+            "elapsed_ms": elapsed_ms}
+
+def parse_stage_in_flight_sample(line: str) -> dict | None:
+    if len(line) > 256 or re.fullmatch(
+            r"PSTAT (?:[2-9]|1[0-6]) [1-9][0-9]{0,10}(?: (?:0|[1-9][0-9]{0,10})){2,16}\r?\n?", line) is None:
+        return None
+    parts = line.strip().split(" ")
+    stages, elapsed_us = int(parts[1]), int(parts[2])
+    in_flight_us = [int(value) for value in parts[3:]]
+    if len(in_flight_us) != stages or elapsed_us > 86_400_000_000 or \
+            any(value > elapsed_us for value in in_flight_us):
+        return None
+    return {"elapsed_us": elapsed_us, "in_flight_us": in_flight_us}
 
 class _RequestOwned:
 
@@ -254,6 +421,50 @@ def vision_log_tail(log=None, limit: int = 16384, since: int = 0) -> str:
 _VISION_ARCH_SIGNS = ("device kernel image is invalid", "no kernel image is available", "im2col failed",
                       "unsupported gpu architecture", "invalid device function", "unknown gpu architecture")
 
+def vision_start_error(line: str, log=None, code: int | None = None, waited: float | None = None, strays=(), since: int = 0) -> str:
+    text = line.strip()
+    tail = vision_log_tail(log, since=since)
+    both = (text + chr(10) + chr(10).join(strays) + chr(10) + tail).lower()
+    if "busy or unavailable" in both:
+        return ("the vision encoder did not start: the GPU refused a second CUDA context (\"CUDA-capable device(s) "
+                "is/are busy or unavailable\"). This is usually the compute mode Exclusive_Process: only one process "
+                "may use the card, and the engine already holds it. Check with: nvidia-smi --query-gpu=compute_mode "
+                "--format=csv; set it back with: sudo nvidia-smi -c DEFAULT (or run the encoder on another card). "
+                "First line from the encoder: " + (text or "(none)"))
+    lines = [x.strip() for x in tail.splitlines() if x.strip()]
+    room = reader_room.find((text + chr(10) + chr(10).join(strays) + chr(10) + tail).splitlines())
+    if room:
+        asked = (f" (it asked for {room.need_mib:.0f} MiB" + (f" on its card {room.device}" if room.device is not None else "") + ")") if room.need_mib else ""
+        said = [text, *strays, *lines]
+        evidence = (next((x for x in reversed(said) if "malloc failed" in x.lower()), None)
+                    or next((x for x in reversed(said) if "failed to allocate" in x.lower()), text))
+        return "the vision encoder did not start: the graphics card has no room for it" + asked + ". From the encoder: " + evidence.strip()[:300]
+    if any(sign in both for sign in _VISION_ARCH_SIGNS):
+        evidence = next((x for x in reversed(lines) if any(sign in x.lower() for sign in _VISION_ARCH_SIGNS)), text)
+        return ("the vision encoder did not start: it has no code for this graphics card (a kernel-image error: the "
+                "picture reader in this engine package was built for other card generations than yours). Update the "
+                "engine, or read pictures on the CPU (Models, Read pictures, Image encoder device: CPU; or run setup "
+                "again with --vision cpu). From the encoder: " + evidence[:300])
+    if text:
+        msg = "the vision encoder did not start: " + text
+    elif waited is not None:
+        msg = f"the vision encoder did not start: it said nothing for {waited:g} s (it never reported READY)"
+    else:
+        msg = "the vision encoder did not start: it ended without saying anything"
+    extra = []
+    if code is not None:
+        words = engine_exit_words(code)
+        if words:
+            extra.append(words)
+    if strays:
+        extra.append("it also printed on its output: " + " | ".join(x[:120] for x in list(strays)[-3:]))
+    shown = [x for x in lines[-3:] if x != text]
+    if shown:
+        extra.append("last lines of its log: " + " | ".join(x[:200] for x in shown))
+    if extra:
+        msg += " (" + "; ".join(extra) + ")"
+    return msg
+
 class VisionNoRoom(RuntimeError):
 
     def __init__(self, message: str, room):
@@ -266,6 +477,12 @@ def gpu_list(cfg: dict) -> list[int]:
         legacy = _gpu_numbers(cfg.get("gpu"))
         return legacy if legacy else gpu_roles.engine_order(roles)
     return _gpu_numbers(cfg.get("gpu"))
+
+def _gpu_numbers(g) -> list[int]:
+    if g is None or g == "":
+        return []
+    items = g if isinstance(g, (list, tuple)) else str(g).split(",")
+    return [int(str(x).strip()) for x in items if str(x).strip() != ""]
 
 def gpu_roles_active(cfg: dict) -> bool:
     return gpu_roles.saved_roles(cfg)[0] is not None
@@ -354,6 +571,23 @@ def profile_shape(path: str) -> tuple[int, int] | None:
     _, nl, ne, _, n = struct.unpack("<5I", head[4:])
     return (nl, ne) if size >= 24 + 4 * n else None
 
+def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
+    save = cfg.get("expert_profile_save")
+    if not isinstance(save, str) or not save.strip() or "--expert-profile-save" in args:
+        return args
+    args = args + ["--expert-profile-save", save]
+    every = cfg.get("expert_profile_save_every")
+    if isinstance(every, (int, float)) and not isinstance(every, bool) and every >= 0:
+        args += ["--expert-profile-save-every", str(every)]
+    if "--expert-profile" in args[:-1]:
+        i = args.index("--expert-profile") + 1
+        here = cfg.get("cwd") or "."
+        learned = profile_shape(save if os.path.isabs(save) else os.path.join(here, save))
+        base = profile_shape(args[i] if os.path.isabs(args[i]) else os.path.join(here, args[i]))
+        if learned is not None and learned == base:
+            args[i] = save
+    return args
+
 DRAFT_COSTS_DEFAULT_PLATFORMS = ("darwin",)
 
 def draft_costs_default(platform: str | None = None) -> bool:
@@ -383,10 +617,89 @@ def draft_costs_dir() -> Path:
     from litor_ctl import profiles
     return profiles.profile_dir().parent / "draft-costs"
 
+def gpu_speed_scores(indices: list[int]) -> dict[int, float] | None:
+    code = (
+        "import ctypes,sys,os\n"
+        "os.environ['CUDA_DEVICE_ORDER']='PCI_BUS_ID'\n"
+        "lib=ctypes.CDLL('nvcuda.dll' if os.name=='nt' else 'libcuda.so.1')\n"
+        "assert lib.cuInit(0)==0\n"
+        "n=ctypes.c_int()\n"
+        "assert lib.cuDeviceGetCount(ctypes.byref(n))==0\n"
+        "for i in range(n.value):\n"
+        "    d=ctypes.c_int()\n"
+        "    assert lib.cuDeviceGet(ctypes.byref(d),i)==0\n"
+        "    sm=ctypes.c_int(); mhz=ctypes.c_int()\n"
+        "    lib.cuDeviceGetAttribute(ctypes.byref(sm),16,d)\n"
+        "    lib.cuDeviceGetAttribute(ctypes.byref(mhz),13,d)\n"
+        "    print(i,sm.value,mhz.value)\n")
+    try:
+        env = dict(os.environ)
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=30, env=env)
+        got = {}
+        for line in r.stdout.splitlines():
+            i, sm, khz = (int(x) for x in line.split())
+            got[i] = float(sm) * float(khz)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return got if all(i in got and got[i] > 0 for i in indices) else None
+
+def hip_speed_scores(indices: list[int], root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, float] | None:
+    try:
+        nodes = sorted((int(n) for n in os.listdir(root) if n.isdigit()))
+    except OSError:
+        return None
+    cards = []
+    for n in nodes:
+        try:
+            with open(os.path.join(root, str(n), "properties")) as fh:
+                props = dict(line.split() for line in fh if len(line.split()) == 2)
+            simd, clk = int(props.get("simd_count", 0)), int(props.get("max_engine_clk_fcompute", 0))
+        except (OSError, ValueError):
+            continue
+        if simd > 0:
+            cards.append(float(simd) * float(clk or 1))
+    got = dict(enumerate(cards))
+    return got if all(i in got for i in indices) else None
+
 def igpu_cards(indices: list[int], archs: dict[int, str] | None) -> set[int]:
     return {i for i in indices if archs and archs.get(i) in HIP_IGPU_ARCHS}
 
 HIP_IGPU_ARCHS = ("gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx90c")
+
+def parse_hip_devices(text: str) -> list[dict]:
+    found: list[dict] = []
+    for line in text.splitlines():
+        s = line.strip()
+        m = re.match(r"device\s+(\d+):\s*(.*)$", s)
+        if m:
+            found.append({"index": int(m.group(1)), "name": m.group(2).strip(), "arch": "", "vram_gb": 0.0, "integrated": False, "cannot_run": None})
+            continue
+        if not found:
+            continue
+        a = re.match(r"arch\s+(gfx[0-9a-f]+)\s*,\s*([\d.]+)\s*GiB(.*)$", s)
+        if a and not found[-1]["arch"]:
+            found[-1]["arch"], found[-1]["vram_gb"] = a.group(1), float(a.group(2))
+            found[-1]["integrated"] = "integrated" in a.group(3)
+        elif s.startswith("cannot run:"):
+            found[-1]["cannot_run"] = s[len("cannot run:"):].strip()
+    for d in found:
+        d["integrated"] = d["integrated"] or d["arch"] in HIP_IGPU_ARCHS
+    return found
+
+def pick_hip_devices(devices: list[dict]) -> tuple[list[int] | None, str | None]:
+    if not devices:
+        return None, None
+    runnable = [d for d in devices if not d["cannot_run"]]
+    if not runnable:
+        return None, hip_no_card_message(devices)
+    pool = [d for d in runnable if not d["integrated"]] or runnable
+    if devices[0] in pool:
+
+        return ([d["index"] for d in runnable] if len(runnable) < len(devices) else None), None
+    best = max(pool, key=lambda d: (round(d["vram_gb"]), -d["index"]))
+    return [best["index"]], None
 
 def parallel_slots(cfg: dict) -> int:
     args = list(cfg.get("args") or [])
@@ -405,6 +718,54 @@ def _dir_writable(p: str) -> bool:
             return True
     except OSError:
         return False
+
+def sh_stream_warning(env: dict, cfg: dict) -> str | None:
+    if os.name != "nt" or str(env.get("LITOR_SH_STREAM", "")).strip() in ("", "0"):
+        return None
+    args = [str(a) for a in cfg.get("args") or []]
+    if "--kv-resident" not in args:
+        return None
+    return ("[litor] WARNING: LITOR_SH_STREAM=1 with --kv-resident (KV streaming) failed on the first request on one Windows RX 6000 PC "
+            "(\"verify: unspecified launch failure\", #3895). If the engine stops that way, take LITOR_SH_STREAM out of the config's env "
+            "(AMD runs without it by default) or run without --kv-resident, and tell us the card and the driver.")
+
+def card_note(cfg: dict, env: dict) -> str | None:
+    if cfg.get("backend") == "hip" or not gpu_list(cfg):
+        return None
+    mine = [x.strip() for x in str((env or {}).get("CUDA_VISIBLE_DEVICES", "")).split(",") if x.strip() != ""]
+    if not mine or mine == [str(i) for i in range(len(mine))]:
+        return None
+    names = [f"CUDA{i}" for i in range(len(mine))]
+    if len(mine) == 1:
+        return f"[litor] running on GPU {mine[0]} (as nvidia-smi numbers it); the engine's log calls it GPU 0 / CUDA0"
+    return (f"[litor] cards in stage order: GPU {', then GPU '.join(mine)} (as nvidia-smi numbers them); the engine's log calls them "
+            f"{', '.join(names)} - the first runs the first layers and the picture reader, the last runs the head and the draft layer")
+
+def engine_arch_note(cfg: dict, cards: dict[int, int] | None = None, built: dict | None = None) -> str | None:
+    try:
+        if cfg.get("backend") == "hip":
+            return None
+        if built is None:
+            exe = cfg.get("exe")
+            if not isinstance(exe, str) or engine_component.is_reference(exe):
+                return None
+            built = json.loads((Path(exe).parent / "BUILD.json").read_text(encoding="utf-8-sig"))
+        archs = build_arch_numbers(built.get("archs"))
+        if not archs:
+            return None
+        if cards is None:
+            r = subprocess.run(["nvidia-smi", "--query-gpu=index,compute_cap", "--format=csv,noheader"], capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                               errors="replace", timeout=10)
+            cards = {int(i): int(round(float(c) * 10)) for i, c in (ln.split(",") for ln in (r.stdout or "").strip().splitlines())}
+        used = gpu_list(cfg) or sorted(cards)
+        miss = sorted({cards[i] for i in used if i in cards and cards[i] not in archs and not (built.get("ptx") and cards[i] > max(archs))})
+        if not miss:
+            return None
+        names = ", ".join(f"sm_{m}" for m in miss)
+        return (f"[litor] this engine was built for {', '.join(f'sm_{a}' for a in archs)}, but a graphics card in use is {names}: long prompts "
+                "can stop with \"unspecified launch failure\". Update the engine (./setup.sh --update, or `litor update`) so it is built for every card in this PC.")
+    except Exception:
+        return None
 
 class ByteTokenizer:
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]

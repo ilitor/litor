@@ -25,6 +25,27 @@ def _build_record(folder: Path) -> dict:
     except (OSError, ValueError):
         return {}
 
+def backend_of(build: dict) -> str | None:
+    value = str(build.get("backend") or "").strip().lower()
+    if value:
+        return {"rocm": "hip", "amd": "hip", "nvidia": "cuda", "intel": "sycl"}.get(value, value)
+    for key, family in (("cuda", "cuda"), ("hip", "hip"), ("rocm", "hip"), ("sycl", "sycl"), ("oneapi", "sycl"), ("metal", "metal")):
+        if build.get(key):
+            return family
+    return None
+
+def archs_of(build: dict, backend: str) -> list[str]:
+    out = []
+    value = build.get("archs") or []
+
+    for item in (re.split(r"[;,\s]+", value) if isinstance(value, str) else value):
+        text = str(item).strip()
+        if backend == "cuda" and text.isdigit():
+            out.append(f"sm_{text}")
+        elif text:
+            out.append(text)
+    return out
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:

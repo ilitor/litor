@@ -11,6 +11,27 @@ def swap_file(engine) -> Path | None:
     args = list(engine.spawn[1]) if hasattr(engine, "spawn") else []
     return Path(args[args.index("--embed-swap") + 1]) if "--embed-swap" in args[:-1] else None
 
+def token_pairs(tok, pairs: list[dict]) -> tuple[dict[int, int], list[dict]]:
+    rows: dict[int, int] = {}
+    report = []
+    for p in pairs:
+        src, dst = str(p.get("from", "")).strip(), str(p.get("to", "")).strip()
+        if not src or not dst or src == dst:
+            continue
+        forms, skipped = [], []
+        for f in FORMS:
+            a, b = f(src), f(dst)
+            if a in forms or a in skipped:
+                continue
+            ia, ib = tok.encode(a), tok.encode(b)
+            if len(ia) == 1 and len(ib) == 1 and ia[0] != ib[0]:
+                rows.setdefault(ia[0], ib[0])
+                forms.append(a)
+            else:
+                skipped.append(a)
+        report.append({"from": src, "to": dst, "forms": forms, "skipped": skipped})
+    return rows, report
+
 def save(path: Path, pairs: list[dict], rows: dict[int, int], report: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(f"{a} {b}\n" for a, b in rows.items()), encoding="ascii")
@@ -22,6 +43,13 @@ def load(path: Path) -> dict:
         return json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"pairs": [], "report": [], "rows": 0}
+
+def check_pairs(pairs) -> list[dict]:
+    if not isinstance(pairs, list) or len(pairs) > MAX_PAIRS or not all(
+            isinstance(p, dict) and isinstance(p.get("from"), str) and isinstance(p.get("to"), str)
+            and len(p["from"]) <= 64 and len(p["to"]) <= 64 for p in pairs):
+        raise ValueError(f"pairs: a list of at most {MAX_PAIRS} {{\"from\": word, \"to\": word}} (64 characters each)")
+    return [{"from": p["from"].strip(), "to": p["to"].strip()} for p in pairs if p["from"].strip() and p["to"].strip()]
 
 if __name__ == "__main__":
     class Toy:

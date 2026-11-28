@@ -17,6 +17,20 @@ HEAL_COOLDOWN_S = 60.0
 class SplitConfigError(ValueError):
     pass
 
+def check_cfg(cfg: dict, spec: dict) -> None:
+    if cfg.get("replicas") not in (None, False):
+        raise SplitConfigError('"split_serve" and "replicas" cannot be used together: both start engines on the cards')
+    args = [str(a) for a in cfg.get("args") or []] + spec["prefill_args"] + spec["decode_args"]
+    for flag, why in FORBIDDEN_ARGS.items():
+        if flag in args:
+            raise SplitConfigError(f'"split_serve" cannot be used with {flag} in the engine arguments: {why}')
+    for i, a in enumerate(args):
+        if a == "--prompt-cache" and i + 1 < len(args) and args[i + 1].strip() == "0":
+            raise SplitConfigError('"split_serve" needs the conversation cache (--prompt-cache 1 or more): the session '
+                                   "file is made from it")
+    if cfg.get("batch") or cfg.get("parallel"):
+        raise SplitConfigError('"split_serve" does not run parallel requests ("parallel"/"batch"): remove it')
+
 def _suffixed(path, tag: str):
     if not isinstance(path, str) or not path:
         return path

@@ -47,6 +47,19 @@ def memory_needed(variant: dict) -> float:
         return float(variant["ram_needed_gb"])
     return _round1(float(variant.get("experts_gb") or variant.get("ram_needed_gb") or 0) + DENSE_EXTRA_GB)
 
+def fit(memory_gb: float, ram_gb: float | None, vram_gb: float) -> dict[str, Any]:
+    vram = float(vram_gb or 0)
+    if not ram_gb or ram_gb <= 0:
+        return {"vram_use_gb": 0.0, "ram_use_gb": 0.0, "spill_gb": 0.0, "spare_ram_gb": 0.0, "known": False}
+    experts = max(0.0, memory_gb - DENSE_EXTRA_GB)
+    on_gpu = max(0.0, min(experts, vram - DENSE_GB))
+    ram_room = max(0.0, float(ram_gb) - SYSTEM_ROOM_GB)
+    spill = max(0.0, experts - on_gpu - ram_room)
+    in_ram = max(0.0, experts - on_gpu - spill)
+    return {"vram_use_gb": _round1(min(vram, DENSE_GB + on_gpu) if vram > 0 else 0.0),
+            "ram_use_gb": _round1(in_ram + (DENSE_EXTRA_GB if vram <= 0 else 0)), "spill_gb": _round1(spill),
+            "spare_ram_gb": _round1(max(0.0, ram_room - in_ram)), "known": True}
+
 def verdict(f: dict) -> str:
     if not f.get("known"):
         return "unknown"
@@ -62,6 +75,38 @@ def _name(c: dict) -> str:
     for junk in ("NVIDIA GeForce ", "NVIDIA ", "AMD Radeon ", "AMD "):
         n = n.replace(junk, "")
     return n + (f" (card {c.get('index')})" if c.get("_dup") else "")
+
+def own_memory_gb(c: dict) -> float:
+    if c.get("uma") or c.get("integrated"):
+        return float(c.get("dedicated_gb") or 0)
+    return float(c.get("vram_gb") or 0)
+
+def _option(key: str, cards: list[dict], memory_gb: float, ram_gb: float | None) -> dict[str, Any]:
+    n = len(cards)
+    total = sum(own_memory_gb(c) for c in cards)
+    eff = total - SPLIT_CARD_OVERHEAD_GB * (n - 1)
+    f = fit(memory_gb, ram_gb, eff)
+    v = verdict(f)
+    names = " + ".join(_name(c) for c in cards)
+    label = f"{names} + RAM" if n == 1 else f"{names} + RAM (layer split)"
+    have = (eff + max(0.0, float(ram_gb or 0) - SYSTEM_ROOM_GB))
+    if v == "unknown":
+        words = "memory of this computer unknown"
+    elif v == "spills":
+        words = f"does not fit in memory: about {f['spill_gb']:.0f} GB is read from the SSD while answering (slower)"
+    elif v == "tight":
+        words = f"fits, but tight: needs {memory_gb:.0f} GB of the {have:.0f} GB available"
+    else:
+        words = f"fits: needs {memory_gb:.0f} GB of the {have:.0f} GB available"
+    notes = []
+    if n >= 2:
+        notes.append(f"prompts are read {SPLIT_PROMPT_GAIN}; the cards share the layers (docs/MULTI_GPU.md)")
+        small = [c for c in cards[1:] if float(c.get("vram_gb") or 0) < SPLIT_PROMPT_VRAM_GB - 0.5]
+        if small and float(cards[0].get("vram_gb") or 0) >= SPLIT_PROMPT_VRAM_GB - 0.5:
+            notes.append(f"{_name(small[0])} is small: it can make prompts slower than the first card alone")
+    return {"key": key, "cards": [c.get("index") for c in cards], "label": label, "verdict": v, "summary": f"{label}: {words}",
+            "words": words, "vram_gb": _round1(total), "spill_gb": f["spill_gb"], "ram_use_gb": f["ram_use_gb"],
+            "spare_ram_gb": f["spare_ram_gb"], "notes": notes, "recommended": False}
 
 _RANK = {"fits": 0, "tight": 1, "unknown": 2, "spills": 3}
 

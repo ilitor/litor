@@ -13,6 +13,125 @@ PCIE_KB_S_MAX = 150 << 20
 
 SYSFS = "/sys"
 
+def amd_device_dir(index, sysfs=None):
+    base = os.path.join(sysfs or SYSFS, "class", "kfd", "kfd", "topology", "nodes")
+    try:
+        nodes = sorted((n for n in os.listdir(base) if n.isdigit()), key=int)
+    except OSError:
+        return None
+    gpus = []
+    for n in nodes:
+        try:
+            with open(os.path.join(base, n, "properties"), encoding="utf-8") as f:
+                props = dict(line.strip().partition(" ")[::2] for line in f if line.strip())
+            if int(props.get("gfx_target_version") or 0) == 0 or int(props.get("simd_count") or 0) == 0:
+                continue
+            gpus.append(props)
+        except (OSError, ValueError):
+            continue
+    if not 0 <= index < len(gpus) or not gpus[index].get("drm_render_minor"):
+        return None
+    dev = os.path.join(sysfs or SYSFS, "class", "drm", "renderD" + gpus[index]["drm_render_minor"].strip(), "device")
+    return dev if os.path.isdir(dev) else None
+
+class _Amd:
+
+    def __init__(self, index=0, sysfs=None):
+        self.dev = amd_device_dir(index, sysfs)
+        self.hwmon = None
+        if self.dev:
+            try:
+                hw = sorted(os.listdir(os.path.join(self.dev, "hwmon")))
+                self.hwmon = os.path.join(self.dev, "hwmon", hw[0]) if hw else None
+            except OSError:
+                pass
+
+    def ok(self):
+        return self.dev is not None
+
+    @staticmethod
+    def _int(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return int(f.read().strip())
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def name(self):
+        try:
+            with open(os.path.join(self.dev, "product_name"), encoding="utf-8") as f:
+                return f.read().strip() or "AMD Radeon"
+        except (OSError, TypeError):
+            return "AMD Radeon"
+
+    @staticmethod
+    def _gen(text):
+        try:
+            return {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}[float(str(text).split()[0])]
+        except (ValueError, TypeError, IndexError, KeyError):
+            return None
+
+    @staticmethod
+    def _bdf(s):
+        return (len(s) == 12 and s[4] == ":" and s[7] == ":" and s[10] == "." and s[11] in "01234567"
+                and all(c in "0123456789abcdef" for c in s[0:4] + s[5:7] + s[8:10]))
+
+    @staticmethod
+    def _read(d, name):
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                return f.read().strip()
+        except (OSError, TypeError):
+            return None
+
+    def _hops(self):
+        out, prefix = [], []
+        for part in os.path.realpath(self.dev or "").split("/"):
+            prefix.append(part)
+            if self._bdf(part):
+                out.append("/".join(prefix))
+        return out
+
+    def link(self):
+        hops = self._hops()
+        gens, widths, read = [], [], 0
+        for d in hops:
+            g = self._gen(_Amd._read(d, "max_link_speed"))
+            w = self._int(os.path.join(d, "max_link_width"))
+            read += 1 if (g is not None or w is not None) else 0
+            if g:
+                gens.append(g)
+            if w:
+                widths.append(w)
+        own = self.dev or ""
+        own_gen = self._gen(_Amd._read(own, "current_link_speed"))
+        whole = bool(hops) and read == len(hops)
+        gen = min(gens) if (whole and gens) else own_gen
+        width = min(widths) if (whole and widths) else self._int(os.path.join(own, "current_link_width"))
+
+        cap = self._int(os.path.join(own, "max_link_width")) if own else None
+        if cap is None and hops:
+            cap = self._int(os.path.join(hops[-1], "max_link_width"))
+        return {"pcie_gen": gen, "pcie_gen_max": gen, "pcie_own_gen": own_gen, "pcie_width": width,
+                "pcie_width_max": cap, "pcie_path": "%d/%d" % (read, len(hops))}
+
+    def read(self):
+        own = self.dev or ""
+        out = {"util": self._int(os.path.join(own, "gpu_busy_percent")),
+               "mem_used": self._int(os.path.join(own, "mem_info_vram_used")),
+               "mem_total": self._int(os.path.join(own, "mem_info_vram_total"))}
+        if self.hwmon:
+            t = self._int(os.path.join(self.hwmon, "temp1_input"))
+            out["temp"] = t / 1000.0 if t is not None else None
+            p = self._int(os.path.join(self.hwmon, "power1_average"))
+            if p is None:
+                p = self._int(os.path.join(self.hwmon, "power1_input"))
+            out["power"] = p / 1e6 if p is not None else None
+            cap = self._int(os.path.join(self.hwmon, "power1_cap"))
+            out["power_limit"] = cap / 1e6 if cap is not None else None
+        out.update(self.link())
+        return out
+
 class _AdlSensor(ctypes.Structure):
     _fields_ = [("supported", ctypes.c_int), ("value", ctypes.c_int)]
 
@@ -75,6 +194,24 @@ class _Adl:
             self.ALLOC = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_int)(self._alloc)
         except (OSError, TypeError, ValueError, AttributeError, ImportError):
             self.lib = None
+
+def _adl_cards(buf, count):
+    disc, integ, seen = [], [], set()
+    for i in range(count):
+        nm = buf[i].AdapterName
+        if not nm or not (buf[i].Present or buf[i].Exist):
+            continue
+        udid = buf[i].UDID or b""
+        if buf[i].VendorID not in (0x1002, 1002) and b"VEN_1002" not in udid.upper():
+            continue
+        dev = udid.split(b"DEV_", 1)[1].split(b"&", 1)[0] if b"DEV_" in udid else None
+        key = dev or nm
+        if key in seen:
+            continue
+        seen.add(key)
+        row = (i, dev.decode(errors="replace").upper() if dev else None, nm.decode(errors="replace").strip())
+        (integ if b"Graphics" in nm else disc).append(row)
+    return [r + (False,) for r in disc] or [r + (True,) for r in integ]
 
 class _AmdWin:
 
@@ -234,6 +371,21 @@ class _AmdWin:
         self._watch_stall(out)
         return out
 
+def _pick_card(adl_names, index, hip_names):
+    if hip_names:
+        if not 0 <= index < len(hip_names):
+
+            if index > 0 and len(hip_names) == 1:
+                only = [r for r, n in enumerate(adl_names) if n.strip().lower() == hip_names[0].strip().lower()]
+                if len(only) == 1:
+                    return only[0]
+            return None
+        want = hip_names[index].strip().lower()
+        k = sum(1 for n in hip_names[:index] if n.strip().lower() == want)
+        rows = [r for r, n in enumerate(adl_names) if n.strip().lower() == want]
+        return rows[k] if k < len(rows) else None
+    return index if 0 <= index < len(adl_names) else None
+
 def _adl_link(dm, lanes):
     out = {}
     if dm:
@@ -248,6 +400,30 @@ _DM_LINK = None
 _DM_LINK_RETRY = 0.0
 _DM_LINK_STARTED = False
 _DM_LINK_LOCK = threading.Lock()
+
+def metal_working_set():
+    if sys.platform != "darwin":
+        return None
+    try:
+        metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+        objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
+        metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.object_getClass.argtypes = [ctypes.c_void_p]
+        objc.object_getClass.restype = ctypes.c_void_p
+        objc.class_respondsToSelector.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        objc.class_respondsToSelector.restype = ctypes.c_ubyte
+        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        objc.objc_msgSend.restype = ctypes.c_ulonglong
+        dev = metal.MTLCreateSystemDefaultDevice()
+        if not dev:
+            return None
+        sel = objc.sel_registerName(b"recommendedMaxWorkingSetSize")
+        if not objc.class_respondsToSelector(objc.object_getClass(dev), sel):
+            return None
+        return int(objc.objc_msgSend(ctypes.c_void_p(dev), ctypes.c_void_p(sel))) or None
+    except (OSError, AttributeError, ValueError):
+        return None
 
 class _SMCKeyData(ctypes.Structure):
     class _Info(ctypes.Structure):
@@ -294,6 +470,18 @@ class _ZesMemState(ctypes.Structure):
 class _ZesPciStats(ctypes.Structure):
     _fields_ = [("timestamp", ctypes.c_uint64), ("replayCounter", ctypes.c_uint64), ("packetCounter", ctypes.c_uint64),
                 ("rxCounter", ctypes.c_uint64), ("txCounter", ctypes.c_uint64), ("speed", _ZesPciSpeed)]
+
+def gpu_reader(index=0, amd=False):
+    if amd:
+        return _Amd(index)
+    if sys.platform == "darwin":
+        return _Metal(index)
+    nv = _Nvml(index)
+    if not nv.ok() and sys.platform.startswith("linux"):
+        intel = _Intel(index)
+        if intel.ok():
+            return intel
+    return nv
 
 def monitor_reader(index=0, amd=False):
     g = gpu_reader(index, amd)
@@ -357,6 +545,107 @@ def free_vram_mib(index=0, amd=False):
     if r.get("mem_total") is None or r.get("mem_used") is None:
         return None
     return int((r["mem_total"] - r["mem_used"]) >> 20)
+
+def _cpu_topology(root: str = "/sys/devices/system"):
+    try:
+        if os.name == "nt":
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            needed = ctypes.c_ulong(0)
+            kernel32.GetLogicalProcessorInformationEx(3, None, ctypes.byref(needed))
+            buf = ctypes.create_string_buffer(needed.value)
+            sockets = None
+            if needed.value and kernel32.GetLogicalProcessorInformationEx(3, buf, ctypes.byref(needed)):
+                sockets, offset = 0, 0
+                while offset + 8 <= needed.value:
+                    relationship = int.from_bytes(buf.raw[offset:offset + 4], "little")
+                    size = int.from_bytes(buf.raw[offset + 4:offset + 8], "little")
+                    if size <= 0:
+                        break
+                    sockets += 1 if relationship == 3 else 0
+                    offset += size
+            high = ctypes.c_ulong(0)
+            numa = high.value + 1 if kernel32.GetNumaHighestNodeNumber(ctypes.byref(high)) else None
+            return (sockets or None), numa
+        if sys.platform == "darwin":
+            import subprocess
+            out = subprocess.run(["sysctl", "-n", "hw.packages"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=5).stdout.strip()
+            return (int(out) if out.isdigit() else 1), None
+        import glob
+        packages = set()
+        for f in glob.glob(os.path.join(root, "cpu", "cpu[0-9]*", "topology", "physical_package_id")):
+            try:
+                with open(f, encoding="utf-8") as fh:
+                    packages.add(fh.read().strip())
+            except OSError:
+                continue
+        nodes = len(glob.glob(os.path.join(root, "node", "node[0-9]*")))
+        return (len(packages) or None), (nodes or None)
+    except Exception:
+        return None, None
+
+def _cpu_name():
+    if os.name == "nt":
+        try:
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+            return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
+        except OSError:
+            pass
+    elif os.path.exists("/proc/cpuinfo"):
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    return sysinfo.processor() or None
+
+class _CpuRamFallback:
+
+    def __init__(self):
+        self.prev = self._times()
+
+    def _times(self):
+        if os.name == "nt":
+            idle, kern, user = (ctypes.c_ulonglong() for _ in range(3))
+            if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+                return idle.value, kern.value + user.value
+            return None
+        try:
+            with open("/proc/stat") as fh:
+                f = [int(x) for x in fh.readline().split()[1:]]
+            return f[3] + f[4], sum(f)
+        except (OSError, ValueError):
+            return None
+
+    def cpu(self):
+        cur = self._times()
+        prev, self.prev = self.prev, cur
+        if not cur or not prev or cur[1] == prev[1]:
+            return None
+        return max(0.0, min(100.0, 100.0 * (1 - (cur[0] - prev[0]) / (cur[1] - prev[1]))))
+
+    @staticmethod
+    def ram():
+        if os.name == "nt":
+            class MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            m = MS()
+            m.dwLength = ctypes.sizeof(MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys
+            return None, None
+        try:
+            with open("/proc/meminfo") as fh:
+                info = dict(line.split(":", 1) for line in fh)
+            total = int(info["MemTotal"].split()[0]) * 1024
+            avail = int(info["MemAvailable"].split()[0]) * 1024
+            return total - avail, total
+        except (OSError, KeyError, ValueError):
+            return None, None
 
 PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
 

@@ -91,6 +91,11 @@ namespace
         {
             return false;
         }
+        fn reserve(size_t, size_t) -> void
+        {
+            throw std::runtime_error(
+                "built without CUDA's virtual memory management");
+        }
         fn resize(size_t) -> bool
         {
             return false;

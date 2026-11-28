@@ -26,6 +26,27 @@ class Rejected(Exception):
         self.code = code
         self.message = message
 
+def enabled(name: str, environ=None) -> bool:
+    raw = str((os.environ if environ is None else environ).get(ENABLE_ENV, "")).strip().lower()
+    if raw in ("", "0", "off", "none", "no", "false"):
+        return False
+    names = {x.strip() for x in raw.split(",") if x.strip()}
+    return "all" in names or name in names
+
+def program(name: str, environ=None) -> Path | None:
+    env = os.environ if environ is None else environ
+    if not enabled(name, env):
+        return None
+    folder = str(env.get(DIR_ENV, "")).strip()
+    if not folder:
+        return None
+    path = Path(folder) / (f"litor-{name}.exe" if os.name == "nt" else f"litor-{name}")
+    try:
+        details = path.stat()
+    except OSError:
+        return None
+    return path if stat.S_ISREG(details.st_mode) else None
+
 def _strict_object(pairs):
     out = {}
     for key, value in pairs:

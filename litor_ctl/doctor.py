@@ -53,6 +53,14 @@ def _engine_integrity_failure(raw: str, cfg: dict) -> tuple[Path | None, str | N
         pass
     return None, None
 
+def _drafter_is_dflash2(cfg: dict) -> bool:
+    try:
+        from litor_ctl import drafting
+        backend, archs = drafting.hardware_for(cfg.get("backend"))
+        return cfg.get("mtp") is not False and drafting.choice_of(cfg.get("drafting"), model_name=cfg.get("model_name"), backend=backend, archs=archs) == "dflash2"
+    except Exception:
+        return False
+
 def _drafter_needs_mtp(cfg: dict) -> bool:
     try:
         from litor_ctl import drafting
@@ -72,6 +80,29 @@ def _item(name: str, path: Path, kind: str, *, required: bool = True) -> dict:
         valid = False
     return {"name": name, "status": "ok" if valid else ("missing" if required else "optional_missing"),
             "path": str(path), "kind": kind, "required": required}
+
+def _selected_indices(value: object) -> list[int] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts: object = value.split(",")
+    elif isinstance(value, list):
+        parts = value
+    else:
+        parts = [value]
+    if not isinstance(parts, list) or not 1 <= len(parts) <= 64:
+        raise ValueError("GPU selection must contain 1..64 numeric device indices")
+    result = []
+    for part in parts:
+        if type(part) is int and 0 <= part <= 1023:
+            result.append(part)
+        elif isinstance(part, str) and re.fullmatch(r"[0-9]{1,4}", part.strip()) and int(part) <= 1023:
+            result.append(int(part))
+        else:
+            raise ValueError("GPU selection must contain numeric device indices")
+    if len(set(result)) != len(result):
+        raise ValueError("GPU selection repeats a device index")
+    return result
 
 def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:
     try:
@@ -113,6 +144,17 @@ def _device_access_issue(backend: str | None, dev_root: str = "/dev") -> dict | 
                        "Add the user to the `render` group (and `video` for some distributions), then log in again"}
 
 AVX512_FULL = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512vbmi"}
+
+def _cpu_flags(cpuinfo: str = "/proc/cpuinfo") -> set[str] | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        for line in Path(cpuinfo).read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("flags"):
+                return set(line.partition(":")[2].split())
+    except OSError:
+        return None
+    return None
 
 def _cpu_pack_issue(cfg: dict, config_path: Path, cpuinfo: str = "/proc/cpuinfo") -> dict | None:
     args = cfg.get("args") or []

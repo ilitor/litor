@@ -87,6 +87,14 @@ CONTEXT_RETRIES = 12
 CONTEXT_RETRY_WAIT_S = 1.0
 CONTEXT_RETRY_BUDGET_S = 18.0
 
+def retry_gpu_start(*, linux: bool, arm: bool, hip: bool, text: str, retries_done: int, next_start_s: float = 0.0) -> bool:
+    if not linux or not arm or hip or retries_done >= CONTEXT_RETRIES or next_start_s >= CONTEXT_RETRY_BUDGET_S:
+        return False
+    t = text.lower()
+    if "out of memory" not in t or "cudamalloc failed" in t or "failed to allocate" in t:
+        return False
+    return "ggml_cuda_init" in t or "cudasetdevice" in t or "cannot use gpu" in t
+
 def cpu_fallback(vision_cfg: dict, same_program: bool = False) -> dict | None:
     if not vision_cfg.get("gpu"):
         return None

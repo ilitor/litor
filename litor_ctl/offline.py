@@ -25,6 +25,15 @@ LOCAL_SCHEMES = ("file", "data", "blob")
 
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0")
 
+@dataclass(frozen=True)
+class Decision:
+
+    allowed: bool
+    reason: str
+
+    def __bool__(self) -> bool:
+        return self.allowed
+
 class OfflineViolation(RuntimeError):
 
     def __init__(self, url: str, reason: str) -> None:
@@ -50,6 +59,11 @@ def check_url(url: str, *, offline: bool) -> Decision:
             return Decision(True, f"{host} is this machine")
         return Decision(False, f"{scheme or 'http'} to {host or 'an unnamed host'} would leave this machine")
     return Decision(False, f"the {scheme} scheme is not local")
+
+def require_url(url: str, *, offline: bool) -> None:
+    decision = check_url(url, offline=offline)
+    if not decision.allowed:
+        raise OfflineViolation(url, decision.reason)
 
 def child_environment(*, offline: bool, base: Mapping[str, str] | None = None) -> dict[str, str]:
     env = dict(base if base is not None else os.environ)

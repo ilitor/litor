@@ -88,8 +88,17 @@ namespace litor::core
             std::FILE *f = std::fopen("/proc/meminfo", "r");
             if (f == nullptr)
                 return 0;
+            char line[256];
             const size_t n = std::strlen(key);
             uint64_t v = 0;
+            while (std::fgets(line, sizeof line, f) != nullptr)
+            {
+                if (std::strncmp(line, key, n) == 0 && line[n] == ':')
+                {
+                    v = (uint64_t)std::strtoull(line + n + 1, nullptr, 10) * 1024ull;
+                    break;
+                }
+            }
             std::fclose(f);
             return v;
 #else

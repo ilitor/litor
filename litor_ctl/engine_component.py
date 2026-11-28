@@ -138,6 +138,74 @@ def _plain_relative(path: str) -> str:
             raise ComponentProblem(f"file path {path!r} leaves the component folder")
     return path.replace("\\", "/")
 
+def read_manifest(folder: Path, component_id: str = COMPONENT_ID) -> EngineComponent:
+    path = folder / MANIFEST
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        raise ComponentProblem(f"{MANIFEST} is missing") from None
+    except (OSError, ValueError) as exc:
+        raise ComponentProblem(f"{MANIFEST} is not valid JSON ({type(exc).__name__})") from None
+    if not isinstance(data, dict) or data.get("schema_version") not in READABLE_SCHEMAS:
+        raise ComponentProblem(f"{MANIFEST} has an unsupported schema_version")
+    schema = data["schema_version"]
+    if data.get("id") != component_id or data.get("name", component_id) != component_id:
+        raise ComponentProblem(f"{MANIFEST} is not an engine component (id {data.get('id')!r})")
+    shape = ""
+    if component_id == COMPONENT_ID:
+        if data.get("shape"):
+            raise ComponentProblem(f"{MANIFEST} is the engine of a model shape, not the Litor engine")
+    else:
+        from litor_ctl import shape_engine
+        shape = str(data.get("shape") or "")
+        if not shape or shape_engine.component_id(shape) != component_id:
+            raise ComponentProblem(f"{MANIFEST} names the shape {shape!r}, which is not the one of {component_id}")
+    for key in ("version", "platform", "backend", "entrypoint"):
+        if not isinstance(data.get(key), str) or not data[key]:
+            raise ComponentProblem(f"{MANIFEST} has no {key}")
+    if schema >= 2 and (not isinstance(data.get("build_id"), str) or not data["build_id"].strip()):
+        raise ComponentProblem(f"{MANIFEST} has no build_id")
+    if data["backend"] not in BACKEND_MATRIX:
+        raise ComponentProblem(f"unknown backend {data['backend']!r}")
+    files = data.get("files")
+    if not isinstance(files, list) or not files:
+        raise ComponentProblem(f"{MANIFEST} lists no files")
+    parsed = []
+    for item in files:
+        if not isinstance(item, dict):
+            raise ComponentProblem("a file entry is not an object")
+        rel = _plain_relative(item.get("path"))
+        digest = str(item.get("sha256", "")).lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ComponentProblem(f"{rel} has no valid sha256")
+        size = item.get("bytes")
+        if type(size) is not int or size < 0:
+            raise ComponentProblem(f"{rel} has no valid size")
+        parsed.append((rel, digest, size))
+    entry = _plain_relative(data["entrypoint"])
+    if entry not in {item[0] for item in parsed}:
+        raise ComponentProblem(f"the entrypoint {entry} is not in the file list")
+    if len({item[0] for item in parsed}) != len(parsed):
+        raise ComponentProblem(f"{MANIFEST} lists a file twice")
+    archs = data.get("archs", data.get("cuda_archs")) or []
+    if not isinstance(archs, list) or not all(isinstance(a, str) and a for a in archs):
+        raise ComponentProblem("archs must be a list of strings")
+    if schema >= 2 and data["backend"] != "cpu" and not archs:
+        raise ComponentProblem(f"{MANIFEST} lists no archs for a {data['backend']} engine")
+    driver = data.get("min_driver") or {}
+    if not isinstance(driver, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in driver.items()):
+        raise ComponentProblem("min_driver must map a vendor to a version string")
+    signature = data.get("signature")
+    if signature is not None and not (isinstance(signature, dict) and isinstance(signature.get("alg"), str)
+                                      and isinstance(signature.get("value"), str)):
+        raise ComponentProblem("signature must be null or {alg, key_id, value}")
+    return EngineComponent(
+        id=data["id"], version=data["version"], platform=data["platform"], backend=data["backend"],
+        entrypoint=entry, files=tuple(parsed), root=folder, min_runtime=data.get("min_runtime"),
+        archs=tuple(archs), notes=str(data.get("notes") or ""), min_driver=dict(driver),
+        build_id=str(data.get("build_id") or ""), variant=str(data.get("variant") or ""), signature=signature,
+        raw=data, shape=shape, local=data.get("local") is True and not signature)
+
 def read_manifest_any(folder: Path) -> EngineComponent:
     try:
         raw_id = json.loads((folder / MANIFEST).read_text(encoding="utf-8-sig")).get("id")
@@ -155,6 +223,10 @@ def register_signature_verifier(fn: Callable[[bytes, dict, "EngineComponent"], N
     global _verifier
     _verifier = fn
 
+def signing_payload(manifest: dict) -> bytes:
+    body = {key: value for key, value in manifest.items() if key != "signature"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -163,6 +235,20 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 _HASHED_OK: set = set()
+
+def runtime_version() -> str | None:
+    try:
+        return RUNTIME_VERSION_FILE.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+def split_backend(value) -> tuple[str, str]:
+    name = str(value or "").strip().lower()
+    if name not in BACKEND_MATRIX and name.startswith("hip-") and len(name) > 4:
+        return "hip", name[4:]
+    if name not in BACKEND_MATRIX and name in BACKEND_ALIASES:
+        return BACKEND_ALIASES[name], ""
+    return name, ""
 
 BACKEND_ALIASES = {"nvidia": "cuda", "amd": "hip", "intel": "sycl", "arc": "sycl"}
 SAVED_KEY = "engine_backend"
@@ -187,7 +273,50 @@ def gpu_makes_present() -> set[str]:
         return adapter_makes(windows_display_adapters())
     return _drm_vendor_makes()
 
+def _drm_vendor_makes(root: str = "/sys/class/drm") -> set[str]:
+    vendors = set()
+    try:
+        for card in sorted(Path(root).glob("card[0-9]*")):
+            if "-" not in card.name:
+                try:
+                    vendors.add((card / "device" / "vendor").read_text().strip().lower())
+                except OSError:
+                    continue
+    except OSError:
+        return set()
+    return {backend for vendor, backend in (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl")) if vendor in vendors}
+
 INTEGRATED_MAX_VRAM_MIB = 2048
+
+def _own_vram(card: Path) -> bool | None:
+    try:
+        total = int((card / "device" / "mem_info_vram_total").read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return total > INTEGRATED_MAX_VRAM_MIB * 1024 * 1024
+
+def _drm_vendor_backend(root: str = "/sys/class/drm") -> str | None:
+    if not os.path.isdir(root):
+        return None
+    cards: dict[str, list[bool | None]] = {}
+    try:
+        for card in sorted(Path(root).glob("card[0-9]*")):
+            if "-" in card.name:
+                continue
+            try:
+                vendor = (card / "device" / "vendor").read_text().strip().lower()
+            except OSError:
+                continue
+            cards.setdefault(vendor, []).append(_own_vram(card))
+    except OSError:
+        return None
+    order = (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl"))
+    if not any(v in cards for v, _ in order):
+        return None
+
+    decisive = [v for v, _ in order if any(flag is not False for flag in cards.get(v, []))]
+    chosen = decisive[0] if decisive else next(v for v, _ in order if v in cards)
+    return dict(order)[chosen]
 
 WIN_AMD_DEVICE_ARCH = {0x744C: "gfx1100", 0x7448: "gfx1100", 0x745E: "gfx1100", 0x747E: "gfx1101", 0x7480: "gfx1102",
                        0x7590: "gfx1200", 0x7550: "gfx1201", 0x7551: "gfx1201",
@@ -210,6 +339,23 @@ def windows_display_adapters() -> list[dict]:
             return now
     return found or _windows_adapters_cim()
 
+def windows_amd_cards(adapters: list[dict] | None = None) -> list[dict]:
+    cards = []
+    for adapter in (windows_display_adapters() if adapters is None else adapters):
+        if adapter.get("vendor") != "1002":
+            continue
+        device = adapter.get("device")
+        arch = WIN_AMD_DEVICE_ARCH.get(device) or WIN_AMD_UMA_IDS.get(device) or ""
+        if not arch and device not in WIN_AMD_IGPU_IDS:
+            guess = gfx_from_name(adapter.get("name", ""))
+            if guess in ("gfx1103", "gfx1150", "gfx1152"):
+                continue
+            arch = guess
+        if not arch and (device in WIN_AMD_IGPU_IDS or float(adapter.get("vram_gb") or 0) < 3.0):
+            continue
+        cards.append({"arch": arch, "name": adapter.get("name", ""), "device": device})
+    return cards
+
 def _windows_vendor_backend(adapters: list[dict] | None = None) -> str | None:
     adapters = windows_display_adapters() if adapters is None else adapters
     if any(a.get("vendor") == "10de" for a in adapters):
@@ -217,6 +363,14 @@ def _windows_vendor_backend(adapters: list[dict] | None = None) -> str | None:
     if windows_amd_cards(adapters):
         return "hip"
     return None
+
+def cuda_archs_present(environ=None) -> list[str]:
+    found = []
+    for line in _smi_query("compute_cap"):
+        match = re.fullmatch(r"(\d+)\.(\d+)", line.strip())
+        if match:
+            found.append(f"sm_{match.group(1)}{match.group(2)}")
+    return found
 
 _SMI_CACHE: dict = {}
 SMI_CACHE_SECONDS = 30.0
@@ -235,6 +389,17 @@ def nvidia_smi_path() -> str | None:
     if tool:
         return tool
     return _driver_store_smi() if os.name == "nt" else None
+
+def _smi_query_now(field_name: str) -> list[str]:
+    tool = nvidia_smi_path()
+    if not tool:
+        return []
+    try:
+        done = subprocess.run([tool, f"--query-gpu={field_name}", "--format=csv,noheader"], capture_output=True,
+                              timeout=8, text=True, errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.strip() for line in (done.stdout or "").splitlines() if line.strip()] if done.returncode == 0 and done.stdout else []
 
 def arch_native(archs, present: list[str]) -> bool:
     cards = {item[3:] for item in present if item.startswith("sm_") and item[3:].isdigit()}
