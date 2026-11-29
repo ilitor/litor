@@ -93,6 +93,26 @@ int main(int argc, char **argv)
     std::string mmproj, model;
     bool gpu = false;
     int threads = 0, max_tokens = 0, min_tokens = 0;
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string a = argv[i];
+        auto value = [&]() -> const char *
+        { return i + 1 < argc ? argv[++i] : ""; };
+        if (a == "--mmproj")
+            mmproj = value();
+        else if (a == "--model")
+            model = value();
+        else if (a == "--gpu")
+            gpu = true;
+        else if (a == "--threads")
+            threads = std::atoi(value());
+        else if (a == "--max-tokens")
+            max_tokens = std::atoi(value());
+        else if (a == "--min-tokens")
+            min_tokens = std::atoi(value());
+        else if (a == "--tower" || a == "--flash-attn")
+            value();
+    }
     if (mmproj.empty())
     {
         std::printf("ERR --mmproj <file> is needed\n");

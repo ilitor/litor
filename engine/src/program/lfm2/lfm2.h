@@ -39,6 +39,7 @@ namespace lfm2
         const float *attn_norm = nullptr, *ffn_norm = nullptr;
 
         const float *conv_w = nullptr;
+        mat in_proj, out_proj;
 
         const float *q_norm = nullptr, *k_norm = nullptr;
         mat wq, wk, wv, wo;
@@ -202,6 +203,9 @@ namespace lfm2
         hp.n_ff_exp = (int)opt("expert_feed_forward_length", 0);
         hp.n_dense_lead =
             hp.n_expert > 0 ? (int)opt("leading_dense_block_count", 0) : hp.n_layer;
+        if (const MetaValue *v = f.get("tokenizer.ggml.eos_token_id");
+            v && v->is_num())
+            hp.eos = (int)v->num();
 
         const MetaValue *kv_v = f.get(hp.arch + ".attention.head_count_kv");
         if (!kv_v)

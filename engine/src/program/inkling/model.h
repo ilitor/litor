@@ -510,6 +510,8 @@ namespace
         }
         hp.n_layer = loop_fmt ? blocks : blocks - (hp.n_pass - 1) * hp.n_core();
         hp.n_visit = loop_fmt ? blocks + (hp.n_pass - 1) * hp.n_core() : blocks;
+        if (const MetaValue *eos = file.get("tokenizer.ggml.eos_token_id"))
+            hp.eos = (int)eos->num();
 
         loader load(file, m);
         const int n = hp.n_embd;
@@ -599,6 +601,8 @@ namespace
         const size_t embd_bytes = m.embd_row_bytes * embd.shape[1];
         void *embd_dev = nullptr;
         m.embd = embd_dev;
+
+        static const char *const module_names_v1[modules] = {"attn", "k", "v", "mlp"};
         static const char *const module_names_v2[modules] = {"q_ctrl", "k_ctrl",
                                                              "v_ctrl", "ffn_ctrl"};
         const char *const *module_names =

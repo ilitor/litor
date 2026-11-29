@@ -23,6 +23,9 @@ def bytes_to_unicode() -> dict[int, str]:
             n += 1
     return dict(zip(bs, (chr(c) for c in cs)))
 
+BYTE_TO_UNICODE = bytes_to_unicode()
+UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
+
 DEEPSEEK3_PATTERNS = (
     r"\p{N}{1,3}",
     "[一-龥぀-ゟ゠-ヿ]+",

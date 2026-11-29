@@ -22,6 +22,10 @@ ANSWER_NOTICE_UNSTEADY = {
 def default_unsteady(ctx: "Context") -> bool:
     return ctx.backend == "sycl" or condition_holds("resident_ram", ctx)
 
+BOOL_FLAGS = frozenset({"--kv-grow", "--trim-stage-weights", "--no-host-worker", "--no-pool", "--mmap-experts",
+                        "--resident-experts", "--prompt-cache-tail", "--vram-elastic", "--split-skip-if-fits",
+                        "--resident-cpu-experts", "--no-hit-poke", "--expert-cache-per-layer", "--batch-mtp"})
+
 @dataclass(frozen=True)
 class Arm:
 
@@ -44,6 +48,49 @@ class Arm:
 
     def requires_flags(self) -> list[str]:
         return [f for f in self.set_args if self.set_args[f] is not None]
+
+ARMS: tuple[Arm, ...] = (
+
+    Arm("kv_resident_64k", "Keep more of the conversation in graphics memory", "exact", {"--kv-resident": 65536},
+        classes=("A", "B", "C"), backends=("cuda", "hip"), needs=("ctx_ge_128k",)),
+
+    Arm("prefill_32k", "Larger prompt chunks (faster very long prompts)", "exact", {"--prefill": "auto:32768"},
+        classes=("B",), goals=("coding", "chat"), ram_delta_mib=4096, needs=("vram_ge_24g", "long_prompts", "discrete_gpu"), metric="prompt"),
+
+    Arm("adapt_async", "Learn which experts to keep while you chat, in the background", "nonrepeatable",
+        {"--adapt-async": 1}, backends=("cuda",), classes=("A",), needs=("resident_ram", "one_gpu")),
+
+    Arm("adapt_tier_fast", "Re-balance the expert cache faster", "placement",
+        {"--adapt-every": 1, "--adapt-swaps": 80, "--adapt-decay": 0.97}, classes=("B", "C")),
+    Arm("adapt_decay_09", "Forget old expert use a little faster", "placement", {"--adapt-decay": 0.9},
+        classes=("B", "C", "G"), backends=("cuda", "hip", "sycl")),
+    Arm("spec3", "Shorter speculative window (3 tokens)", "placement", {"--spec": 3}, classes=("A", "B")),
+
+    Arm("trim_stage", "Trim stage weights on two cards", "exact", {"--trim-stage-weights": True},
+        backends=("cuda",), classes=("C",), needs=("two_gpus",)),
+
+    Arm("pcie_start_02", "Start with a smaller PCIe share", "placement", {"--pcie-frac": 0.2},
+        backends=("sycl",), classes=("G",)),
+
+    Arm("q36_workers_explicit", "Fix the CPU helper thread count", "exact", {}, families=("qwen36",),
+        backends=("cuda", "hip"), classes=("D",), dynamic={"--pool-workers": "workers"}, needs=("hybrid_experts",)),
+    Arm("q36_mtp1", "Shorter draft window (1)", "placement", {"--mtp": 1}, families=("qwen36",),
+        backends=("cuda", "hip"), classes=("D",), needs=("hybrid_experts",)),
+    Arm("q36_prefill_4096", "Larger prompt chunks (twice the prompt speed, a little slower answers)", "placement",
+        {"--prefill": 4096}, families=("qwen36",), backends=("cuda", "hip"), classes=("D",), goals=("coding",),
+        needs=("hybrid_experts",)),
+    Arm("q36_hybrid_rows_256", "Larger hybrid row blocks", "placement", {"--hybrid-rows": 256}, families=("qwen36",),
+        backends=("cuda", "hip"), classes=("D",), needs=("hybrid_experts",), deep_only=True),
+
+    Arm("pin_by_need", "Pin memory only when needed", "exact", {}, {"LITOR_PIN_BY_NEED": "1"},
+        backends=("cuda",), classes=("C",), needs=("one_gpu",), deep_only=True),
+    Arm("host_core_last", "Run the control thread on the last CPU core", "exact", {"--host-core": "last"},
+        classes=("B", "C"), deep_only=True),
+    Arm("workers_minus1", "One fewer CPU helper thread", "exact", {}, classes=("F",),
+        dynamic={"--pool-workers": "workers-1"}, needs=("hybrid_cpu",), deep_only=True),
+    Arm("kv_grow", "Allocate the conversation memory as it grows", "exact", {"--kv-grow": True},
+        classes=("B", "C"), backends=("cuda", "hip", "sycl"), deep_only=True),
+)
 
 PER_REQUEST: tuple[dict[str, Any], ...] = (
     {"key": "pcie_frac", "values": (0.2, 0.35, 0.0), "backends": ("cuda", "hip", "sycl"),

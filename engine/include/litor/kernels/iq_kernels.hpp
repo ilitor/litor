@@ -6,6 +6,8 @@
 namespace litor::kernels
 {
 
+    bool iq_supported(int ggml_type) noexcept;
+
     bool embed_type_supported(int ggml_type) noexcept;
 
     size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
@@ -13,6 +15,8 @@ namespace litor::kernels
     void quantize_q8_1_rows(const float *x, int64_t n_rows, int64_t n_cols, void *y, void *stream);
 
     void iq_mmvq(int ggml_type, const void *w, const void *x_q8_1, float *y, int n_in, int n_out, int ncols, void *stream);
+
+    void iq_dequant_f16(int ggml_type, const void *src, int64_t n, uint16_t *dst, void *stream, const float *scale = nullptr);
     void iq_dequant_f32(int ggml_type, const void *src, int64_t n, float *dst, void *stream);
 
     void iq_embed_rows(int ggml_type, const void *table, size_t row_bytes, const int32_t *tokens, int64_t n_tok,

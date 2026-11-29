@@ -182,3 +182,24 @@ def trim_files(args) -> list[Path]:
     items = [str(a) for a in args]
     return [Path(items[i + 1]) for i, a in enumerate(items[:-1]) if a == "--native" and os.path.isabs(items[i + 1]) and Path(items[i + 1]).is_file()]
 
+def start(proc, loading: threading.Event, say=None, args=None) -> threading.Thread | None:
+    try:
+        found = applicable()
+        if found is None:
+            return None
+        pressure, limit = found
+        say = say or (lambda text: print(text, flush=True))
+
+        def read() -> float | None:
+            try:
+                return avg10(pressure.read_text(encoding="utf-8"))
+            except OSError:
+                return None
+        targets = trim_files(args or []) if os.environ.get("LITOR_OOMD_TRIM") != "0" else []
+        pacer = Pacer(proc.pid, read, limit, say, alive=lambda: proc.poll() is None, state=lambda: process_state(proc.pid),
+                      trim=(lambda: [_drop_cache(p) for p in targets]) if targets else None)
+        thread = threading.Thread(target=pacer.run, args=(loading,), name="litor-oomd-pacer", daemon=True)
+        thread.start()
+        return thread
+    except Exception:
+        return None
