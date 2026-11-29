@@ -1,0 +1,840 @@
+<!doctype html>
+<html lang="es" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LITOR Studio</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="web/vendor/katex/dist/katex.min.css">
+<link rel="stylesheet" href="web/styles.css?v=12">
+<script src="web/theme.js"></script>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="topbar">
+    <div class="topbar__left">
+      <button class="btn-icon only-mobile" id="menu-btn" type="button" aria-label="Abrir chats">
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+      </button>
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none">
+            <path d="M5 4h4v12h10v4H5V4Z" fill="currentColor"/>
+            <rect x="14" y="4" width="5" height="8" rx="1" fill="var(--accent)"/>
+          </svg>
+        </span>
+        <span class="brand__name">LITOR</span>
+      </div>
+      <nav class="nav-tabs" role="tablist" aria-label="Vistas">
+        <button class="nav-tab is-active" id="tab-chat" role="tab" aria-selected="true" data-view="chat" type="button">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8l-4 3v-3.5Z"/></svg>
+          <span>Chat</span>
+        </button>
+        <button class="nav-tab" id="tab-hub" role="tab" aria-selected="false" data-view="hub" type="button">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="6" height="6" rx="1.6"/><rect x="11" y="3" width="6" height="6" rx="1.6"/><rect x="3" y="11" width="6" height="6" rx="1.6"/><rect x="11" y="11" width="6" height="6" rx="1.6"/></svg>
+          <span>Model hub</span>
+        </button>
+        <button class="nav-tab" id="tab-embed" role="tab" aria-selected="false" data-view="embed" type="button">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="5" cy="5.5" r="2.2"/><circle cx="15" cy="5.5" r="2.2"/><circle cx="10" cy="14.5" r="2.2"/><path d="M7 6.6 13 6.6M6.1 7.4l2.8 5.1M13.9 7.4l-2.8 5.1"/></svg>
+          <span>Embeddings</span>
+        </button>
+        <button class="nav-tab" id="tab-panel" role="tab" aria-selected="false" data-view="panel" type="button">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 13.5 7 9.5l3 3 4.5-5.5L17 9.5"/><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/></svg>
+          <span>Panel</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="topbar__center">
+      <button class="runtime-pill" id="top-runtime-pill" type="button" data-tip="Abrir control de modelo, perfil y contexto">
+        <span class="status-dot" id="status-dot" data-state="wait"></span>
+        <span class="runtime-pill__model" id="top-model-name">Conectando…</span>
+        <span class="runtime-pill__tag" id="top-model-quant" hidden>GGUF</span>
+        <span class="runtime-pill__sep">·</span>
+        <span class="runtime-pill__meta mono" id="top-tier-ctx">-</span>
+      </button>
+    </div>
+
+    <div class="topbar__right">
+      <div class="live-speed" id="live-speed" hidden>
+        <span class="mono" id="live-speed-val">0.0</span><span>tok/s</span>
+      </div>
+      <button class="btn-icon" id="words-btn" type="button" aria-label="Sustitución de palabras" data-tip="Sustitución de palabras (embed swap)" hidden>
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h12M12 4l4 3-4 3M16 13H4M8 10l-4 3 4 3"/></svg>
+      </button>
+      <button class="btn-icon" id="theme-btn" type="button" aria-label="Cambiar tema" data-tip="Cambiar tema claro / oscuro">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M16.5 11.8A6.8 6.8 0 0 1 8.2 3.5a7 7 0 1 0 8.3 8.3Z"/></svg>
+      </button>
+      <button class="btn-pill" id="drawer-btn" type="button" aria-expanded="false" data-tip="Control rápido del motor" data-tip-sub="Ctrl+,">
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6h12M4 10h12M4 14h12"/><circle cx="7" cy="6" r="1.6" fill="currentColor"/><circle cx="13" cy="10" r="1.6" fill="currentColor"/><circle cx="9" cy="14" r="1.6" fill="currentColor"/></svg>
+        <span>Motor</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="view-chat is-active" id="view-chat">
+    <aside class="rail" id="rail" aria-label="Conversaciones">
+      <div class="rail__top">
+        <button class="btn-new" id="new-chat" type="button">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 4v12M4 10h12"/></svg>
+          <span>Nuevo chat</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+        <div class="rail__tools">
+          <div class="search-box">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.3 3.3"/></svg>
+            <input id="chat-filter" type="search" placeholder="Buscar chats…" aria-label="Buscar chats">
+          </div>
+          <button class="btn-icon btn-icon--sm" id="chat-cat-btn" type="button" aria-label="Catalogar chats con Clipstral" aria-expanded="false" data-tip="Catalogar chats con Clipstral" data-tip-sub="Opcional · clasifica temas y busca por significado">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 10.2V4.8A1.3 1.3 0 0 1 4.8 3.5h5.4l6.3 6.3a1.4 1.4 0 0 1 0 2l-4.7 4.7a1.4 1.4 0 0 1-2 0l-6.3-6.3Z"/><circle cx="7.2" cy="7.2" r="1.1" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <button class="btn-icon btn-icon--sm" id="import-chat-btn" type="button" aria-label="Importar Markdown" data-tip="Importar chat (.md / .txt)">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 3v9m0 0-3-3m3 3 3-3M4 14.5v1a1.5 1.5 0 0 0 1.5 1.5h9a1.5 1.5 0 0 0 1.5-1.5v-1"/></svg>
+          </button>
+          <input id="import-chat-file" type="file" accept=".md,.txt" hidden>
+          <button class="btn-icon btn-icon--sm" id="export-chat-btn" type="button" aria-label="Exportar chat" data-tip="Exportar chat a Markdown">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 12V3m0 0L7 6m3-3 3 3M4 14.5v1a1.5 1.5 0 0 0 1.5 1.5h9a1.5 1.5 0 0 0 1.5-1.5v-1"/></svg>
+          </button>
+        </div>
+        <div class="rail-cat-bar" id="rail-cat-bar" hidden>
+          <label class="rail-cat-toggle">
+            <input type="checkbox" id="chat-cat-auto">
+            <span>Auto-catalogar (Clipstral)</span>
+          </label>
+          <div class="rail-cat-acts">
+            <button class="btn-ghost btn-xs" id="chat-cat-run" type="button">Catalogar todos</button>
+            <button class="btn-ghost btn-xs" id="chat-sem-btn" type="button" data-tip="Buscar chats por significado con Clipstral">Semántica</button>
+          </div>
+        </div>
+        <div class="chat-cat-pills" id="chat-cat-pills" hidden></div>
+      </div>
+
+      <nav class="chat-list" id="chat-list"></nav>
+
+      <button class="rail__gpu" id="rail-gpu-btn" type="button" title="Abrir Panel de telemetría">
+        <div class="rail__gpu-head">
+          <span class="rail__gpu-name" id="gpu-mini-name">GPU local</span>
+          <span class="mono" id="gpu-mini-temp">-</span>
+        </div>
+        <div class="meter"><div class="meter__fill" id="gpu-mini-bar"></div></div>
+        <div class="rail__gpu-foot mono">
+          <span id="gpu-mini-vram">-</span>
+          <span id="gpu-mini-tps">-</span>
+        </div>
+      </button>
+    </aside>
+
+    <div class="scrim" id="scrim" hidden></div>
+
+    <main class="stage" id="drop-zone">
+      <div class="session-bar" id="session-bar">
+        <div class="session-bar__left">
+          <button class="session-chip mono" id="session-id-btn" type="button" data-tip="Copiar Session ID">
+            <span class="session-chip__k">Sesión</span>
+            <span id="session-id-val">-</span>
+          </button>
+          <button class="session-ctx mono" id="session-ctx-btn" type="button" data-tip="Desglose del context window" data-tip-sub="Click para inspeccionar tokens" data-tone="ok">
+            <span class="session-ctx__dot"></span>
+            <span id="session-ctx-val">0 / 64K</span>
+            <span class="session-ctx__pct" id="session-ctx-pct">0%</span>
+          </button>
+        </div>
+        <div class="session-bar__acts">
+          <button class="btn-icon btn-icon--sm" id="copy-session-diag" type="button" aria-label="Copiar diagnóstico de sesión" data-tip="Copiar sesión completa" data-tip-sub="Incluye thinking, respuestas y métricas">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="6.5" y="5.5" width="9" height="11" rx="2"/><path d="M4.5 13.5v-8a2 2 0 0 1 2-2h6"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <section class="messages" id="chat" aria-live="polite"></section>
+
+      <section class="welcome" id="welcome">
+        <div class="welcome__eyebrow">
+          <span class="status-dot" data-state="ok"></span>
+          <span id="welcome-hw">Motor CUDA local · 100% privado</span>
+        </div>
+        <h1>¿Qué construimos hoy?</h1>
+        <p class="welcome__sub">Cambiá modelo, perfil de recursos o ventana de contexto en vivo desde el botón <strong>Motor</strong> o la pestaña <strong>Panel</strong>.</p>
+        <div class="starters" id="starters">
+          <button type="button" data-prompt="Compará arquitecturas MoE con capas en loop vs transformers densos en latencia de decode, ancho de banda VRAM y retención de contexto a 64K.">
+            <span class="starter__k">Arquitectura</span>
+            <span class="starter__t">MoE en loop vs denso a 64K</span>
+          </button>
+          <button type="button" data-prompt="Escribí en Python un parser streaming de Server-Sent Events (SSE) sin dependencias externas, limpio, con manejo de reconexión y backpressure.">
+            <span class="starter__k">Código</span>
+            <span class="starter__t">Parser SSE streaming en Python</span>
+          </button>
+          <button type="button" data-prompt="Armame un checklist técnico para perfilar kernels CUDA con Nsight Compute detectando register spilling, bank conflicts y cuellos de memoria.">
+            <span class="starter__k">CUDA / GPU</span>
+            <span class="starter__t">Checklist Nsight Compute</span>
+          </button>
+        </div>
+      </section>
+
+      <div class="composer-wrap">
+        <div class="composer-pop model-pop" id="model-pop" hidden>
+          <div class="composer-pop__head">
+            <div class="composer-pop__title">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="5" y="5" width="10" height="10" rx="2.2"/><rect x="8" y="8" width="4" height="4" rx="0.8" fill="currentColor" stroke="none"/><path d="M8 2.5V5M12 2.5V5M8 15v2.5M12 15v2.5M2.5 8H5M2.5 12H5M15 8h2.5M15 12h2.5"/></svg>
+              <span>Seleccionar modelo</span>
+            </div>
+            <span class="mono muted" id="pop-models-n">0</span>
+          </div>
+          <div class="model-pop__list" id="pop-model-list"></div>
+          <div class="composer-pop__foot">
+            <button class="btn-link btn-link--accent" id="pop-open-hub" type="button">+ Descargar en Hugging Face</button>
+            <button class="btn-link" id="pop-open-motor" type="button">Motor y contexto →</button>
+          </div>
+        </div>
+
+        <div class="composer-pop effort-pop" id="effort-pop" hidden>
+          <div class="composer-pop__head">
+            <div class="composer-pop__title">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M10.8 2.8 5.2 10.6h4.6l-.6 6.6 5.6-7.8h-4.6l.6-6.6Z" stroke-linejoin="round"/></svg>
+              <span>Nivel de razonamiento</span>
+            </div>
+            <span class="mono muted" id="pop-effort-cur">Medio</span>
+          </div>
+          <div class="effort-pop__list" id="effort-list">
+            <button type="button" class="effort-opt" data-effort="none">
+              <span class="effort-bars" data-level="none" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="effort-opt__body">
+                <span class="effort-opt__top"><strong>Off</strong><span class="mono muted">0%</span></span>
+                <span class="effort-opt__desc">Sin razonamiento · respuesta directa y mínima latencia</span>
+              </span>
+            </button>
+            <button type="button" class="effort-opt" data-effort="low">
+              <span class="effort-bars" data-level="low" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="effort-opt__body">
+                <span class="effort-opt__top"><strong>Bajo</strong><span class="mono muted">20%</span></span>
+                <span class="effort-opt__desc">Pensamiento breve · preguntas rápidas y tareas simples</span>
+              </span>
+            </button>
+            <button type="button" class="effort-opt is-active" data-effort="medium">
+              <span class="effort-bars" data-level="medium" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="effort-opt__body">
+                <span class="effort-opt__top"><strong>Medio</strong><span class="mono muted">70%</span></span>
+                <span class="effort-opt__desc">Equilibrado · código, explicaciones y análisis diario</span>
+              </span>
+            </button>
+            <button type="button" class="effort-opt" data-effort="high">
+              <span class="effort-bars" data-level="high" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="effort-opt__body">
+                <span class="effort-opt__top"><strong>Alto</strong><span class="mono muted">90%</span></span>
+                <span class="effort-opt__desc">Razonamiento profundo · problemas complejos y arquitectura</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="composer-pop search-pop" id="search-pop" hidden>
+          <div class="composer-pop__head">
+            <div class="composer-pop__title">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="7.2"/><path d="M2.8 10h14.4M10 2.8a10.5 10.5 0 0 1 0 14.4M10 2.8a10.5 10.5 0 0 0 0 14.4"/></svg>
+              <span>Búsqueda web</span>
+            </div>
+            <button class="btn-link" id="search-test-btn" type="button">Probar</button>
+          </div>
+          <div class="search-pop__provs" id="search-provs"></div>
+          <div class="search-pop__row">
+            <label class="search-toggle">
+              <input type="checkbox" id="ws-fetch" checked>
+              <span>Leer extracto de las páginas top</span>
+            </label>
+            <label class="search-num">
+              <span>Resultados</span>
+              <select id="ws-max" class="field-in mono">
+                <option value="3">3</option>
+                <option value="5" selected>5</option>
+                <option value="8">8</option>
+              </select>
+            </label>
+          </div>
+          <div class="search-pop__keys">
+            <label class="samp-field">
+              <span>Brave Search API Key <strong class="mono muted" id="ws-brave-st">Opcional</strong></span>
+              <input class="field-in mono" id="ws-brave-key" type="password" autocomplete="off" placeholder="BSA… (gratis 2.000/mes en api.search.brave.com)">
+            </label>
+            <label class="samp-field">
+              <span>Tavily API Key <strong class="mono muted" id="ws-tavily-st">Opcional</strong></span>
+              <input class="field-in mono" id="ws-tavily-key" type="password" autocomplete="off" placeholder="tvly-…">
+            </label>
+            <label class="samp-field">
+              <span>SearXNG URL <strong class="mono muted">Opcional</strong></span>
+              <input class="field-in mono" id="ws-searx-url" type="url" placeholder="http://127.0.0.1:8888">
+            </label>
+          </div>
+          <div class="composer-pop__foot">
+            <span class="mono muted" id="search-test-out">Guardado en data/search.json</span>
+            <button class="btn-primary btn-primary--auto btn-sm" id="ws-save-btn" type="button">Guardar</button>
+          </div>
+        </div>
+
+        <div class="composer-pop ctx-pop" id="ctx-pop" hidden>
+          <div class="composer-pop__head">
+            <div class="composer-pop__title">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="7.2" opacity="0.35"/><path d="M10 2.8A7.2 7.2 0 1 1 3.8 13.6" stroke-linecap="round"/></svg>
+              <span>Ventana de contexto</span>
+              <span class="ctx-badge mono" id="ctx-pop-mode">Exacto</span>
+            </div>
+            <span class="ctx-pop__pct mono" id="ctx-pop-pct">0%</span>
+          </div>
+          <div class="ctx-pop__sub mono muted" id="ctx-pop-sub">0 / 65,536 tokens · 65,536 libres</div>
+          <div class="ctx-stack" id="ctx-stack" aria-hidden="true">
+            <span class="ctx-stack__seg ctx-stack__seg--sys" id="ctx-bar-sys"></span>
+            <span class="ctx-stack__seg ctx-stack__seg--user" id="ctx-bar-user"></span>
+            <span class="ctx-stack__seg ctx-stack__seg--asst" id="ctx-bar-asst"></span>
+            <span class="ctx-stack__seg ctx-stack__seg--draft" id="ctx-bar-draft"></span>
+          </div>
+          <ul class="ctx-rows mono">
+            <li><span class="ctx-dot ctx-dot--sys"></span><span>Sistema y plantilla</span><span id="ctx-r-sys">0</span></li>
+            <li><span class="ctx-dot ctx-dot--user"></span><span>Mensajes usuario</span><span id="ctx-r-user">0</span></li>
+            <li><span class="ctx-dot ctx-dot--asst"></span><span>Respuestas modelo</span><span id="ctx-r-asst">0</span></li>
+            <li id="ctx-row-draft" hidden><span class="ctx-dot ctx-dot--draft"></span><span>Borrador + adjuntos</span><span id="ctx-r-draft">0</span></li>
+            <li id="ctx-row-cache" hidden><span class="ctx-dot ctx-dot--cache"></span><span>Caché KV reutilizada</span><span id="ctx-r-cache">0</span></li>
+            <li class="ctx-rows__div"><span class="ctx-dot ctx-dot--free"></span><span>Disponible</span><strong id="ctx-r-free">0</strong></li>
+          </ul>
+          <div class="composer-pop__foot">
+            <span class="mono muted" id="ctx-pop-meta">0 turnos</span>
+            <button class="btn-link" id="ctx-new-chat" type="button">Nuevo chat</button>
+          </div>
+        </div>
+
+        <div class="sampling-pop" id="sampling-pop" hidden>
+          <div class="sampling-pop__head">
+            <span>Parámetros de generación</span>
+            <button class="btn-link" id="samp-reset" type="button">Restablecer</button>
+          </div>
+          <div class="samp-grid">
+            <label class="samp-field">
+              <span>Temperatura <strong class="mono" id="o-temp">0.70</strong></span>
+              <input type="range" id="s-temp" min="0" max="1.5" step="0.05" value="0.7">
+            </label>
+            <label class="samp-field">
+              <span>Top-P <strong class="mono" id="o-topp">0.95</strong></span>
+              <input type="range" id="s-topp" min="0.1" max="1" step="0.05" value="0.95">
+            </label>
+            <label class="samp-field">
+              <span>Top-K <strong class="mono" id="o-topk">40</strong></span>
+              <input type="range" id="s-topk" min="1" max="100" step="1" value="40">
+            </label>
+            <label class="samp-field">
+              <span>Máx. tokens</span>
+              <input class="field-in mono" id="s-max" type="number" min="64" step="64" placeholder="Sin límite">
+            </label>
+          </div>
+          <label class="samp-field samp-field--full">
+            <span>System prompt</span>
+            <textarea class="field-in" id="s-sys" rows="2" placeholder="Instrucciones persistentes para este navegador…"></textarea>
+          </label>
+        </div>
+
+        <form class="composer" id="composer" autocomplete="off">
+          <div class="attach-row" id="attach-row" hidden></div>
+          <textarea id="input" rows="1" placeholder="Escribí un mensaje, pegá una imagen o arrastrá archivos de código…" aria-label="Mensaje"></textarea>
+          <div class="composer__bar">
+            <div class="composer__left">
+              <button class="btn-icon btn-icon--sm" id="attach-btn" type="button" aria-label="Adjuntar archivo o imagen" data-tip="Adjuntar imagen o código">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m14.8 9.2-5.7 5.7a3.2 3.2 0 0 1-4.5-4.5l6.4-6.4a2.1 2.1 0 0 1 3 3l-6.4 6.4a1 1 0 0 1-1.5-1.5l5.3-5.3"/></svg>
+              </button>
+              <input id="file-input" type="file" accept="image/*,.txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.css,.html,.c,.cpp,.h,.hpp,.cu,.cuh,.rs,.go,.sh,.bat,.yaml,.yml,.toml" multiple hidden>
+
+              <div class="composer-dock" role="group" aria-label="Modelo y razonamiento">
+                <button class="dock-btn dock-btn--model" id="model-pick-btn" type="button" aria-expanded="false" data-tip="Cambiar modelo GGUF" data-tip-sub="Recarga en caliente">
+                  <span class="dock-icon dock-icon--model" id="dock-model-icon" data-state="wait" aria-hidden="true">
+                    <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65"><rect x="5" y="5" width="10" height="10" rx="2.2"/><rect x="8" y="8" width="4" height="4" rx="0.8" fill="currentColor" stroke="none"/><path d="M8 2.5V5M12 2.5V5M8 15v2.5M12 15v2.5M2.5 8H5M2.5 12H5M15 8h2.5M15 12h2.5"/></svg>
+                  </span>
+                  <span class="dock-btn__label" id="composer-model-name">Conectando…</span>
+                  <span class="dock-btn__tag mono" id="composer-model-quant" hidden>GGUF</span>
+                  <svg class="dock-chev" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
+                </button>
+                <span class="dock-sep" aria-hidden="true"></span>
+                <button class="dock-btn dock-btn--effort" id="effort-pick-btn" type="button" aria-expanded="false" data-tip="Nivel de razonamiento" data-tip-sub="Off · Bajo · Medio · Alto">
+                  <span class="effort-bars" id="dock-effort-bars" data-level="medium" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span class="dock-btn__label" id="composer-effort-lbl">Medio</span>
+                  <svg class="dock-chev" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
+                </button>
+              </div>
+
+              <div class="web-pill" id="web-pill">
+                <button class="web-pill__main" id="web-btn" type="button" aria-pressed="true" data-tip="Búsqueda web autónoma" data-tip-sub="El modelo decide cuándo buscar o leer URLs">
+                  <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="7.2"/><path d="M2.8 10h14.4M10 2.8a10.5 10.5 0 0 1 0 14.4M10 2.8a10.5 10.5 0 0 0 0 14.4"/></svg>
+                  <span>Web</span>
+                  <span class="web-pill__prov mono" id="web-prov-tag">Auto</span>
+                </button>
+                <button class="web-pill__cfg" id="web-cfg-btn" type="button" aria-label="Configurar buscador" aria-expanded="false" data-tip="Configurar buscador" data-tip-sub="DuckDuckGo, Brave, Dev, News, Wiki…">
+                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
+                </button>
+              </div>
+
+              <button class="btn-icon btn-icon--sm" id="sampling-btn" type="button" aria-label="Parámetros de generación" data-tip="Parámetros de generación" data-tip-sub="Temperatura, Top-P, System prompt">
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="10" r="2.6"/><path d="M10 3.2v1.6M10 15.2v1.6M3.2 10h1.6M15.2 10h1.6M5.2 5.2l1.1 1.1M13.7 13.7l1.1 1.1M14.8 5.2l-1.1 1.1M6.3 13.7l-1.1 1.1"/></svg>
+              </button>
+            </div>
+            <div class="composer__right">
+              <button class="ctx-pill mono" id="ctx-meter-btn" type="button" aria-expanded="false" data-tone="ok" data-tip="Context window usado" data-tip-sub="Click para ver desglose exacto">
+                <svg class="ctx-ring" viewBox="0 0 20 20" width="17" height="17" aria-hidden="true">
+                  <circle class="ctx-ring__track" cx="10" cy="10" r="7.5"/>
+                  <circle class="ctx-ring__arc" id="ctx-ring-arc" cx="10" cy="10" r="7.5" stroke-dasharray="0 47.12" transform="rotate(-90 10 10)"/>
+                </svg>
+                <span class="ctx-pill__val" id="ctx-pill-val">0 / 64K</span>
+                <span class="ctx-pill__pct" id="ctx-pill-pct">0%</span>
+              </button>
+              <button class="btn-send" id="send-btn" type="submit" aria-label="Enviar" data-tip="Enviar mensaje" data-tip-sub="Enter envía · Shift+Enter nueva línea">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 15V5M5.5 9.5 10 5l4.5 4.5"/></svg>
+              </button>
+              <button class="btn-send btn-send--stop" id="stop-btn" type="button" aria-label="Detener" data-tip="Detener generación" data-tip-sub="Esc" hidden>
+                <svg viewBox="0 0 20 20" width="13" height="13" fill="currentColor"><rect x="5" y="5" width="10" height="10" rx="2"/></svg>
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </main>
+
+    <aside class="quick-drawer" id="quick-drawer" aria-label="Control rápido">
+      <div class="quick-drawer__head">
+        <h2>Control rápido</h2>
+        <button class="btn-icon btn-icon--sm" id="drawer-close" type="button" aria-label="Cerrar">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l8 8M14 6l-8 8"/></svg>
+        </button>
+      </div>
+      <div class="quick-drawer__body">
+        <div class="qd-section">
+          <div class="qd-head">
+            <span>Modelo activo</span>
+            <div class="qd-head__r">
+              <span class="mono" id="qd-models-n">0</span>
+              <button class="btn-xs-hf" id="qd-open-hub" type="button" data-tip="Buscar y descargar GGUF en Hugging Face">+ HF</button>
+            </div>
+          </div>
+          <div class="model-list" id="qd-models"></div>
+        </div>
+        <div class="qd-section">
+          <div class="qd-head"><span>Perfil del sistema</span><span class="mono" id="qd-prof-pct">-</span></div>
+          <div class="tier-stack" id="qd-tiers"></div>
+        </div>
+        <div class="qd-section">
+          <div class="qd-head"><span>Contexto</span><span class="mono" id="qd-ctx-lbl">-</span></div>
+          <div class="ctx-grid" id="qd-ctx"></div>
+        </div>
+        <div class="qd-section">
+          <div class="qd-head"><span>Solicitudes paralelas</span><span class="mono" id="qd-par-lbl">-</span></div>
+          <div class="ctx-grid" id="qd-par"></div>
+        </div>
+        <button class="btn-primary" id="qd-apply" type="button" disabled>Aplicar y recargar motor</button>
+        <div class="qd-row">
+          <button class="btn-ghost" id="qd-unload" type="button">Liberar VRAM</button>
+          <button class="btn-ghost" id="qd-load" type="button">Cargar</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <section class="view-panel" id="view-panel" hidden>
+    <div class="panel-wrap">
+      <div class="panel-hero card">
+        <div class="panel-hero__left">
+          <div class="panel-hero__badges">
+            <span class="state-chip" id="p-state-chip" data-s="idle">
+              <span class="status-dot" id="p-state-dot" data-state="ok"></span>
+              <span id="p-state-text">Inactivo</span>
+            </span>
+            <span class="mono muted" id="p-uptime">-</span>
+          </div>
+          <div class="panel-hero__title">
+            <h2 id="p-model-title">-</h2>
+            <span class="quant-pill" id="p-quant-pill">GGUF</span>
+          </div>
+          <div class="panel-hero__sub" id="p-activity">Esperando solicitudes…</div>
+          <div class="meter meter--lg" id="p-progress-wrap"><div class="meter__fill" id="p-progress-bar"></div></div>
+        </div>
+        <div class="panel-hero__actions">
+          <button class="btn-ghost" id="p-unload-btn" type="button">Liberar VRAM</button>
+          <button class="btn-primary btn-primary--auto" id="p-load-btn" type="button">Cargar motor</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <article class="card kpi">
+          <div class="kpi__head"><span>Decode</span><span class="mono muted" id="kpi-tps-sub">último / vivo</span></div>
+          <div class="kpi__val mono" id="kpi-tps">-</div>
+          <svg class="spark" id="spark-tps" viewBox="0 0 180 42" preserveAspectRatio="none"></svg>
+        </article>
+        <article class="card kpi">
+          <div class="kpi__head"><span>GPU</span><span class="mono muted" id="kpi-gpu-name">-</span></div>
+          <div class="kpi__val mono" id="kpi-gpu-util">-</div>
+          <svg class="spark" id="spark-gpu" viewBox="0 0 180 42" preserveAspectRatio="none"></svg>
+        </article>
+        <article class="card kpi">
+          <div class="kpi__head"><span>VRAM</span><span class="mono muted" id="kpi-vram-pct">-</span></div>
+          <div class="kpi__val mono" id="kpi-vram">-</div>
+          <svg class="spark" id="spark-vram" viewBox="0 0 180 42" preserveAspectRatio="none"></svg>
+        </article>
+        <article class="card kpi">
+          <div class="kpi__head"><span>Térmica / Energía</span><span class="mono muted" id="kpi-power">-</span></div>
+          <div class="kpi__val mono" id="kpi-temp">-</div>
+          <svg class="spark" id="spark-temp" viewBox="0 0 180 42" preserveAspectRatio="none"></svg>
+        </article>
+        <article class="card kpi">
+          <div class="kpi__head"><span>RAM / CPU</span><span class="mono muted" id="kpi-cpu">-</span></div>
+          <div class="kpi__val mono" id="kpi-ram">-</div>
+          <svg class="spark" id="spark-ram" viewBox="0 0 180 42" preserveAspectRatio="none"></svg>
+        </article>
+        <article class="card kpi">
+          <div class="kpi__head"><span>PCIe RX</span><span class="mono muted" id="kpi-pcie-link">-</span></div>
+          <div class="kpi__val mono" id="kpi-pcie">-</div>
+          <svg class="spark" id="spark-pcie" viewBox="0 0 180 42" preserveAspectRatio="none"></svg>
+        </article>
+      </div>
+
+      <div class="panel-split">
+        <article class="card ctx-panel">
+          <div class="card__head">
+            <h3>Uso de contexto</h3>
+            <span class="mono muted" id="p-ctx-cap">-</span>
+          </div>
+          <div class="donut-wrap">
+            <svg class="donut" viewBox="0 0 140 140" aria-hidden="true">
+              <circle class="donut__track" cx="70" cy="70" r="56" stroke-dasharray="263.9 351.9" transform="rotate(135 70 70)"/>
+              <circle class="donut__seg donut__seg--cached" id="seg-cached" cx="70" cy="70" r="56" stroke-dasharray="0 351.9" transform="rotate(135 70 70)"/>
+              <circle class="donut__seg donut__seg--read" id="seg-read" cx="70" cy="70" r="56" stroke-dasharray="0 351.9" transform="rotate(135 70 70)"/>
+              <circle class="donut__seg donut__seg--answer" id="seg-answer" cx="70" cy="70" r="56" stroke-dasharray="0 351.9" transform="rotate(135 70 70)"/>
+            </svg>
+            <div class="donut__center">
+              <span class="donut__pct mono" id="p-ctx-pct">0%</span>
+              <span class="donut__sub mono muted" id="p-ctx-used">0 / 0</span>
+            </div>
+          </div>
+          <ul class="legend">
+            <li><span class="swatch swatch--cached"></span><span>Caché</span><span class="mono" id="leg-cached">0</span></li>
+            <li><span class="swatch swatch--read"></span><span>Leyendo</span><span class="mono" id="leg-read">0</span></li>
+            <li><span class="swatch swatch--answer"></span><span>Respuesta</span><span class="mono" id="leg-answer">0</span></li>
+            <li><span class="swatch swatch--free"></span><span>Libre</span><span class="mono" id="leg-free">0</span></li>
+          </ul>
+          <div class="health-bars">
+            <div class="hbar">
+              <div class="hbar__row"><span>Expertos en VRAM</span><span class="mono" id="h-experts">-</span></div>
+              <div class="meter"><div class="meter__fill meter__fill--ok" id="h-experts-bar"></div></div>
+            </div>
+            <div class="hbar">
+              <div class="hbar__row"><span>Memoria RAM</span><span class="mono" id="h-ram">-</span></div>
+              <div class="meter"><div class="meter__fill meter__fill--sky" id="h-ram-bar"></div></div>
+            </div>
+            <div class="hbar">
+              <div class="hbar__row"><span>Temperatura GPU</span><span class="mono" id="h-temp">-</span></div>
+              <div class="meter"><div class="meter__fill meter__fill--warn" id="h-temp-bar"></div></div>
+            </div>
+            <div class="hbar">
+              <div class="hbar__row"><span>Chats en caché RAM</span><span class="mono" id="h-park">-</span></div>
+              <div class="meter"><div class="meter__fill meter__fill--soft" id="h-park-bar"></div></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="card runtime-panel">
+          <div class="card__head">
+            <h3>Configuración en caliente del motor</h3>
+            <span class="mono muted" id="p-runtime-status">Sincronizado</span>
+          </div>
+
+          <div class="rp-block">
+            <div class="rp-label">
+              <span>Modelo GGUF</span>
+              <div class="qd-head__r">
+                <span class="mono muted" id="p-models-n">0 compatibles</span>
+                <button class="btn-xs-hf" id="p-open-hub" type="button" data-tip="Buscar y descargar modelos desde Hugging Face">+ Descargar HF</button>
+              </div>
+            </div>
+            <div class="model-cards" id="p-models"></div>
+          </div>
+
+          <div class="rp-block">
+            <div class="rp-label"><span>Porcentaje del sistema</span><span class="mono muted" id="p-prof-note">-</span></div>
+            <div class="tier-cards" id="p-tiers"></div>
+          </div>
+
+          <div class="rp-block rp-block--row">
+            <div class="rp-half">
+              <div class="rp-label"><span>Ventana de contexto</span><span class="mono muted" id="p-ctx-lbl">-</span></div>
+              <div class="ctx-grid" id="p-ctx"></div>
+            </div>
+            <div class="rp-half">
+              <div class="rp-label"><span>Solicitudes paralelas</span><span class="mono muted" id="p-par-lbl">-</span></div>
+              <div class="ctx-grid" id="p-par"></div>
+            </div>
+          </div>
+
+          <div class="rp-block rp-apply-wrap">
+            <button class="btn-primary" id="p-apply" type="button" disabled>Aplicar y recargar motor</button>
+            <span class="rp-hint">Se guarda en data/litor.json para el próximo inicio.</span>
+          </div>
+
+          <div class="api-strip">
+            <div class="api-item">
+              <span class="api-item__k">OpenAI API</span>
+              <code class="mono" id="api-openai">http://127.0.0.1:8095/v1</code>
+              <button class="btn-copy" data-copy-el="api-openai" type="button">Copiar</button>
+            </div>
+            <div class="api-item">
+              <span class="api-item__k">Anthropic API</span>
+              <code class="mono" id="api-anthropic">http://127.0.0.1:8095</code>
+              <button class="btn-copy" data-copy-el="api-anthropic" type="button">Copiar</button>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <article class="card req-panel">
+        <div class="card__head">
+          <div>
+            <h3>Solicitudes recientes</h3>
+            <p class="req-totals mono muted" id="p-req-totals">Sin solicitudes registradas todavía</p>
+          </div>
+          <button class="btn-ghost" id="p-req-all" type="button" hidden>Mostrar todas</button>
+        </div>
+        <div class="table-wrap">
+          <table class="req-table">
+            <thead>
+              <tr>
+                <th>Hora</th>
+                <th>Sesión / ID</th>
+                <th>Estado</th>
+                <th class="num">Prompt</th>
+                <th class="num">Reutilizado</th>
+                <th class="num">Salida</th>
+                <th class="num">Prefill t/s</th>
+                <th class="num">Decode t/s</th>
+                <th class="num">Duración</th>
+              </tr>
+            </thead>
+            <tbody id="p-req-body">
+              <tr><td colspan="9" class="muted">Sin solicitudes aún</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section class="view-hub" id="view-hub" hidden>
+    <div class="hub-shell">
+      <div class="hub-top">
+        <div class="hub-top__head">
+          <div>
+            <h1 class="hub-title">Model hub</h1>
+            <p class="hub-sub muted">Descubrí, inspeccioná y descargá modelos GGUF locales desde Hugging Face.</p>
+          </div>
+          <div class="hub-hw mono" id="hub-hw">
+            <span class="hub-pill" id="hub-hw-local">0 Local</span>
+            <span class="hub-pill" id="hub-hw-vram">- VRAM</span>
+            <span class="hub-pill" id="hub-hw-ram">- RAM</span>
+            <span class="hub-pill" id="hub-hw-disk">- Disco</span>
+          </div>
+        </div>
+        <div class="hub-bar">
+          <div class="hub-seg" role="tablist" aria-label="Origen de modelos">
+            <button type="button" class="is-active" id="hub-mode-discover" data-hub-mode="discover">Descubrir</button>
+            <button type="button" id="hub-mode-local" data-hub-mode="local">En disco</button>
+          </div>
+          <div class="hub-search">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.3 3.3"/></svg>
+            <input id="hub-search-in" type="search" placeholder="Buscar en Hugging Face (ej: inkling, lfm2, mistral, qwen)…" autocomplete="off">
+            <button class="hub-search__clear" id="hub-search-clear" type="button" aria-label="Limpiar búsqueda" hidden>×</button>
+          </div>
+          <select class="field-in hub-sel" id="hub-preset" aria-label="Filtro">
+            <option value="recommended" selected>Recomendados LITOR</option>
+            <option value="inkling">Inkling-2</option>
+            <option value="qwen35">Ternary-Bonsai / Qwen3.5</option>
+            <option value="embed">Mistral Embed</option>
+            <option value="lfm2">LFM2</option>
+            <option value="all">Todos GGUF</option>
+          </select>
+          <select class="field-in hub-sel" id="hub-sort" aria-label="Ordenar por">
+            <option value="trending" selected>Trending</option>
+            <option value="downloads">Más descargados</option>
+            <option value="likes">Más gustados</option>
+            <option value="recent">Recientes</option>
+          </select>
+        </div>
+        <div class="hub-dls" id="hub-dls" hidden></div>
+      </div>
+
+      <div class="hub-split">
+        <aside class="hub-list-col">
+          <div class="hub-list-head">
+            <span id="hub-list-title">Recomendados</span>
+            <span class="mono muted" id="hub-list-count">0</span>
+          </div>
+          <div class="hub-list" id="hub-list"></div>
+        </aside>
+
+        <section class="hub-detail-col" id="hub-detail">
+          <div class="hub-empty muted">Seleccioná un modelo de la lista para ver sus cuantizaciones, especificaciones y ficha completa.</div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <section class="view-panel view-embed" id="view-embed" hidden>
+    <div class="panel-wrap">
+      <div class="embed-hero card">
+        <div class="embed-hero__info">
+          <div class="embed-hero__title">
+            <span class="status-dot" id="emb-dot" data-state="wait"></span>
+            <h2>Mistral Multimodal Embed 1B</h2>
+            <span class="quant-pill">1024-dim</span>
+            <span class="quant-pill">Texto · Imagen · Video</span>
+          </div>
+          <p class="muted embed-hero__sub" id="emb-meta">Motor CUDA nativo (mistral_contrastive) · OpenAI /v1/embeddings</p>
+        </div>
+        <div class="embed-hero__ctrl">
+          <select class="field-in mono embed-select" id="emb-model-sel" aria-label="Modelo Clipstral"></select>
+          <select class="field-in mono embed-size" id="emb-img-size" aria-label="Resolución de imagen" data-tip="Resolución máxima keep_ratio (múltiplo de 28)">
+            <option value="224">224 px</option>
+            <option value="336">336 px</option>
+            <option value="448" selected>448 px</option>
+            <option value="672">672 px</option>
+          </select>
+          <button class="btn-primary btn-primary--auto" id="emb-load-btn" type="button">Cargar VRAM</button>
+          <button class="btn-ghost" id="emb-unload-btn" type="button" disabled>Liberar</button>
+          <button class="btn-ghost" id="emb-dl-toggle" type="button">Descargar GGUF</button>
+        </div>
+      </div>
+
+      <article class="card embed-dl" id="emb-dl-card" hidden>
+        <div class="card__head">
+          <div>
+            <h3>Descargar Mistral-Multimodal-Embed-1B (GGUF)</h3>
+            <p class="muted embed-dl__sub">Se guarda en <code>models/</code> junto con <code>tokenizer.json</code> de Hugging Face.</p>
+          </div>
+          <span class="mono muted" id="emb-dl-status">Listo</span>
+        </div>
+        <div class="embed-dl__prog" id="emb-dl-prog" hidden>
+          <div class="hbar__row"><span id="emb-dl-file">-</span><span class="mono" id="emb-dl-pct">0%</span></div>
+          <div class="meter"><div class="meter__fill" id="emb-dl-bar"></div></div>
+        </div>
+        <div class="embed-catalog" id="emb-catalog"></div>
+      </article>
+
+      <div class="embed-grid">
+        <article class="card embed-col">
+          <div class="card__head">
+            <h3>Consultas <span class="mono muted" id="emb-q-cnt">0</span></h3>
+            <div class="embed-col__acts">
+              <button class="btn-ghost btn-sm" id="emb-q-img-btn" type="button" data-tip="Agregar imagen como consulta">+ Imagen</button>
+              <button class="btn-ghost btn-sm" id="emb-q-vid-btn" type="button" data-tip="Seleccionar múltiples frames de video">+ Video</button>
+              <input id="emb-q-img-in" type="file" accept="image/*" multiple hidden>
+              <input id="emb-q-vid-in" type="file" accept="image/*" multiple hidden>
+            </div>
+          </div>
+          <div class="embed-add">
+            <input class="field-in" id="emb-q-text" type="text" placeholder="Escribí una consulta de texto y presioná Enter…">
+            <button class="btn-ghost" id="emb-q-add" type="button">Agregar</button>
+          </div>
+          <div class="embed-items" id="emb-q-list"></div>
+        </article>
+
+        <article class="card embed-col">
+          <div class="card__head">
+            <h3>Candidatos / Índice <span class="mono muted" id="emb-c-cnt">0</span></h3>
+            <div class="embed-col__acts">
+              <button class="btn-ghost btn-sm" id="emb-c-img-btn" type="button" data-tip="Agregar imagen al índice">+ Imagen</button>
+              <button class="btn-ghost btn-sm" id="emb-c-vid-btn" type="button" data-tip="Seleccionar múltiples frames de video">+ Video</button>
+              <input id="emb-c-img-in" type="file" accept="image/*" multiple hidden>
+              <input id="emb-c-vid-in" type="file" accept="image/*" multiple hidden>
+            </div>
+          </div>
+          <div class="embed-add">
+            <input class="field-in" id="emb-c-text" type="text" placeholder="Escribí un texto candidato y presioná Enter…">
+            <button class="btn-ghost" id="emb-c-add" type="button">Agregar</button>
+          </div>
+          <div class="embed-items" id="emb-c-list"></div>
+        </article>
+      </div>
+
+      <div class="embed-bar">
+        <div class="embed-bar__left">
+          <button class="btn-primary btn-primary--auto" id="emb-run-btn" type="button">Calcular similitud</button>
+          <button class="btn-ghost" id="emb-demo-btn" type="button">Cargar ejemplo</button>
+          <button class="btn-ghost" id="emb-clear-btn" type="button">Limpiar</button>
+        </div>
+        <div class="embed-bar__right">
+          <span class="mono muted" id="emb-timing">-</span>
+          <button class="btn-ghost btn-sm" id="emb-copy-json" type="button" disabled>Copiar vectores JSON</button>
+          <button class="btn-ghost btn-sm" id="emb-copy-curl" type="button">Copiar curl API</button>
+        </div>
+      </div>
+
+      <article class="card embed-results" id="emb-results">
+        <div class="card__head">
+          <h3>Similitud coseno y probabilidad calibrada</h3>
+          <span class="mono muted" id="emb-temp-lbl">-</span>
+        </div>
+        <div class="embed-results__body" id="emb-results-body">
+          <p class="muted">Agregá texto, imágenes o frames de video arriba y ejecutá <strong>Calcular similitud</strong> para comparar embeddings en el espacio compartido de 1024 dimensiones.</p>
+        </div>
+      </article>
+    </div>
+  </section>
+</div>
+
+<dialog class="modal" id="words-modal" aria-labelledby="words-title">
+  <form method="dialog" class="modal__box">
+    <div class="modal__head">
+      <h3 id="words-title">Sustitución de embeddings</h3>
+      <button class="btn-icon btn-icon--sm" value="cancel" formnovalidate aria-label="Cerrar">
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l8 8M14 6l-8 8"/></svg>
+      </button>
+    </div>
+    <p class="modal__sub">El modelo lee el token izquierdo como el vector del derecho sin alterar su vocabulario de salida.</p>
+    <div class="pairs" id="pairs"></div>
+    <div class="modal__tools">
+      <button class="btn-ghost" id="pair-add" type="button">+ Agregar par</button>
+      <button class="btn-ghost" id="words-clear" type="button">Limpiar</button>
+    </div>
+    <div class="modal__foot">
+      <span class="mono muted" id="words-rows"></span>
+      <div class="modal__btns">
+        <button class="btn-ghost" value="cancel" formnovalidate>Cerrar</button>
+        <button class="btn-primary btn-primary--auto" id="words-apply" type="button">Aplicar</button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="lightbox" id="lightbox">
+  <img id="lightbox-img" alt="Vista previa">
+</dialog>
+
+<dialog class="modal preview-modal" id="preview-modal" aria-labelledby="preview-title">
+  <div class="preview-modal__head">
+    <div class="preview-modal__meta">
+      <span class="quant-pill">HTML</span>
+      <h3 id="preview-title">Vista previa</h3>
+    </div>
+    <div class="preview-modal__tools">
+      <div class="seg preview-vp" id="preview-vp" role="group" aria-label="Tamaño de vista">
+        <button type="button" class="is-active" data-vp="desktop">Escritorio</button>
+        <button type="button" data-vp="mobile">Móvil</button>
+      </div>
+      <button class="btn-ghost btn-sm" id="preview-reload" type="button">Recargar</button>
+      <button class="btn-ghost btn-sm" id="preview-download" type="button">Descargar</button>
+      <button class="btn-ghost btn-sm" id="preview-tab" type="button">Pestaña</button>
+      <button class="btn-icon btn-icon--sm" id="preview-close" type="button" aria-label="Cerrar vista previa">
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l8 8M14 6l-8 8"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="preview-modal__stage" id="preview-stage">
+    <iframe class="preview-modal__frame" id="preview-frame" sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads" referrerpolicy="no-referrer" title="Vista previa HTML"></iframe>
+  </div>
+</dialog>
+
+<div class="hover-tip" id="hover-tip" role="tooltip" hidden></div>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script src="web/vendor/katex/dist/katex.min.js" defer></script>
+<script src="web/app.js?v=14" defer></script>
+</body>
+</html>
