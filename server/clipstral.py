@@ -294,3 +294,31 @@ def preprocess_video_sources(frames: list, size: int = DEFAULT_IMAGE_SIZE) -> np
     return np.ascontiguousarray(np.stack(out, axis=0), dtype=np.float32)
 
 
+def ensure_tokenizer_file(model_path: Path | None, cache_dir: Path) -> Path:
+    if model_path is not None:
+        near = model_path.parent / "tokenizer.json"
+        if near.is_file() and near.stat().st_size > 100_000:
+            return near
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dest = cache_dir / "tokenizer.json"
+    if dest.is_file() and dest.stat().st_size > 100_000:
+        return dest
+    last_err = None
+    for url in TOKENIZER_URLS:
+        part = dest.with_name("tokenizer.json.part")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=60, context=ssl.create_default_context()) as r:
+                with open(part, "wb") as f:
+                    shutil.copyfileobj(r, f, 1 << 20)
+            part.replace(dest)
+            return dest
+        except Exception as e:
+            last_err = e
+            try:
+                part.unlink()
+            except OSError:
+                pass
+    raise RuntimeError(f"could not download Clipstral tokenizer.json: {last_err}")
+
+
