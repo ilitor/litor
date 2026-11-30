@@ -58,6 +58,15 @@ HARDWARE_MISS_S = 5.0
 
 _ARC_NAME = re.compile(r"\bArc\b(?:\(TM\))?\s*(Pro\s+)?([AB])\s?(\d{2,3})(?!\d)", re.I)
 
+def sycl_arch_of_name(name: str) -> str:
+    m = _ARC_NAME.search(str(name or ""))
+    if not m:
+        return "intel_igpu"
+    pro, letter, number = bool(m.group(1)), m.group(2).upper(), int(m.group(3))
+    if letter == "B":
+        return "arc_b"
+    return "arc_a" if not pro and number >= 300 else "arc_a_pro"
+
 def sycl_arch_of_pci(driver: str, devid: str) -> str:
     try:
         n = int(str(devid).lower().replace("0x", ""), 16)
@@ -725,6 +734,18 @@ def expected_slots(vram_mib: float, args: list[Any]) -> int:
 
 _NATIVE_TOTAL = re.compile(r"\bn_expert (\d+), total (\d+)")
 
+def pack_slot_mib(args: list[Any]) -> float:
+    pack = _flag_value(args, "--pack")
+    try:
+        lines = (Path(pack) / "native_experts.txt").read_text(encoding="utf-8", errors="replace").splitlines() if pack else []
+    except OSError:
+        lines = []
+    head = _NATIVE_TOTAL.search(lines[0]) if lines else None
+    layers = sum(1 for line in lines[1:] if line.strip() and not line.startswith("#"))
+    if head is None or not layers or not int(head.group(1)):
+        return SLOT_MIB
+    return max(SLOT_MIB, int(head.group(2)) / (int(head.group(1)) * layers) / 2 ** 20)
+
 def slots_of(args: list[Any], vram_mib: float | None = None) -> int | None:
     given = _flag_value(args, "--expert-cache")
     if given is not None and given.isdigit():
@@ -1127,7 +1148,102 @@ def _without_flag(args: list[str], flag: str) -> list[str]:
         i += 1
     return out
 
+def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | None = None, family: str | None = None,
+          backend: str | None = None, archs: Any = None, vram_mib: float | None = None, split: bool = False, slots: int = 0,
+          engine: str | os.PathLike[str] | None = None, stages: int = 1) -> Decision:
+    args = [str(a) for a in cfg.get("args") or []]
+    if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":
+        return Decision("dflash2", "dflash2")
+    name = cfg.get("model_name")
+    fit = ""
+    if not supported_model(name, family):
+
+        fit = file_fit(args, data_dir) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
+        if fit == "fits":
+            name = known_name_of_file(args) or FILE_FITS_AS
+    if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2"):
+        asked = normalize(cfg.get("drafting"))
+        if asked == "off" or cfg.get("mtp") is False:
+
+            cfg["args"] = strip_draft_flags(args) if cfg.get("mtp") is False else strip_mtp_flags(strip_draft_flags(args))
+            return Decision(asked, "off")
+        if asked == "dflash2":
+            cfg["args"] = strip_draft_flags(args)
+            return Decision(asked, "mtp", NOT_SUPPORTED)
+        if fit == "family":
+            cfg["args"] = strip_draft_flags(args)
+            return Decision(asked, "mtp", NOT_SUPPORTED)
+        return Decision(asked, "mtp")
+    mtp_here = mtp_ready(args)
+    vocab = vocab_path(args, data_dir)
+    form = engine_form(engine)
+    if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
+        vocab = None
+    mode = cfg.get("drafting")
+    if cfg.get("mtp") is False and normalize(mode) == "auto":
+        mode = "off"
+    mine = cfg.get("user_args") or []
+    pinned_pack = _flag_value(mine, "--draft-model")
+    slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
+                                         drafter_here=vocab is not None and form != FORM_NONE and (_here(Path(pinned_pack)) if pinned_pack is not None else drafter_ready(data_dir, name, backend)))
+    decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
+                      mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
+                      vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
+                      slots_none=slots_draft_nothing(args, slots), pack=pinned_pack,
+                      mtp_dropped=batch_mtp_dropped(args, slots, stages))
+    pack = None
+    fallback_tuned = False
+    if decision.drafter == "dflash2":
+        qualifies = tuned_applies(backend, name, archs, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib)
+        pack = pinned_pack if pinned_pack is not None else pack_path(data_dir, engine, model_name=name, backend=backend, tuned=qualifies)
+        if pinned_pack is None and not qualifies and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):
+
+            other = pack_path(data_dir, engine, model_name=name, backend=backend, tuned=True)
+            if Path(other) == tuned_path(data_dir, tuned_variant(backend, name)):
+                pack, fallback_tuned = other, True
+        if pinned_pack is None and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):
+            decision = Decision(decision.asked, "mtp", NOT_DOWNLOADED) if mtp_here is not False else Decision(decision.asked, "off", NONE_HERE)
+    if decision.drafter == "off":
+        cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
+        cfg["mtp"] = False
+    elif decision.drafter == "mtp":
+        cfg["args"] = strip_draft_flags(args)
+        if cfg.get("drafting") is not None and normalize(cfg.get("drafting")) != "off" and cfg.get("mtp") is False:
+            cfg["mtp"] = True
+    else:
+        base = strip_mtp_flags(strip_draft_flags(args))
+        vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data_dir)
+        decision.vocab = vocab_line
+        flags = list(engine_flags(pack, vocab, form))
+        kept_conf = _flag_value(mine, "--draft-conf")
+        tuned_conf = tuned_conf_for(backend, name) if Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned else None
+        held = slots_of(base, vram_mib)
+        tuned_here = Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned
+        card_conf = big_blackwell_conf_for(backend, name, archs, vram_mib, held) if tuned_here else None
+        flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
+        flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
+        if _flag_value(mine, "--spec") is None:
+            base = _without_flag(base, "--spec")
+        else:
+            i = flags.index("--spec")
+            del flags[i:i + 2]
+        cfg["args"] = base + flags
+    return decision
+
 _ON = re.compile(r"DFlash2 drafter on\b|sfnx: DFlash2 on card 0\b")
+
+def fallback_note(log_text: str) -> str:
+    text = str(log_text or "")
+    if _ON.search(text):
+        return ""
+    if "--draft dflash2" not in text:
+        return ""
+    low = text.lower()
+    if "it is for one card and the cli run" in low or "needs a native pack" in low or "it needs --mtp" in low:
+        reason = NOT_HERE
+    else:
+        reason = DIDNT_FIT
+    return mtp_line(reason)
 
 RETRY_AFTER_S = 12 * 3600
 MISS_MARK = ".tuned-feed-miss"

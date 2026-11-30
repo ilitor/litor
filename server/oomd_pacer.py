@@ -24,6 +24,18 @@ OOMD_FULL_SCALE = 4294967295.0
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 _USER_MANAGER = re.compile(r"/user@(\d+)\.service(?=/|$)")
 
+def manager_cgroup(cgroup_text: str | None = None) -> str | None:
+    try:
+        text = Path("/proc/self/cgroup").read_text(encoding="utf-8") if cgroup_text is None else cgroup_text
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            m = _USER_MANAGER.search(line[3:])
+            if m:
+                return line[3:][:m.end()]
+    return None
+
 def kill_limit_percent(show_text: str) -> float | None:
     values = dict(line.split("=", 1) for line in show_text.splitlines() if "=" in line)
     if values.get("ManagedOOMMemoryPressure", "").strip() != "kill":

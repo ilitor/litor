@@ -60,6 +60,10 @@ LIBRARY_PACKAGES = {
 }
 _INSTALL = {"debian": "sudo apt install {}", "fedora": "sudo dnf install {}", "arch": "sudo pacman -S {}"}
 
+def missing_library(text: str | None) -> str | None:
+    found = _MISSING_LIBRARY.search(text or "")
+    return found.group(1) if found else None
+
 def linux_family(os_release: str = "/etc/os-release") -> str | None:
     try:
         text = Path(os_release).read_text(encoding="utf-8", errors="replace")
@@ -155,6 +159,41 @@ class State:
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
+
+def _gfx_names() -> list[str]:
+    found: list[str] = []
+    kfd = Path("/sys/class/kfd/kfd/topology/nodes")
+    if kfd.is_dir():
+        for node in sorted(kfd.iterdir()):
+            try:
+                text = (node / "properties").read_text()
+            except OSError:
+                continue
+            match = re.search(r"^gfx_target_version\s+(\d+)", text, re.MULTILINE)
+            if match and int(match.group(1)) > 0:
+                value = int(match.group(1))
+                found.append(f"gfx{value // 10000}{(value // 100) % 100:x}{value % 100:x}")
+    if not found:
+        tool = shutil.which("rocminfo") if os.name != "nt" else shutil.which("hipInfo")
+        if tool:
+            try:
+                done = subprocess.run([tool], capture_output=True, text=True, errors="replace", timeout=10,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                found = sorted(set(re.findall(r"\bgfx[0-9a-f]{3,4}\b", done.stdout)))
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if not found and os.name != "nt":
+        try:
+            found = ec.hip_archs_from_pci()
+        except Exception:
+            found = []
+    if not found and os.name == "nt":
+
+        try:
+            found = ec.hip_archs_present()
+        except Exception:
+            found = []
+    return sorted(set(found))
 
 def _amd_card_names() -> list[str]:
     if os.name != "nt":
@@ -561,6 +600,37 @@ def _warn_if_deep(ctx: Context, folder: Path, longest_inside: int) -> None:
         ctx._deep_warned = True
         ctx.say("warn", words, component="engine")
 
+def _test_start_failure(component: ec.EngineComponent, started: dict, ctx: Context, tail: str) -> TestStartFailed:
+    error = started.get("error")
+    minutes = max(1, int(min(ctx.test_timeout, 600) // 60))
+    log = updates_dir(ctx.components) / "logs" / f"test-start-{component.version}.log"
+    if error == "startup_wait_expired":
+        phase = started.get("phase")
+        kept = f" The engine's log from this test is in {log}."
+        if phase == "verifying_generation":
+            return TestStartFailed(component.version, f"it loaded the model but did not answer one token within {minutes} minutes",
+                                   busy=False, hint="Nothing was changed. Run `litor update` again; if it happens again, report it with the log." + kept)
+        if phase == "ready_file_not_matched":
+            return TestStartFailed(component.version, f"it reported that it was ready, but Litor could not match it to the engine process it "
+                                   f"started", busy=False,
+                                   hint="This looks like a problem in Litor, not in your engine or card. Nothing was changed; report it with the log." + kept)
+        return TestStartFailed(component.version, f"it was still loading the model after {minutes} minutes", busy=True,
+                               hint="Nothing was changed. A slow disk or a card that other programs are using can do this: close them and run "
+                                    "`litor update` again." + kept)
+    reason = f"it did not answer a one-token probe ({error or started.get('state')}){tail}"
+    try:
+        library = missing_library(tail) or missing_library(log.read_text(errors="replace"))
+    except OSError:
+        library = missing_library(tail)
+    if library:
+        if not missing_library(reason):
+            reason += f" | error while loading shared libraries: {library}: cannot open shared object file"
+        return TestStartFailed(component.version, reason, busy=False, hint=library_hint(library, linux_family()) + f" The engine's log from this test is in {log}.")
+
+    hint = (None if TestStartFailed.BUSY.search(reason) else
+            f"Run `litor update --force` to try again; if it fails again, report it with the log: {log}")
+    return TestStartFailed(component.version, reason, hint=hint)
+
 TEST_CONTEXT = 4096
 _TEST_DROP_WITH_VALUE = ("--kv-resident", "--vision-tokens")
 
@@ -923,6 +993,14 @@ def active_control(root: Path) -> dict | None:
         return data if isinstance(data, dict) and data.get("version") and data.get("folder") else None
     except (OSError, ValueError):
         return None
+
+def source_tree_version(root: Path | None = None) -> str | None:
+    root = root or Path(__file__).resolve().parents[1]
+    try:
+        found = re.search(r"^\s*project\([^)]*?VERSION\s+([0-9]+(?:\.[0-9]+)+)", (root / "CMakeLists.txt" if (root / "CMakeLists.txt").is_file() else root.parent / "engine" / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+    except OSError:
+        return None
+    return found.group(1) if found else None
 
 def decide_control(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
     here = ctx.hardware["platform"]

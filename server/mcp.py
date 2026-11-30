@@ -51,6 +51,10 @@ class McpSessionGone(McpError):
 _SESSION_WORD = re.compile(r"\bsession", re.I)
 _GONE_WORD = re.compile(r"unknown|invalid|expired|not found|no valid|missing|terminated|reinitiali[sz]e", re.I)
 
+def _session_gone_error(err: dict) -> bool:
+    msg = str(err.get("message") or "")
+    return err.get("code") in (-32600, -32001, -32000) and bool(_SESSION_WORD.search(msg) and _GONE_WORD.search(msg))
+
 def _session_gone_text(body: str) -> bool:
     try:
         parsed = json.loads(body)

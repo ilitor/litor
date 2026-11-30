@@ -161,6 +161,102 @@ def cpu_name() -> str | None:
             return out
     return sysinfo.processor() or None
 
+def nvidia_gpus() -> tuple[list[dict], str | None, str | None]:
+    out = run_cmd(["nvidia-smi", "--query-gpu=index,name,memory.total,power.limit,driver_version",
+                   "--format=csv,noheader,nounits"])
+    cards = []
+    for line in out.splitlines():
+        part = [x.strip() for x in line.split(",")]
+        if len(part) < 5 or not part[0].isdigit():
+            continue
+
+        def number(text):
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        mib, watts = number(part[2]), number(part[3])
+        cards.append({"device_index": int(part[0]), "name": part[1],
+                      "memory_bytes": int(mib * 1024 * 1024) if mib else None,
+                      "memory_kind": "dedicated", "power_limit_w": watts, "driver": part[4]})
+    cuda = None
+    if cards:
+
+        match = re.search(r"CUDA (?:UMD )?Version:\s*([\d.]+)", run_cmd(["nvidia-smi"]))
+        cuda = match.group(1) if match else None
+    return cards, (cards[0]["driver"] if cards else None), cuda
+
+def other_gpus() -> tuple[list[dict], str | None]:
+    cards, driver = [], None
+    rocm = run_cmd(["rocm-smi", "--showproductname"])
+    names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
+    if names:
+        match = re.search(r"Driver version:\s*(\S+)", run_cmd(["rocm-smi", "--showdriverversion"]))
+        driver = match.group(1) if match else None
+        cards = [{"device_index": i, "name": n.strip(), "memory_bytes": None, "memory_kind": "dedicated",
+                  "power_limit_w": None} for i, n in enumerate(names)]
+    elif os.name == "nt":
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            from server.telemetry import windows_amd_cards
+            found = windows_amd_cards()
+            cards = [{"device_index": i, "name": c["name"], "memory_bytes": c.get("vram_bytes") or None,
+                      "memory_kind": "dedicated", "power_limit_w": None} for i, c in enumerate(found)]
+            driver = next((c.get("driver") for c in found if c.get("driver")), None)
+        except Exception:
+            pass
+    elif os.name != "nt" and sys.platform != "darwin":
+
+        def amd_json(args):
+            try:
+                return json.loads(run_cmd(["amd-smi", "static"] + args + ["--json"]).strip() or "{}").get("gpu_data") or []
+            except (ValueError, OSError):
+                return []
+        try:
+            bdf = {e.get("gpu"): (e.get("bdf") or "") for e in json.loads(run_cmd(["amd-smi", "list", "--json"]).strip() or "[]")}
+        except (ValueError, OSError):
+            bdf = {}
+        drv = {e.get("gpu"): ((e.get("driver") or {}).get("version") or "") for e in amd_json(["--driver"])}
+        for i, e in enumerate(amd_json(["--asic"])):
+            name = ((e.get("asic") or {}).get("market_name") or "").strip()
+            if not name:
+                continue
+            d = drv.get(e.get("gpu"), "")
+            driver = driver or (d if d.upper() not in ("", "N/A") else None)
+            vram = None
+            for dev in glob.glob("/sys/class/drm/card[0-9]*/device"):
+                try:
+                    if bdf.get(e.get("gpu")) and os.path.basename(os.path.realpath(dev)).lower() == bdf[e["gpu"]].lower():
+                        with open(os.path.join(dev, "mem_info_vram_total"), encoding="utf-8") as f:
+                            total = f.read().strip()
+                        vram = int(total) if total.isdigit() else None
+                except OSError:
+                    pass
+            cards.append({"device_index": i, "name": name, "memory_bytes": vram, "memory_kind": "dedicated",
+                          "power_limit_w": None})
+    elif sys.platform == "darwin":
+        chip = cpu_name()
+        if chip:
+            cards = [{"device_index": 0, "name": chip, "memory_bytes": ram_bytes(), "memory_kind": "shared",
+                      "power_limit_w": None}]
+    return cards, driver
+
+def rocm_version() -> str | None:
+    for base in [os.environ.get("ROCM_PATH", ""), "/opt/rocm"]:
+        if not base:
+            continue
+        for sub in (".info/version", "core/.info/version"):
+            try:
+                with open(os.path.join(base, sub), encoding="utf-8") as f:
+                    found = f.read().strip()
+                if found:
+                    return found
+            except OSError:
+                pass
+    match = re.search(r"ROCm version:\s*([\d.]+)", run_cmd(["amd-smi", "-h"]))
+    return match.group(1) if match else None
+
 def lsblk_disk(data: dict) -> list[dict] | None:
     def disks(item):
         if item.get("type") == "disk":
@@ -262,6 +358,16 @@ def git_commit(folder: Path = ROOT) -> str | None:
         return None
     return text if HEX40.match(text) else None
 
+def engine_build_runtime(exe: str | None) -> dict | None:
+    if not exe:
+        return None
+    try:
+        record = json.loads((Path(exe).parent / "engine-component.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    match = re.search(r"\+(cuda|rocm|hip|sycl)([\d.]+)\Z", str(record.get("build_id") or "")) if isinstance(record, dict) else None
+    return {"name": "rocm" if match.group(1) == "hip" else match.group(1), "version": match.group(2)} if match else None
+
 QUANT = re.compile(r"(?i)(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z]+|Q\d_[A-Z0-9_]+|Q\d_K(?:_[A-Z]+)?|IQ\d_?[A-Z]*|BF16|F16|NVFP4|Q\d))(?=[-_.]|$)")
 SHARD = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$")
 
@@ -284,6 +390,13 @@ def model_files_from(paths: list[str]) -> list[Path]:
                     found[str(sibling.resolve())] = sibling
     return sorted(found.values(), key=lambda p: p.name)
 
+def detect_quantization(names: list[str]) -> str | None:
+    for name in names:
+        match = QUANT.search(name)
+        if match:
+            return match.group(1).upper()
+    return None
+
 GROUPS = (
     ("kv_cache", ("--kv",)),
     ("expert_cache", ("--expert",)),
@@ -294,6 +407,11 @@ GROUPS = (
     ("calibration", ("--calib",)),
     ("experimental_options", ("--experimental", "--exp-")),
 )
+
+def base_if_path(value):
+    if isinstance(value, str) and (("/" in value or "\\" in value) or re.search(r"\.(gguf|bin|json|pack|txt|jinja|so|dll|exe)$", value, re.I)):
+        return re.split(r"[\\/]", value.rstrip("\\/"))[-1]
+    return value
 
 def parse_options(argv: list[str]) -> dict:
     options: dict = {}
@@ -316,3 +434,35 @@ def parse_options(argv: list[str]) -> dict:
         i += 1
     return options
 
+def configuration(why: Why, *, options: dict | None, env: dict | None, props: dict, declared: dict,
+                  sampling: dict, template_ref: dict | None) -> tuple[dict, dict]:
+    grouped = {name: {} for name, _ in GROUPS}
+    other = {}
+    for name, value in (options or {}).items():
+        for group, prefixes in GROUPS:
+            if name.startswith(prefixes):
+                grouped[group][name] = value
+                break
+        else:
+            other[name] = value
+    for name, value in sorted((env or {}).items()):
+        if name.startswith("LITOR_") and not SECRET_KEY.search(name):
+            grouped["experimental_options"][name] = base_if_path(str(value))
+    n_ctx = ((props.get("default_generation_settings") or {}).get("n_ctx"))
+    slots = props.get("total_slots")
+    block = {"track": declared["track"], "track_notes": declared["track_notes"],
+             "context_tokens": n_ctx if isinstance(n_ctx, int) and not isinstance(n_ctx, bool) else None,
+             "server_capacity": slots if isinstance(slots, int) and not isinstance(slots, bool) else None,
+             **({name: grouped[name] for name, _ in GROUPS} if options is not None else {name: None for name, _ in GROUPS}),
+             "template": template_ref, "sampling": dict(sampling["sampling"]),
+             "chat_template_kwargs": dict(sampling["chat_template_kwargs"])}
+    if block["context_tokens"] is None:
+        why.add("/configuration/context_tokens", "the server's /props reported no context size")
+    if block["server_capacity"] is None:
+        why.add("/configuration/server_capacity", "the server's /props reported no slot count")
+    if options is None:
+        for name, _ in GROUPS:
+            why.add(f"/configuration/{name}", "engine options are not exposed by a running server; start it from a profile or pass --config")
+    if template_ref is None:
+        why.add("/configuration/template", "the server's /props returned no chat template")
+    return block, other

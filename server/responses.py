@@ -346,6 +346,27 @@ def _found_tools(item, param):
     _declare_tools(found if isinstance(found, list) else [], param + ".tools", tools, names, [], ns_descriptions)
     return tools, names, ns_descriptions
 
+def _found_declarations(item, param, searched: set) -> str:
+    tools, _, ns_descriptions = _found_tools(item, param)
+    if not tools:
+        return "No tools matched this search."
+    new = [t for t in tools if t["name"] not in searched]
+    again = [t["name"] for t in tools if t["name"] in searched]
+    searched.update(t["name"] for t in new)
+    parts = []
+    if new:
+        notes = []
+        for ns, text in ns_descriptions.items():
+            if ("namespace", ns) not in searched and any(t["name"].startswith(ns + ".") for t in new):
+                notes.append(f"{ns}: {text}")
+                searched.add(("namespace", ns))
+        lines = "\n".join(json.dumps(t, ensure_ascii=False) for t in new)
+        head = "\n\n".join(["These functions can be called from now on:", *notes])
+        parts.append(f"{head}\n<tools>\n{lines}\n</tools>")
+    if again:
+        parts.append("Already available: " + ", ".join(again))
+    return "\n".join(parts)
+
 def client_found_tools(req: dict):
     tools, names = [], {}
     for i, item in enumerate(req.get("input") if isinstance(req.get("input"), list) else []):

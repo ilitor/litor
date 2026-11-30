@@ -86,12 +86,50 @@ _FACTS = [
     ("batch_slots", re.compile(r"batch_slots=(\d+)"), int),
 ]
 
+def parse_facts(text: str) -> dict[str, Any]:
+    facts: dict[str, Any] = {}
+    for key, rx, cast in _FACTS:
+        found = rx.findall(text)
+        if found:
+            try:
+                facts[key] = cast(found[-1])
+            except ValueError:
+                pass
+    if "workers" not in facts and "cpu_threads" in facts:
+        facts["workers"] = facts["cpu_threads"]
+    low = text.lower()
+
+    facts["resident_ram"] = bool(re.search(r"resident ram mode|resident complement|resident [\d.]+ gib, pinned|low-ram mode", low))
+    facts["hybrid_experts"] = "hybrid experts" in low or "hybrid:" in low
+    facts["unknown_argument"] = bool(re.search(r"unknown argument|unrecognized (?:argument|option)", low))
+    return facts
+
 _CUDA_BUSY = re.compile(r"failed to initialize cuda|no cuda-capable device|cuda-capable device\(s\) is/are busy|"
                         r"cuda driver version is insufficient|hipinit.{0,40}(?:fail|error)|no hip-capable device", re.I)
 
 _NATIVE_ERROR = re.compile(r"out of memory|cuda(?:malloc|error)|hip(?:malloc|error)|cublas|ze_result|std::bad_alloc|terminate called|assert|abort|"
                            r"segmentation|fatal|failed|error", re.I)
 _NATIVE_OOM = re.compile(r"out of memory|cudamalloc|hipmalloc|bad_alloc|cannot allocate", re.I)
+
+def native_failure(text: str) -> str:
+    lines = [ln.strip() for ln in text.splitlines()
+             if _NATIVE_ERROR.search(ln) and not re.search(r"memory guard: (?:limit|the available)", ln, re.I)]
+    return " | ".join(lines[-2:])[:300]
+
+def failure_kind(text: str, returncode: int | None) -> tuple[str, str]:
+    low = text.lower()
+    lines = [ln.strip() for ln in text.splitlines()
+             if re.search(r"unknown argument|unrecognized|invalid value|out of memory|cannot|failed|error|refus|killed", ln, re.I)
+             and not re.search(r"memory guard: (?:limit|the available)", ln, re.I)]
+    reason = " | ".join(lines[:3])[:300]
+    if re.search(r"unknown argument|unrecognized (argument|option)", low):
+        return "UNSUPPORTED", reason or "the engine does not accept one of the settings"
+    if _CUDA_BUSY.search(text):
+        return "FAIL_BOOT", ("the graphics card could not be opened by the measuring engine; it is probably in use by the "
+                             "loaded model. Unload the model and tune again (" + reason + ")")[:400]
+    if re.search(r"out of memory|memory guard: (?:refus|not enough|too)|cannot allocate|std::bad_alloc|\boom\b|(?:^|\n)killed(?:\r?\n|$)", low) or returncode in (-9, 137, 3221226505):
+        return "OOM", reason or "the engine ran out of memory"
+    return "FAIL_BOOT", reason or f"the engine stopped while starting (exit {returncode})"
 
 _SENTENCES = (
     "The harbour town woke slowly, with fishing boats knocking against the wooden piers.",

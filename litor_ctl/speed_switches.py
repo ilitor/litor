@@ -53,6 +53,27 @@ BY_ID = {s.id: s for s in SWITCHES}
 _GFX12 = re.compile(r"^gfx120[01]$", re.IGNORECASE)
 _RADEON_9000 = re.compile(r"\b(?:RX\s*9\d{3}|AI\s*PRO\s*R97\d{2}|R97\d{2})\b", re.IGNORECASE)
 
+def _small_nvidia(gpus: Iterable[Mapping[str, Any]] | None) -> bool:
+    for g in gpus or []:
+        if g.get("usable") is False or g.get("uma") or g.get("integrated") or (g.get("unified_gb") or 0) > 0:
+            continue
+        vendor = str(g.get("vendor") or "").lower()
+        if vendor not in ("nvidia", "") or (vendor == "" and not re.search(r"nvidia|geforce|\brtx\b|\bgtx\b|quadro|tesla", str(g.get("name") or ""), re.IGNORECASE)):
+            continue
+        vram = float(g.get("vram_gb") or 0)
+        if 0 < vram <= 13.0:
+            return True
+    return False
+
+def _radeon_9000(gpus: Iterable[Mapping[str, Any]] | None) -> bool:
+    for g in gpus or []:
+        if g.get("vendor") not in (None, "", "amd"):
+            continue
+        arch = str(g.get("arch") or "")
+        if _GFX12.match(arch) or (not arch and _RADEON_9000.search(str(g.get("name") or ""))):
+            return True
+    return False
+
 def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[Mapping[str, Any]] | None, backend: str | None = None) -> bool:
     sw = BY_ID[switch] if isinstance(switch, str) else switch
     from litor_ctl import retired

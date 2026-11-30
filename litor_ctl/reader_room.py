@@ -27,6 +27,23 @@ class NoRoom:
     device: int | None = None
     need_mib: float | None = None
 
+def find(text_or_lines) -> NoRoom | None:
+    lines = text_or_lines.splitlines() if isinstance(text_or_lines, str) else [str(x) for x in text_or_lines or []]
+    alloc = buffer = None
+    generic = False
+    for line in lines:
+        m = _ALLOC.search(line)
+        if m:
+            alloc = NoRoom(int(m.group(2)), float(m.group(1)))
+            continue
+        m = _BUFFER.search(line)
+        if m:
+            buffer = NoRoom(int(m.group(1)), int(m.group(2)) / 1048576.0)
+            continue
+        if _GENERIC.search(line):
+            generic = True
+    return alloc or buffer or (NoRoom() if generic else None)
+
 def physical_card(device: int | None, visible) -> int | None:
     if device is None:
         return None

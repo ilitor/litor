@@ -246,6 +246,11 @@ class ClipstralTokenizer:
             return [self.bos_id, *ids, self.eos_id]
 
 
+def _public_url_ok(url: str) -> bool:
+    from server import websearch
+    return websearch.is_safe_public_url(url)
+
+
 def _rounded_grid(side: float) -> int:
     return ((max(round(side), 1) + GRID_UNIT - 1) // GRID_UNIT) * GRID_UNIT
 

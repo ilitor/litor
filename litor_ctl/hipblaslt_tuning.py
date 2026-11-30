@@ -24,6 +24,14 @@ def table_name(arch: str, version: int) -> str:
 def version_number(major: int, minor: int, patch: int) -> int:
     return major * 100000 + minor * 100 + patch
 
+def version_from_header(rocm_root) -> int | None:
+    try:
+        text = (Path(rocm_root) / "include" / "hipblaslt" / "hipblaslt-version.h").read_text(encoding="utf-8")
+        parts = [int(re.search(rf"#define\s+HIPBLASLT_VERSION_{k}\s+(\d+)", text).group(1)) for k in ("MAJOR", "MINOR", "PATCH")]
+    except (OSError, AttributeError, ValueError):
+        return None
+    return version_number(*parts)
+
 def header_ok(path: Path, arch: str, version: int) -> bool:
     try:
         with open(path, encoding="utf-8") as f:

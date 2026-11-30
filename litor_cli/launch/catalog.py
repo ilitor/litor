@@ -106,6 +106,69 @@ class ModelRow:
             return text
         return self.words
 
+@dataclass
+class Computer:
+    ram_gb: float | None = None
+    gpus: list[dict] = field(default_factory=list)
+    disk_free_gb: float | None = None
+    os: str = ""
+    avx2: bool | None = None
+    raw: dict = field(default_factory=dict)
+    engine_vendor: str | None = None
+
+    @property
+    def usable_gpus(self) -> list[dict]:
+        from litor_ctl import gpu_fit
+        return gpu_fit.usable_cards(gpu_fit.for_vendor(self.gpus, self.engine_vendor)[0])[0]
+
+    @property
+    def ignored_gpus(self) -> list[dict]:
+        from litor_ctl import gpu_fit
+        mine, others = gpu_fit.for_vendor(self.gpus, self.engine_vendor)
+        return gpu_fit.usable_cards(mine)[1] + [{**c, "why_ignored": "another make of card than this engine drives"} for c in others]
+
+    @property
+    def other_vendor_note(self) -> str | None:
+        from litor_ctl import gpu_fit
+        return gpu_fit.other_vendor_note(self.gpus, self.engine_vendor)
+
+    @property
+    def new_card_note(self) -> tuple[str, str] | None:
+        import re
+        from litor_ctl import gpu_fit
+        for c in gpu_fit.usable_cards(gpu_fit.for_vendor(self.gpus, self.engine_vendor)[0])[0]:
+            if c.get("vendor") == "intel" and re.search(r"Arc (?:Pro )?B\d", str(c.get("name", ""))):
+                return (f"The {str(c['name']).replace('Intel ', '')} is a B-series Arc card. It is new to Litor and we have not tested it ourselves, so pictures or long answers may fail on it.",
+                        "If something fails, start again with --vision off to turn pictures off, and tell us at https://github.com/Niko1221/Litor/issues (say it is a B-series card and attach the engine log).")
+        return None
+
+    @property
+    def main_vram_gb(self) -> float:
+        return max((float(g.get("vram_gb") or 0) for g in self.usable_gpus), default=0.0)
+
+    def line(self, data_dir: str | None = None, width: int | None = None) -> str:
+        g = self.usable_gpus
+        if g and g[0].get("unified_gb"):
+            disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
+            rest = " · ".join(x for x in (f"{self.ram_gb:.0f} GB unified memory" if self.ram_gb else "memory unknown", disk) if x)
+            return " · ".join((self._fit_name(g[0].get("name", "Apple silicon"), "", rest, width), rest))
+        name = g[0].get('name', 'GPU').replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '') if g else "no usable graphics card found"
+        tail = (f" {g[0].get('vram_gb', 0):.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
+        ram = f"{self.ram_gb:.0f} GB RAM" if self.ram_gb else "RAM unknown"
+        disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
+        rest = " · ".join(x for x in (ram, disk) if x)
+        return " · ".join(x for x in (self._fit_name(name, tail, rest, width) + tail, rest) if x)
+
+    @staticmethod
+    def _fit_name(name: str, tail: str, rest: str, width: int | None) -> str:
+        if width is None or len(name) + len(tail) + 3 + len(rest) <= width:
+            return name
+        name = name.replace("(TM)", "").replace("(R)", "")
+        if len(name) + len(tail) + 3 + len(rest) <= width:
+            return name
+        room = width - len(tail) - 3 - len(rest)
+        return name if room < 6 else name[:room - 1].rstrip() + "…"
+
 def installer_folder(explicit: str | os.PathLike | None = None) -> Path:
     if explicit:
         return Path(explicit)

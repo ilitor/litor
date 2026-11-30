@@ -581,6 +581,9 @@ def _result_text(content) -> str:
 _REFUSAL = re.compile(r"NoSuchTool|rejected before execution|unavailable tool|unknown tool|no such tool|tool '?[\w.:-]+'? (?:does not exist|is not available|not found)",
                       re.IGNORECASE)
 
+def _refusal(text: str) -> bool:
+    return bool(_REFUSAL.search(text or ""))
+
 def with_history_tools(tools, req) -> list:
     if not tools or not isinstance(req, dict):
         return tools

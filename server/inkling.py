@@ -175,3 +175,125 @@ class _ReplayEntry:
     reasoning_norm: str
     effort_num: str | None
 
+class AssistantReplayCache:
+
+    def __init__(self, max_entries: int = 256, max_chunks: int = 64):
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+        self._max_chunks = max_chunks
+        self._by_prefix: OrderedDict[tuple[bytes, str], _ReplayEntry] = OrderedDict()
+        self._by_effortless: OrderedDict[tuple[bytes, str], tuple[str, _ReplayEntry]] = OrderedDict()
+        self._chunks: OrderedDict[tuple[bytes, int, bool], tuple[int, ...]] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._by_prefix.clear()
+            self._by_effortless.clear()
+            self._chunks.clear()
+
+    def _encode_cached(self, text: str, changed: bool, encode_fn) -> tuple[int, ...]:
+        if not text:
+            return ()
+        key = (hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest(), len(text), changed)
+        with self._lock:
+            hit = self._chunks.get(key)
+            if hit is not None:
+                self._chunks.move_to_end(key)
+                return hit
+        ids = tuple(encode_fn(text))
+        with self._lock:
+            self._chunks[key] = ids
+            self._chunks.move_to_end(key)
+            while len(self._chunks) > self._max_chunks:
+                self._chunks.popitem(last=False)
+        return ids
+
+    def record(self, base_ids: list[int] | tuple[int, ...], raw_ids: list[int], content: str,
+               reasoning: str, tool_calls: list[dict], tail_effort_ids: tuple[int, ...] = (),
+               effort_num: str | None = None, effortless_hash: bytes | None = None,
+               image_pad_id: int | None = None) -> None:
+        if not raw_ids or (not _norm_content(content) and not _norm_tool_calls(tool_calls)):
+            return
+        ph = canonical_prefix_hash(base_ids, image_pad_id)
+        fp = assistant_fingerprint(content, tool_calls)
+        entry = _ReplayEntry(tuple(tail_effort_ids) + tuple(raw_ids), (reasoning or "").strip(), effort_num)
+        with self._lock:
+            self._by_prefix[(ph, fp)] = entry
+            self._by_prefix.move_to_end((ph, fp))
+            while len(self._by_prefix) > self._max_entries:
+                self._by_prefix.popitem(last=False)
+            if effortless_hash is not None and effort_num is not None:
+                ek = (effortless_hash, fp)
+                self._by_effortless[ek] = (effort_num, entry)
+                self._by_effortless.move_to_end(ek)
+                while len(self._by_effortless) > self._max_entries:
+                    self._by_effortless.popitem(last=False)
+
+    def encode_prompt(self, marked_prompt: str, messages: list[dict], changed: bool, encode_fn,
+                      tok, image_pad_id: int | None = None) -> tuple[list[int] | None, dict]:
+        asst_msgs = [m for m in messages if m.get("role") == "assistant"]
+        eff_match = _EFFORT_RE.search(marked_prompt)
+        req_eff = eff_match.group(1) if eff_match else None
+        if not asst_msgs:
+
+            eh = None
+            if eff_match is not None:
+                stripped = marked_prompt[:eff_match.start()] + marked_prompt[eff_match.end():]
+                eh = canonical_prefix_hash(self._encode_cached(stripped, changed, encode_fn), image_pad_id)
+            return None, {"replayed": 0, "tail_effort_ids": (), "effort_num": req_eff, "effortless_hash": eh}
+
+        pairs, tail = split_marked_prompt(marked_prompt)
+        if len(pairs) != len(asst_msgs):
+            return None, {"replayed": 0, "tail_effort_ids": (), "effort_num": req_eff, "effortless_hash": None}
+
+        p0, a0 = pairs[0]
+        p0_ids = self._encode_cached(p0, changed, encode_fn)
+        fp0 = assistant_fingerprint(asst_msgs[0].get("content"), asst_msgs[0].get("tool_calls"))
+        eff0 = _EFFORT_RE.search(p0)
+        eff0_num = eff0.group(1) if eff0 else req_eff
+        eff0_hash = None
+
+        with self._lock:
+            hit0 = self._by_prefix.get((canonical_prefix_hash(p0_ids, image_pad_id), fp0))
+        if hit0 is None and eff0 is not None:
+            stripped0 = p0[:eff0.start()] + p0[eff0.end():]
+            eff0_hash = canonical_prefix_hash(self._encode_cached(stripped0, changed, encode_fn), image_pad_id)
+            with self._lock:
+                ef_hit = self._by_effortless.get((eff0_hash, fp0))
+            if ef_hit is not None and ef_hit[0] != eff0_num:
+                orig_eff = ef_hit[0]
+                p0 = p0[:eff0.start()] + _effort_header(orig_eff) + p0[eff0.end():]
+                p0_ids = self._encode_cached(p0, changed, encode_fn)
+                eff0_num = orig_eff
+
+        out: list[int] = []
+        replayed = 0
+        active_eff = eff0_num
+        for idx, ((pre, asst_str), msg) in enumerate(zip(pairs, asst_msgs)):
+            out.extend(p0_ids if idx == 0 else self._encode_cached(pre, changed, encode_fn))
+            ph = canonical_prefix_hash(out, image_pad_id)
+            fp = fp0 if idx == 0 else assistant_fingerprint(msg.get("content"), msg.get("tool_calls"))
+            with self._lock:
+                entry = self._by_prefix.get((ph, fp))
+                if entry is not None:
+                    self._by_prefix.move_to_end((ph, fp))
+            req_rc = (msg.get("reasoning_content") or "").strip() if isinstance(msg.get("reasoning_content"), str) else ""
+            if entry is not None and (not req_rc or req_rc == entry.reasoning_norm):
+                out.extend(entry.raw_ids)
+                replayed += 1
+                if entry.effort_num is not None:
+                    active_eff = entry.effort_num
+            else:
+                out.extend(self._encode_cached(asst_str, changed, encode_fn))
+
+        out.extend(self._encode_cached(tail, changed, encode_fn))
+        tail_effort_ids: tuple[int, ...] = ()
+        if req_eff is not None and active_eff is not None and active_eff != req_eff:
+            tail_effort_ids = tuple(tok.encode(_effort_header(req_eff), parse_special=True))
+            out.extend(tail_effort_ids)
+        return out, {
+            "replayed": replayed,
+            "tail_effort_ids": tail_effort_ids,
+            "effort_num": req_eff,
+            "effortless_hash": eff0_hash,
+        }

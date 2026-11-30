@@ -157,6 +157,14 @@ def _sha256_of(path: Path, stop: Callable[[], bool], tick: Callable[[int], None]
                 tick(len(block))
     return h.hexdigest()
 
+def _pinned(src: Path) -> str | None:
+    mark = src.with_name(src.name + ".done")
+    try:
+        m = re.search(r"sha256\s+([0-9a-fA-F]{64})", mark.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+    return m.group(1).lower() if m else None
+
 def _disk_full(e: OSError) -> bool:
     return e.errno in (errno.ENOSPC, errno.EDQUOT) or getattr(e, "winerror", None) in (112, 39)
 

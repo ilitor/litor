@@ -63,6 +63,38 @@ class Param:
         cut = plain_description(self.name, cut.rstrip(".;:")).rstrip(".;:")
         return cut if len(cut) <= 70 else cut[:67].rstrip() + "..."
 
+def parse_help(text: str) -> list[Param]:
+    params: dict[str, Param] = {}
+    current: Param | None = None
+    for line in text.splitlines():
+        m = _ENTRY.match(line)
+        if m and not line.startswith("   "):
+            name, gap, rest = m.group(1), m.group(2) or "", m.group(3) or ""
+            meta, desc = "", rest
+            if len(gap) == 1:
+                parts = re.split(r" {2,}", rest, maxsplit=1)
+                meta, desc = (parts[0], parts[1]) if len(parts) == 2 else (parts[0], "")
+            p = params.get(name)
+            if p is None:
+                p = params[name] = Param(name=name, kind="flag", metavar=meta, description=desc.strip())
+            else:
+                p.description = (p.description + " " + desc.strip()).strip()
+                p.metavar = p.metavar or meta
+            if meta and "|" in meta:
+                p.values = sorted(set(p.values + meta.split("|")))
+            current = p
+        elif current is not None and line.startswith("    ") and line.strip():
+            current.description += " " + line.strip()
+        elif not line.strip():
+            current = None
+    for p in params.values():
+        p.description = re.sub(r"\s+", " ", p.description).strip()
+        p.experimental = bool(_EXPERIMENTAL.search(p.description))
+        d = _DEFAULT.search(p.description)
+        if d:
+            p.help_default = (d.group(1) or "").strip().rstrip(".,;") or None
+    return list(params.values())
+
 def env_params() -> list[Param]:
     try:
         from litor_ctl import tune_knobs

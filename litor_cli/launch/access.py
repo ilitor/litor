@@ -113,6 +113,25 @@ def _cloudflared_places() -> list[str]:
     seen: set[str] = set()
     return [p for p in out if not (p in seen or seen.add(p))]
 
+def cloudflared_version(path: str) -> str | None:
+    try:
+        key = (path, os.stat(path).st_mtime)
+    except OSError:
+        return None
+    if key in _cf_seen:
+        return _cf_seen[key]
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True, text=True, errors="replace", timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if WINDOWS else 0)
+        text = (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.SubprocessError):
+        _cf_seen[key] = None
+        return None
+    m = re.search(r"(\d{4})\.(\d{1,2})\.(\d{1,3})", text)
+    ok = r.returncode == 0 and ("cloudflared" in text.lower() or bool(m))
+    _cf_seen[key] = (".".join(m.groups()) if m else "") if ok else None
+    return _cf_seen[key]
+
 def _cf_new_enough(version: str) -> bool:
     if not version:
         return True
@@ -130,6 +149,31 @@ def cloudflared_info() -> dict | None:
 def find_cloudflared() -> str | None:
     info = cloudflared_info()
     return info["path"] if info else None
+
+def cloudflared_procs(exclude: tuple[int, ...] = ()) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    try:
+        if WINDOWS:
+            text = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                   "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
+                                  capture_output=True, text=True, errors="replace", timeout=15, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+            for line in text.splitlines():
+                m = re.match(r"(\d+)\t(.*)$", line)
+                if m:
+                    out.append((int(m.group(1)), m.group(2)))
+        else:
+            text = subprocess.run(["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, errors="replace", timeout=5).stdout
+            for line in text.splitlines():
+                m = re.match(r"\s*(\d+)\s+(\S+)\s*(.*)$", line)
+                if m and re.search(r"(^|/)cloudflared$", m.group(2)):
+                    out.append((int(m.group(1)), m.group(3)))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [(pid, cmd) for pid, cmd in out if pid not in exclude]
+
+def own_tunnel_pids(procs: list[tuple[int, str]], port: int) -> list[int]:
+    pat = re.compile(rf"--url[= ]\S*:{int(port)}(?:/|\s|$)")
+    return [pid for pid, cmd in procs if pat.search(cmd)]
 
 def other_tunnel_note(pids: list[int]) -> str:
     return (f"cloudflared is already running for another tunnel (PID {pids[0]})." if len(pids) == 1

@@ -44,6 +44,10 @@ def find(folder: Path | str, windows: bool, *, mac: bool = False) -> dict:
         found["gpu"] = found["cpu"]
     return found
 
+def gfx_of(text: object) -> str:
+    m = GFX.search(str(text or ""))
+    return m.group(0).lower() if m else ""
+
 @dataclass
 class Reader:
     mode: str

@@ -106,6 +106,11 @@ def _extract_base_model(doc: dict) -> str:
     return ""
 
 
+def _quant_tag(filename: str) -> str:
+    m = QUANT_RE.search(filename)
+    return m.group(1).upper() if m else "GGUF"
+
+
 def _resolve_repo_url(url: str, repo_id: str) -> str:
     u = (url or "").strip()
     if not u:

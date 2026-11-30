@@ -95,6 +95,49 @@ class Decision:
 
 GIB = 1 << 30
 
+def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
+    from tools.gguf_reader import GGUFFile
+
+    first = pathlib.Path(first_shard)
+    shards = [first]
+    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", first.name)
+    if m:
+        total = int(m.group(3))
+        shards = [first.with_name(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, total + 1)]
+    routed_types: dict[str, int] = {}
+    routed_bytes = 0
+    shexp: dict[str, int] = {}
+    embd_type = None
+    ple_type = None
+    output_type = None
+    embd_ram = 0
+    layers = 0
+    experts = 0
+    for shard in shards:
+        g = GGUFFile(shard)
+        for t in g.tensors:
+            n = t.name
+            b = t.expected_bytes() or 0
+            if "_exps" in n and n.endswith(".weight") and "shexp" not in n:
+                routed_types[t.type_name] = routed_types.get(t.type_name, 0) + 1
+                routed_bytes += b * 2 if t.type_name == "Q2_0" else b
+                if len(t.shape) >= 3:
+                    experts = max(experts, t.shape[-1])
+                mm = re.search(r"blk\.(\d+)\.", n)
+                if mm:
+                    layers = max(layers, int(mm.group(1)) + 1)
+            elif "shexp" in n and n.endswith(".weight"):
+                shexp[t.type_name] = shexp.get(t.type_name, 0) + 1
+            elif n == "token_embd.weight":
+                embd_type = t.type_name
+                embd_ram += b
+            elif n == "per_layer_token_embd.weight":
+                ple_type = t.type_name
+                embd_ram += b
+            elif n == "output.weight":
+                output_type = t.type_name
+    return ModelFacts(routed_types, routed_bytes, embd_type, shexp, embd_ram, layers, experts, ple_type, output_type)
+
 def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: float, ram_available_gib: float, model: ModelFacts,
            context: int = TESTED_CONTEXT, allow_untested: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB) -> Decision:
     if not enabled:

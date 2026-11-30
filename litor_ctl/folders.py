@@ -59,6 +59,43 @@ def _can_write(folder: Path) -> bool:
         pass
     return True
 
+def problem(raw: str | os.PathLike | None) -> tuple[str, str] | None:
+    text = os.fspath(raw).strip().strip('"') if raw else ""
+    if not text:
+        return None
+    if _WIN_BAD.search(text.replace("\\\\?\\", "", 1)) or (os.name == "nt" and ":" in text[2:] and not text.startswith("\\\\?\\")):
+        return (f"This does not look like one folder path: {text}.",
+                "Type one full path, like D:\\Litor-models, with nothing else in front of or behind it. Nothing was downloaded or changed."
+                if os.name == "nt" else "Type one full path, like ~/litor-models. Nothing was downloaded or changed.")
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        return (f"This is not a full path: {text}.",
+                "Type the whole path, starting with the drive, like D:\\Litor-models. Nothing was downloaded or changed."
+                if os.name == "nt" else "Type the whole path, starting with /, like /data/litor-models. Nothing was downloaded or changed.")
+    full = os.path.abspath(path)
+    if _is_system(full):
+        return (f"{full} is a system folder, and Litor should not keep model files there.", _next())
+    try:
+        if path.exists():
+            if not path.is_dir():
+                return (f"{full} is a file, not a folder.", _next())
+            if not _can_write(path):
+                return (f"Litor cannot write to {full}: Windows or the folder's owner does not allow it." if os.name == "nt"
+                        else f"Litor cannot write to {full}: you do not have permission.", _next())
+            return None
+        above = path
+        while not above.exists():
+            if above.parent == above:
+                return (f"The drive or folder for {full} is not there. Check the spelling, and that the drive is connected.", _next())
+            above = above.parent
+        if not above.is_dir():
+            return (f"{above} is a file, so {full} cannot be created inside it.", _next())
+        if not _can_write(above):
+            return (f"{full} does not exist yet and cannot be created: Litor cannot write to {above}.", _next())
+    except OSError as e:
+        return (f"Litor cannot look at {full} ({type(e).__name__}).", _next())
+    return None
+
 def words(problem_: tuple[str, str]) -> str:
     return f"{problem_[0]} {problem_[1]}".strip()
 

@@ -47,6 +47,17 @@ class _ByQuant(str):
     def format(self, *args, **kw):
         return self.table[kw["q"]]
 
+def _template(names: list[str]) -> str | None:
+    if len(names) == 1:
+        return names[0] if not re.search(r"[{}]", names[0]) else None
+    if len(names) > 9 or any(re.search(r"[{}]", n) for n in names):
+        return None
+    first = names[0]
+    if "-00001-of-" not in first:
+        return None
+    tpl = first.replace("-00001-of-", "-0000{i}-of-")
+    return tpl if [tpl.format(i=i) for i in range(1, len(names) + 1)] == names else None
+
 def _engine_tuple(version: str) -> tuple | None:
     if not version:
         return None

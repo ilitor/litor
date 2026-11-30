@@ -480,8 +480,66 @@ WIN_AMD_UMA_IDS = {0x1586: "gfx1151"}
 WIN_AMD_IGPU_IDS = {0x150E, 0x1114, 0x1902, 0x15BF, 0x15C8, 0x164F, 0x1900, 0x1901, 0x1681, 0x1638, 0x1636, 0x15D8, 0x15E7}
 _WIN_DISPLAY_CLASS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
 
+def gfx_from_name(name: str) -> str:
+    text = re.sub(r"\s+", " ", str(name or "")).upper()
+    if "AMD" not in text and "RADEON" not in text and "RYZEN" not in text:
+        return ""
+    if re.search(r"\b(?:8060S|8050S)\b", text) or "RYZEN AI MAX" in text:
+        return "gfx1151"
+    if re.search(r"\bR9700\b|\bR97\d\d\b|\bAI PRO R97", text) or re.search(r"\bRX 9070\b", text):
+        return "gfx1201"
+    if re.search(r"\bRX 906\d\b|\bR96\d\d\b|\bAI PRO R96", text):
+        return "gfx1200"
+    found = re.search(r"\b(?:RX |W)(7[5-9]\d\d)\b", text)
+    if found:
+        series = int(found.group(1)) // 100
+        return {79: "gfx1100", 78: "gfx1101", 77: "gfx1101", 76: "gfx1102", 75: "gfx1102"}[series]
+    if re.search(r"\b(?:780M|760M|740M)\b", text):
+        return "gfx1103"
+    if re.search(r"\b(?:880M|890M)\b", text):
+        return "gfx1150"
+    if re.search(r"\b860M\b", text):
+        return "gfx1152"
+    found = re.search(r"\bRX (6\d{3})\b", text)
+    if found:
+        number = int(found.group(1))
+        if number >= 6800:
+            return "gfx1030"
+        if number in (6700, 6750) or "6700 XT" in text:
+            return "gfx1031"
+        if 6600 <= number < 6700:
+            return "gfx1032"
+        if number in (6500, 6400):
+            return "gfx1034"
+    return ""
+
 _CIM_CACHE: dict = {}
 CIM_CACHE_SECONDS = 120.0
+
+def _windows_adapters_cim_query() -> list[dict]:
+    if os.name != "nt":
+        return []
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if not shell:
+        return []
+    try:
+        done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command",
+                               "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.Name + '|' + $_.AdapterRAM }"],
+                              capture_output=True, text=True, errors="replace", timeout=15, stdin=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in (done.stdout or "").splitlines():
+        match = re.search(r"VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", line, re.I)
+        if not match:
+            continue
+        parts = line.split("|")
+        ram = int(parts[2]) if len(parts) > 2 and parts[2].strip().isdigit() else 0
+        found.append({"vendor": match.group(1).lower(), "device": int(match.group(2), 16),
+                      "name": parts[1].strip() if len(parts) > 1 else "",
+                      "vram_gb": (ram / 2 ** 30) if ram > 0 else 0.0})
+    return found
 
 def windows_display_adapters() -> list[dict]:
     found = _windows_display_adapters_registry()
@@ -492,6 +550,43 @@ def windows_display_adapters() -> list[dict]:
         if now:
             return now
     return found or _windows_adapters_cim()
+
+def _windows_display_adapters_registry() -> list[dict]:
+    found: list[dict] = []
+    try:
+        import winreg
+        cls = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WIN_DISPLAY_CLASS)
+    except (ImportError, OSError):
+        return found
+    index = 0
+    while True:
+        try:
+            sub = winreg.EnumKey(cls, index)
+        except OSError:
+            break
+        index += 1
+        if not sub.isdigit():
+            continue
+        try:
+            key = winreg.OpenKey(cls, sub)
+        except OSError:
+            continue
+        values = {}
+        for name in ("DriverDesc", "MatchingDeviceId", "HardwareInformation.qwMemorySize"):
+            try:
+                values[name] = winreg.QueryValueEx(key, name)[0]
+            except OSError:
+                pass
+        match = re.search(r"VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", str(values.get("MatchingDeviceId") or ""), re.I)
+        if not match:
+            continue
+        memory = values.get("HardwareInformation.qwMemorySize")
+        if isinstance(memory, bytes):
+            memory = int.from_bytes(memory[:8], "little")
+        found.append({"vendor": match.group(1).lower(), "device": int(match.group(2), 16),
+                      "name": str(values.get("DriverDesc") or ""),
+                      "vram_gb": (int(memory) / 2 ** 30) if isinstance(memory, int) and memory > 0 else 0.0})
+    return found
 
 def windows_amd_cards(adapters: list[dict] | None = None) -> list[dict]:
     cards = []
@@ -547,6 +642,35 @@ def hip_archs_present(kfd_root: str | None = None) -> list[str]:
             continue
     return found
 
+def hip_archs_from_pci(drm_root: str = "/sys/class/drm", lspci: bool = True) -> list[str]:
+    ids: list[int] = []
+    try:
+        for card in sorted(Path(drm_root).glob("card[0-9]*")):
+            if "-" in card.name:
+                continue
+            try:
+                vendor = (card / "device" / "vendor").read_text().strip().lower()
+                device = (card / "device" / "device").read_text().strip().lower()
+            except OSError:
+                continue
+            if vendor == "0x1002" and device.startswith("0x"):
+                ids.append(int(device, 16))
+    except OSError:
+        pass
+    if not ids and lspci and os.name != "nt":
+        tool = shutil.which("lspci")
+        if tool:
+            try:
+                done = subprocess.run([tool, "-nn"], capture_output=True, text=True, errors="replace", timeout=10)
+                for line in (done.stdout or "").splitlines():
+                    if re.search(r"VGA|Display|3D", line):
+                        found = re.search(r"\[1002:([0-9a-f]{4})\]", line, re.I)
+                        if found:
+                            ids.append(int(found.group(1), 16))
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return sorted({WIN_AMD_DEVICE_ARCH.get(i) or WIN_AMD_UMA_IDS.get(i) or "" for i in ids} - {""})
+
 _SMI_CACHE: dict = {}
 SMI_CACHE_SECONDS = 30.0
 
@@ -575,6 +699,16 @@ def _smi_query_now(field_name: str) -> list[str]:
     except (OSError, subprocess.SubprocessError):
         return []
     return [line.strip() for line in (done.stdout or "").splitlines() if line.strip()] if done.returncode == 0 and done.stdout else []
+
+def nvidia_driver_version() -> str | None:
+    versions = _smi_query("driver_version")
+    if not versions:
+        try:
+            found = re.search(r"Kernel Module\s+(\d+(?:\.\d+)+)", Path("/proc/driver/nvidia/version").read_text())
+            versions = [found.group(1)] if found else []
+        except OSError:
+            versions = []
+    return min(versions, key=_version_key) if versions else None
 
 def _capability(number: str) -> tuple[int, int]:
     return int(number[:-1] or 0), int(number[-1])

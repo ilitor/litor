@@ -54,6 +54,34 @@ def _path(pid: str) -> Path:
 
 _QUANT = re.compile(r"(UD-Q\d_K_\w+|IQ\d_[A-Z]+|Q\d_K_[A-Z]+|Q\d_K|Q\d_\d|Q\d|BF16|F16)", re.I)
 
+def choices_from_config(cfg: dict[str, Any], *, use: str = "chat") -> dict[str, Any]:
+    args = [str(a) for a in cfg.get("args") or []]
+
+    def val(flag: str) -> str | None:
+        for i, a in enumerate(args):
+            if a == flag and i + 1 < len(args) and not args[i + 1].startswith("--"):
+                return args[i + 1]
+        return None
+
+    ctx = val("--max-context")
+    native = val("--native") or val("--model") or ""
+    quant = (_QUANT.search(Path(native).name) or _QUANT.search(str(cfg.get("model_name") or "")))
+    profile = cfg.get("ui_resource_profile")
+    reserve = cfg.get("vram_reserve_mib")
+    room = profile == "work"
+    return {
+        "model": str(cfg.get("model_name") or Path(native).stem or "model"),
+        "quant": quant.group(1).upper() if quant else None,
+        "model_file": native,
+        "context": int(ctx) if ctx and ctx.isdigit() else None,
+        "kv": val("--kv") or "int8",
+        "vision": bool(cfg.get("ui_vision_enabled")) or "--vision" in args,
+        "goal": "room" if room else "speed",
+        "reserve_mib": int(reserve) if isinstance(reserve, (int, float)) else 0,
+        "use": use,
+        "family": "qwen36" if (val("--mtp") or "").isdigit() else "flash-next",
+    }
+
 def default_name(choices: dict[str, Any]) -> str:
     ctx = choices.get("context")
     ctx_s = f"{ctx // 1024}K" if ctx else "?"
@@ -186,6 +214,18 @@ def undo(slot_or_ref: str) -> dict[str, Any] | None:
     entry["active"] = prev if _path(prev).exists() else None
     _save_index(idx)
     return load(entry["active"]) if entry["active"] else None
+
+def rename(ref: str, name: str) -> dict[str, Any]:
+    name = name.strip()
+    if not name or len(name) > 80 or re.search(r"[\r\n\0]", name):
+        raise PresetError("choose a name of 1 to 80 characters")
+    p = find(ref)
+    if _name_taken(name, p["id"]):
+        raise PresetError("another preset already has that name")
+    p["name"] = name
+    p.pop("active", None)
+    _write_json(_path(p["id"]), p)
+    return find(p["id"])
 
 def delete(ref: str) -> None:
     p = find(ref)

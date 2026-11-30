@@ -206,3 +206,10 @@ ENGINE_LINE = re.compile(r"^(?:\[litor\]\s*)?litor (?:generate|serve|mtp|dflash2
 
 _NOT_A_STOP = re.compile(r"short of GPU memory: |trying a smaller|trying \d+ of \d+ slots|a card this small|LOW: ", re.I)
 
+def engine_stop_reason(lines) -> str | None:
+    for raw in reversed([str(x).strip() for x in lines or []]):
+        if not ENGINE_LINE.match(raw) or _NOT_A_STOP.search(raw):
+            continue
+        if any(p.search(raw) for p in ENGINE_STOP_PATTERNS):
+            return ENGINE_LINE.sub("", raw, count=1).strip()
+    return None

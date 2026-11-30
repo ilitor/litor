@@ -778,6 +778,13 @@ def parse_hip_devices(text: str) -> list[dict]:
         d["integrated"] = d["integrated"] or d["arch"] in HIP_IGPU_ARCHS
     return found
 
+def hip_no_card_message(devices: list[dict]) -> str:
+    cards = ", ".join(f"{d['name'] or 'graphics card'} ({d['arch'] or 'unknown'}{', integrated' if d['integrated'] else ''})" for d in devices)
+    built = next((m.group(1) for d in devices for m in [re.search(r"compiled for \(([^)]*)\)", d["cannot_run"] or "")] if m), "")
+    text = f"[litor] none of this computer's graphics cards has code in this Litor engine{f' (it is built for {built})' if built else ''}. Cards found: {cards}."
+    note = engine_component.no_package_note([d["arch"] for d in devices])
+    return text + (f" {note}" if note else "")
+
 def pick_hip_devices(devices: list[dict]) -> tuple[list[int] | None, str | None]:
     if not devices:
         return None, None
@@ -830,6 +837,17 @@ def card_note(cfg: dict, env: dict) -> str | None:
         return f"[litor] running on GPU {mine[0]} (as nvidia-smi numbers it); the engine's log calls it GPU 0 / CUDA0"
     return (f"[litor] cards in stage order: GPU {', then GPU '.join(mine)} (as nvidia-smi numbers them); the engine's log calls them "
             f"{', '.join(names)} - the first runs the first layers and the picture reader, the last runs the head and the draft layer")
+
+def build_arch_numbers(value) -> list[int]:
+    if value is None or value == "":
+        return []
+    parts = list(value) if isinstance(value, (list, tuple, set)) else re.split(r"[;,\s]+", str(value))
+    found = set()
+    for part in parts:
+        m = re.search(r"\d+", str(part))
+        if m:
+            found.add(int(m.group()))
+    return sorted(found)
 
 def engine_arch_note(cfg: dict, cards: dict[int, int] | None = None, built: dict | None = None) -> str | None:
     try:

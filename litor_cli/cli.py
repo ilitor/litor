@@ -28,6 +28,24 @@ class _VersionAction(argparse.Action):
         sys.stdout.write(f"litor {litor_cli.PRODUCT_VERSION} (build {litor_cli.version()}; python {sys.version.split()[0]} at {sys.executable})\n")
         parser.exit()
 
+class _LitorParser(argparse.ArgumentParser):
+
+    def error(self, message: str):
+        if re.search(r"required: \w+_command$", message) and self._subcommand_lines():
+            print(f"{self.prog} needs one of these:")
+            print("\n".join(self._subcommand_lines()))
+            print(f"Add --help to one of them to see what it takes, for example: {self.prog} {self._subcommand_lines()[0].split()[0]} --help")
+            raise SystemExit(2)
+        super().error(message)
+
+    def _subcommand_lines(self) -> list[str]:
+        lines: list[str] = []
+        for action in self._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                width = max((len(a.dest) for a in action._choices_actions), default=0)
+                lines += [f"  {a.dest:<{width}}  {a.help or ''}".rstrip() for a in action._choices_actions]
+        return lines
+
 def _file_words(exc: BaseException) -> str:
     try:
         from litor_ctl import longpath

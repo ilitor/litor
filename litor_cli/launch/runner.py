@@ -710,3 +710,18 @@ LEFTOVER_STATES = ("ready", "starting", "failed", "stale")
 
 PROFILE_BUSY = re.compile(r"already has a live managed runtime", re.I)
 
+def _log_hint(config: Path | None, error: object = None) -> str:
+    if PROFILE_BUSY.search(str(error or "")):
+        return ("Another Litor server for this preset is still running or starting, or one that stopped has not been cleared, so this start never began "
+                "and there is no engine log for it. Run `litor launch --stop`, then start again without --retune: a tuning that finished is kept and is not measured again.")
+    log = None
+    if config:
+        try:
+            log = read_config(config).get("log")
+        except (OSError, ValueError):
+            log = None
+    if log and os.path.isfile(log):
+        return f"The engine's log has the reason: {log}"
+    if log:
+        return "The engine did not get as far as writing its log, so the reason is the message above (`litor logs` has the server's own)."
+    return "The engine's log has the reason (litor logs, or the log named in the run config)."

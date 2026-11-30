@@ -446,6 +446,16 @@ SMC_GPU_KEYS = {
 }
 SMC_GPU_TIER_KEYS = {("M4", ""): ("Tg0G", "Tg0H"), ("M4", "Pro"): ("Tg1U", "Tg1k"), ("M4", "Max"): ("Tg1U", "Tg1k")}
 
+def smc_gpu_keys(brand):
+    m = re.search(r"\bApple (M\d+|A\d+ Pro)(?: (Pro|Max|Ultra))?\b", brand or "")
+    keys = SMC_GPU_KEYS.get(m.group(1)) if m else None
+    if not keys:
+        return None
+    if m.group(1) == "M4":
+        first = SMC_GPU_TIER_KEYS.get(("M4", m.group(2) or ""))
+        return first + keys if first else None
+    return keys
+
 def apple_sensors():
     if sys.platform != "darwin" or os.environ.get("LITOR_MACOS_SENSORS") != "1":
         return None

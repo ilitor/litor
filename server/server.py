@@ -916,6 +916,48 @@ def _strip_tool_markup(text: str) -> str:
     return _TOOL_BLOCK_RE.sub("", text or "").strip()
 
 
+def _extract_fallback_web_calls(text: str, allowed: set[str]) -> list[dict]:
+    found: list[dict] = []
+    if not text or not allowed:
+        return found
+    for m in _TOOL_XML_CALL_RE.finditer(text):
+        body = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
+        if not body:
+            continue
+        if body.startswith("{"):
+            try:
+                obj = json.loads(body)
+                if isinstance(obj, dict):
+                    nm = str(obj.get("name") or "").strip()
+                    args = obj.get("arguments")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    if nm in allowed and isinstance(args, dict):
+                        found.append({"id": "", "name": nm, "arguments": json.dumps(args, ensure_ascii=False)})
+                        continue
+            except ValueError:
+                pass
+        om = _TOOL_OPEN_NAME_RE.search(body)
+        if not om:
+            continue
+        nm = om.group(1).strip()
+        if nm not in allowed:
+            continue
+        rest = body[om.end():]
+        args: dict[str, str] = {}
+        for pm in _TOOL_PARAM_RE.finditer(rest):
+            k = (pm.group(1) or pm.group(2) or "").strip()
+            v = (pm.group(3) or "").strip()
+            if k:
+                args[k] = v
+        if args:
+            found.append({"id": "", "name": nm, "arguments": json.dumps(args, ensure_ascii=False)})
+    return found
+
+
 class _ToolLeakGuard:
 
     def __init__(self):

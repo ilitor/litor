@@ -13,6 +13,42 @@ from typing import Any
 
 MIB = 1024 * 1024
 
+def memory() -> dict[str, int | None]:
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _Status(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            status = _Status()
+            status.dwLength = ctypes.sizeof(_Status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return {"total_mib": int(status.ullTotalPhys // MIB), "available_mib": int(status.ullAvailPhys // MIB)}
+        elif sys.platform == "darwin":
+            total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
+                                       timeout=5).stdout.strip()) // MIB
+            vm = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+            page = int(re.search(r"page size of (\d+)", vm).group(1)) if re.search(r"page size of (\d+)", vm) else 16384
+            pages = 0
+            for key in ("Pages free", "Pages inactive", "Pages speculative"):
+                m = re.search(rf"{key}:\s+(\d+)", vm)
+                pages += int(m.group(1)) if m else 0
+            return {"total_mib": total, "available_mib": pages * page // MIB}
+        else:
+
+            from litor_ctl import cgroup_memory
+            total, available = cgroup_memory.ram_bytes()
+            if total is not None and available is not None:
+                return {"total_mib": total // MIB, "available_mib": available // MIB}
+    except Exception:
+        pass
+    return {"total_mib": None, "available_mib": None}
+
 def _run(argv: list[str], timeout: float = 10.0) -> str | None:
     try:
         return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout).stdout
@@ -66,6 +102,42 @@ def gpu_used_mib(indexes: list[int] | None = None) -> int | None:
             and (not indexes or c["index"] in indexes)]
     return sum(vals) if vals else None
 
+def cpu() -> dict[str, Any]:
+    logical = os.cpu_count() or 1
+    model = sysinfo.processor() or sysinfo.machine()
+    physical: int | None = None
+    hybrid = False
+    try:
+        if sys.platform.startswith("linux"):
+            text = Path("/proc/cpuinfo").read_text()
+            m = re.search(r"model name\s*:\s*(.+)", text)
+            if m:
+                model = m.group(1).strip()
+            cores = set()
+            for block in text.split("\n\n"):
+                pid = re.search(r"physical id\s*:\s*(\d+)", block)
+                cid = re.search(r"core id\s*:\s*(\d+)", block)
+                if pid and cid:
+                    cores.add((pid.group(1), cid.group(1)))
+            physical = len(cores) or None
+            hybrid = Path("/sys/devices/cpu_core").exists() and Path("/sys/devices/cpu_atom").exists()
+        elif os.name == "nt":
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                    model = str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip() or model
+            except OSError:
+                pass
+            physical, hybrid = _windows_cores()
+        elif sys.platform == "darwin":
+            model = (_run(["sysctl", "-n", "machdep.cpu.brand_string"]) or model).strip()
+            phys = _run(["sysctl", "-n", "hw.physicalcpu"])
+            physical = int(phys) if phys and phys.strip().isdigit() else None
+            hybrid = False
+    except Exception:
+        pass
+    return {"model": model, "logical": logical, "physical": physical, "hybrid": hybrid}
+
 def _windows_cores() -> tuple[int | None, bool]:
     try:
         import ctypes
@@ -92,6 +164,30 @@ def _windows_cores() -> tuple[int | None, bool]:
         return None, False
 
 _last_cpu: tuple[float, int, int] | None = None
+
+def other_engines(own_pids: set[int] | None = None) -> list[str]:
+    own = own_pids or set()
+    found: list[str] = []
+    try:
+        if os.name == "nt":
+            text = _run(["powershell", "-NoProfile", "-Command",
+                         "Get-CimInstance Win32_Process -Filter \"Name='litor.exe'\" | "
+                         "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"], timeout=20)
+            if text and text.strip():
+                data = json.loads(text)
+                for row in data if isinstance(data, list) else [data]:
+                    if int(row.get("ProcessId", 0)) not in own and "--serve" in (row.get("CommandLine") or ""):
+                        found.append((row.get("CommandLine") or "")[:160])
+        else:
+            text = _run(["ps", "-eo", "pid=,args="]) or ""
+            for line in text.splitlines():
+                pid_s, _, args = line.strip().partition(" ")
+                if pid_s.isdigit() and int(pid_s) not in own and re.search(r"(^|/)litor(\s|$)", args.split(" --serve")[0]) \
+                        and " --serve" in args:
+                    found.append(args[:160])
+    except Exception:
+        pass
+    return found
 
 def _round_down(value: int | None, step: int) -> int | None:
     return None if value is None else value - value % step
