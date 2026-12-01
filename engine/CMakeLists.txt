@@ -65,6 +65,7 @@ set_source_files_properties(
 
 add_executable(litor-engine src/program/inkling.cpp)
 if(MSVC)
+  target_sources(litor-engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/litor-utf8.manifest)
   target_link_options(litor-engine PRIVATE "/PDBALTPATH:%_PDB%")
 endif()
 target_include_directories(litor-engine PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

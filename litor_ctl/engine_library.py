@@ -7,6 +7,8 @@ from pathlib import Path
 
 from litor_ctl import engine_component as ec, folder_use, longpath, retired, shape_engine, signing
 from litor_ctl import updater
+from litor_ctl.targets import backend_supported, host_platform
+
 QWEN = "qwen"
 FAMILIES = (QWEN,)
 TITLES = {QWEN: "Qwen and other models"}
@@ -38,11 +40,70 @@ def _version_of(folder_name: str) -> str:
 def _label(version: str, backend: str, variant: str = "") -> str:
     return version + (f" ({backend}{'-' + variant if variant else ''})" if backend else "")
 
+def _unfit(item: ec.EngineComponent, *, wanted: str | None, target: str, runtime: str | None, cuda_here: list[str], driver_here: str | None,
+           hip_here: list[str], other_makes: frozenset = frozenset()) -> tuple[str, str, list[str]] | None:
+    if item.platform != target:
+        return ("It was made for a different operating system.", "os", [])
+    ok, _why = backend_supported(item.backend, target)
+    if not ok or (wanted and item.backend != wanted and item.backend not in other_makes):
+        return ("It was made for a different kind of graphics card than this computer has.", "gpu_make", [])
+    if item.min_runtime and runtime and ec._version_key(runtime) < ec._version_key(item.min_runtime):
+        return (f"It needs Litor {item.min_runtime} or newer; this is {runtime}.", "litor", [item.min_runtime, runtime])
+    if item.cuda_archs and cuda_here and not ec.arch_covers(item.cuda_archs, cuda_here):
+        return ("It does not include support for this computer's graphics card.", "gpu_arch", [])
+    if item.hip_archs and hip_here and not set(item.hip_archs) & set(hip_here):
+        return ("It does not include support for this computer's graphics card.", "gpu_arch", [])
+    need = item.min_driver.get("nvidia")
+    if need and driver_here and ec._version_key(driver_here) < ec._version_key(need):
+        return (f"It needs NVIDIA driver {need} or newer; this computer has {driver_here}.", "driver", [need, driver_here])
+    try:
+        ec.verify(item, full=False)
+    except ec.ComponentProblem:
+        return ("Some of its files are missing or changed, so it is not safe to start.", "files", [])
+    return None
+
 def _process_uses(folder: Path) -> bool:
     try:
         return folder_use.in_use(folder)
     except Exception:
         return False
+
+def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id: str = ec.COMPONENT_ID, family: str = QWEN) -> list[dict]:
+    root = ctx.components if root is None else root
+    found, problems = ec.scan(root, component_id)
+    wanted = ctx.hardware.get("backend")
+    runtime = ctx.hardware.get("runtime") or ec.runtime_version()
+    target = ctx.hardware.get("platform") or host_platform()
+    other_makes = frozenset(m for m in (ctx.hardware.get("makes") or []) if m in updater.GPU_MAKES and m != wanted)
+    seen = {wanted, *other_makes}
+    cuda_here = ec.cuda_archs_present() if "cuda" in seen else []
+    driver_here = ec.nvidia_driver_version() if "cuda" in seen else None
+    hip_here = ec.hip_archs_present() if "hip" in seen else []
+    try:
+        active = ec.resolve(root, backend=wanted, full=False, runtime=ctx.hardware.get("runtime"), component_id=component_id).root.name
+    except ec.EngineMissing:
+        active = None
+    pin = ec.pinned_folder(root)
+    rows = []
+    for item in found:
+        why, code, args = _unfit(item, wanted=wanted, target=target, runtime=runtime, cuda_here=cuda_here, driver_here=driver_here,
+                                 hip_here=hip_here, other_makes=other_makes) or (None, None, [])
+        rows.append({"family": family, "folder": item.root.name, "version": item.version, "backend": item.backend, "platform": item.platform,
+                     "variant": item.variant, "bytes": sum(f[2] for f in item.files), "signed": bool(item.signature), "fits": why is None,
+                     "why_not": why, "why_code": code, "why_args": args, "active": item.root.name == active, "build_id": item.build_id, "path": longpath.plain(item.root),
+                     "other_card": bool(wanted and item.backend != wanted and item.backend in other_makes), "local": item.local})
+    for bad in problems:
+        folder = Path(bad["folder"])
+        rows.append({"family": family, "folder": folder.name, "version": _version_of(folder.name), "backend": "", "platform": "", "variant": "",
+                     "bytes": _walk_bytes(folder), "signed": False, "fits": False, "active": False, "build_id": "", "path": longpath.plain(folder),
+                     "why_not": "Its description is missing or damaged, so it cannot be started.", "why_code": "manifest", "why_args": [],
+                     "detail": bad["problem"]})
+    fitting = [r for r in rows if r["fits"] and not r.get("other_card")] or [r for r in rows if r["fits"]]
+    newest = max(fitting, key=lambda r: (ec._version_key(r["version"]), r["folder"]), default=None)
+    for row in rows:
+        row["newest"] = row is newest
+        row["pinned"] = row["folder"] == pin
+    return rows
 
 def _decorate(rows: list[dict], serving: bool) -> None:
     for row in rows:

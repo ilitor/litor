@@ -12,6 +12,8 @@ import tempfile
 from pathlib import Path
 
 from litor_ctl import engine_component as ec
+from litor_ctl.targets import backend_supported, host_platform
+
 ADD_TIMEOUT_S = 10.0
 LOCAL_SUFFIX = "-local"
 
@@ -101,3 +103,52 @@ def _sha256(path: Path) -> str:
             digest.update(block)
     return digest.hexdigest()
 
+def add_build(root: Path, folder: Path, *, backend: str | None = None, detected: str | None = None) -> dict:
+    folder = Path(folder).expanduser().resolve()
+    if not folder.is_dir():
+        raise AddBuildError(f"{folder} is not a folder", 2)
+    exe = _entrypoint(folder)
+    build = _build_record(folder)
+    family = (backend or backend_of(build) or "").strip().lower()
+    if not family:
+        raise AddBuildError("the build does not say which kind of graphics card it is for (no BUILD.json): add --backend cuda, hip, sycl, metal or cpu", 2)
+    target = host_platform()
+    ok, why = backend_supported(family, target)
+    if not ok:
+        raise AddBuildError(f"a {family} engine cannot run on this computer ({why})", 5)
+    if detected and family not in (detected, "cpu"):
+        raise AddBuildError(f"this is a {family} engine, and this computer's graphics card needs a {detected} engine", 5)
+    version = _version_of(exe, folder)
+    archs = archs_of(build, family)
+    if not archs and family == "cuda":
+        archs = list(ec.cuda_archs_present())
+    elif not archs and family == "hip":
+        archs = list(ec.hip_archs_present())
+    if not archs and family != "cpu":
+        raise AddBuildError("the build does not say which cards it has code for (no archs in BUILD.json), and this PC's cards could not be read", 2)
+    name = f"{version}-{target}-{family}{LOCAL_SUFFIX}"
+    engines = ec.engine_dir(Path(root))
+    final = engines / name
+    if final.exists():
+        raise AddBuildError(f"a local engine {version} is already added ({final}); remove it first with `litor components remove {name}`", 2)
+    engines.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".add-", dir=engines))
+    try:
+        entries = []
+        for src in _files(folder, exe):
+            dst = staging / src.name
+            shutil.copy2(src, dst)
+            entries.append({"path": src.name, "sha256": _sha256(dst), "bytes": dst.stat().st_size})
+        manifest = {"schema_version": 2, "id": ec.COMPONENT_ID, "name": ec.COMPONENT_ID, "version": version, "platform": target,
+                    "backend": family, "archs": archs, "min_driver": {}, "build_id": "local:" + str(build.get("source") or "unknown"),
+                    "min_runtime": None, "entrypoint": exe.name, "files": entries, "signature": None, "local": True,
+                    "notes": "built on this computer (litor components add-build); not signed by Litor"}
+        (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+        component = ec.read_manifest(staging)
+        ec.verify(component, full=True)
+        os.replace(staging, final)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    return {"folder": name, "version": version, "backend": family, "archs": manifest["archs"], "files": len(entries),
+            "bytes": sum(e["bytes"] for e in entries), "path": str(final)}

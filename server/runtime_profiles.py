@@ -76,6 +76,9 @@ PROFILES = {
 PROFILE_ORDER = ("basico", "mediano", "alto")
 CONTEXT_OPTIONS = (32768, 65536, 131072, 262144)
 PARALLEL_OPTIONS = (1, 2, 4, 8)
+DEFAULT_PARALLEL = 4
+
+
 def normalize_profile(name: str | None) -> str:
     if isinstance(name, str) and name.lower() in PROFILES:
         return name.lower()
@@ -116,6 +119,66 @@ def strip_parallel_args(args: list[str]) -> list[str]:
         out.append(args[i])
         i += 1
     return out
+
+
+def conv_cache_mib(model_bytes: int, profile: str) -> int:
+    p = PROFILES[normalize_profile(profile)]
+    try:
+        import psutil
+        total = psutil.virtual_memory().total
+    except (ImportError, OSError):
+        return 0
+    margin = 8 * GIB if p["id"] == "basico" else (6 * GIB if p["id"] == "mediano" else 4 * GIB)
+    mib = min(max(total - model_bytes - margin, 0) // 2, p["conv_cap_mib"] * MIB) // MIB
+    return int(mib) if mib >= 512 else 0
+
+
+def apply_runtime_args(
+    base_args: list[str],
+    model_path: str,
+    profile: str,
+    ctx: int,
+    model_bytes: int,
+    is_lfm2: bool = False,
+    parallel: int | None = None,
+    is_qwen35: bool = False,
+) -> list[str]:
+    p = PROFILES[normalize_profile(profile)]
+    drop_val = {
+        "-m", "--model", "--ctx", "--vram-reserve-mib", "--attn-quant",
+        "--expert-min", "--conversation-cache-mib", "--conversation-cache-slots",
+        "--batch", "--slots", "--parallel", "--spec", "--kv", "--prefill",
+    }
+    if is_qwen35:
+        drop_val.add("--embed-swap")
+    drop_flag = {"--vision", "--vram-elastic"} if (is_lfm2 or is_qwen35) else set()
+    kept: list[str] = []
+    i = 0
+    while i < len(base_args):
+        a = base_args[i]
+        if a in drop_val:
+            i += 2
+            continue
+        if a in drop_flag:
+            i += 1
+            continue
+        kept.append(a)
+        i += 1
+    args = ["-m", str(model_path), "--ctx", str(int(ctx))]
+    if is_qwen35:
+        args += ["--spec", "4", "--kv", "q8", "--prefill", "1024"]
+        args += kept
+        return args
+    if not is_lfm2:
+        args += ["--vram-reserve-mib", str(p["vram_reserve_mib"])]
+        par = normalize_parallel(parallel, is_lfm2=False)
+        if par > 1:
+            args += ["--batch", str(par)]
+    cache = conv_cache_mib(model_bytes, p["id"])
+    if cache:
+        args += ["--conversation-cache-mib", str(cache), "--conversation-cache-slots", str(p["conv_slots"])]
+    args += kept
+    return args
 
 
 def detect_parallel_from_args(args: list[str]) -> int:

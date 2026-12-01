@@ -217,6 +217,52 @@ def _licence(model) -> str:
 def _dirs(model) -> set[str]:
     return {f.repo_path.rpartition("/")[0] for q in model.quants for f in q.files}
 
+def _flash_next(setup, model) -> None:
+    template = setup.FAMILIES.get("unsloth") or {}
+    names_by_quant = {q.name: [f.name for f in q.files] for q in model.quants}
+    files = {}
+    for qname, names in names_by_quant.items():
+        tpl = _template(names)
+        if tpl is None:
+            raise _Unsupported(f"the files of {qname} are not a single file or numbered parts 00001-of-0000N")
+        files[qname] = tpl
+    pins = _check_pins(setup, model)
+    base = _pin_repo(setup, model, pins)
+    folders = {q.name: (q.files[0].repo_path.rpartition("/")[0] + "/" if q.files[0].repo_path.rpartition("/")[0] else "") for q in model.quants}
+    keys = {}
+    for q in model.quants:
+        key = q.name if q.name not in setup.MODELS and q.name not in keys.values() else f"{q.name}-{model.id}"
+        if key in setup.MODELS or key in keys.values():
+            raise _Unsupported(f"the size name {q.name} clashes with a built-in size")
+        keys[q.name] = key
+    fam = {"title": model.title, "by": model.by, "about": model.about, "hf": _ByQuant({q: base + folders[q] for q in files}),
+           "file": _ByQuant(files), "shards": 2, "tag": model.id + "-", "name": model.id, "vision": bool(model.pictures),
+           "pack_args": list(template.get("pack_args", ["--compat-bf16"])), "sha256": dict(pins), "license": _licence(model), "feed": True,
+           "drafter": model.drafter}
+    if model.mmproj is not None:
+        fam.update(mmproj_hf=base + (model.mmproj.repo_path.rpartition("/")[0] + "/" if "/" in model.mmproj.repo_path else ""),
+                   mmproj=model.mmproj.name, mmproj_sha256=(model.mmproj.size, model.mmproj.sha256))
+    else:
+        fam.update(vision=False)
+    engine = _engine_tuple(model.min_engine)
+
+    for q in model.quants:
+        gb = round(q.download_bytes / 1e9, 1)
+        entry = {"about": q.about or f"{q.name} quantization", "download_gb": gb, "ram_gb": q.ram_gb,
+                 "arena_gb": q.arena_gb or round(gb * 0.93, 1), "families": (model.id,), "shards": len(q.files),
+                 "file": files[q.name], "quant": q.name, "vision": bool(model.pictures)}
+        entry["budget"] = True
+
+        if engine:
+            entry["engine"] = engine
+        setup.MODELS[keys[q.name]] = entry
+    if model.shape:
+        fam["shape"] = model.shape
+        for key in keys.values():
+            setup.MODELS[key].pop("engine", None)
+    setup.FAMILIES[model.id] = fam
+    _mac_entries(model, keys)
+
 def _mac_entries(model, keys: dict) -> None:
     try:
         from litor_ctl import mac_fit

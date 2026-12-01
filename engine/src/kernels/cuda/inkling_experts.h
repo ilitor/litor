@@ -8,6 +8,7 @@
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
+#include "ggml-common.h"
 
 #include "inkling_conv.h"
 #include "litor/kernels/inkling.h"

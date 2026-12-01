@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "litor/kernels/inkling_base.h"
+
 namespace litor::kernels
 {
 

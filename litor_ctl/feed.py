@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass, field
 
 from litor_ctl import netpolicy, shape_engine, signing, transfer
+from litor_ctl.targets import BACKEND_MATRIX, host_platform
+
 SCHEMA_VERSION = 1
 FEED_NAME = "litor-feed.json"
 
@@ -591,6 +593,14 @@ def verify_and_parse(payload: bytes, signature_bytes: bytes, *, source: str, tru
         down.sequence, down.accepted = feed.sequence, last_sequence
         raise down
     return feed
+
+def feed_name(platform: str | None = None) -> str:
+    if platform is None:
+        try:
+            platform = host_platform()
+        except Exception:
+            platform = None
+    return AARCH64_FEED_NAME if platform == "linux-aarch64" else FEED_NAME
 
 def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=None, automatic: bool = False, **guards) -> Feed:
     if not trusted:

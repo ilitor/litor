@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from litor_ctl import acquisition, components, engine_component as ec, feed as feedmod, folder_use, longpath, preset_marks, signing, transfer
+from litor_ctl.targets import host_platform
 from litor_ctl import atomic as _atomic_mod
 
 STATE_DIR = ".updates"
@@ -250,6 +251,25 @@ def _amd_card_names() -> list[str]:
     except Exception:
         return []
 
+def detect_hardware(environ=None) -> dict:
+    environ = os.environ if environ is None else environ
+    prefer = ""
+    family, prefer = ec.split_backend(environ.get(ec.ENV_BACKEND, ""))
+    if prefer:
+
+        environ = {**environ, ec.ENV_BACKEND: family}
+    backend, how = ec.detect_backend(environ)
+    hw = {"platform": host_platform(), "backend": backend, "backend_source": how, "runtime": ec.runtime_version(),
+          "nvidia_driver": None, "cuda_archs": [], "gfx": [], "gpu_names": [], "variant_wanted": prefer,
+          "makes": sorted(ec.gpu_makes_present())}
+    if backend == "cuda":
+        hw["nvidia_driver"] = ec.nvidia_driver_version()
+        hw["cuda_archs"] = ec.cuda_archs_present()
+    elif backend == "hip":
+        hw["gfx"] = _gfx_names()
+        hw["gpu_names"] = _amd_card_names()
+    return hw
+
 def _recovered_stale(runtime, entry: dict) -> bool:
     if entry.get("state") != "stale":
         return False
@@ -366,6 +386,66 @@ def _archive_size(archive: Path, fmt: str) -> int:
     mode = {"tar.gz": "r:gz", "tar.xz": "r:xz"}[fmt]
     with tarfile.open(archive, mode) as tar:
         return sum(m.size for m in tar.getmembers() if m.isfile())
+
+def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
+    mode = {"tar.gz": "r:gz", "tar.xz": "r:xz"}.get(fmt)
+    if mode is None:
+        raise components.ComponentError(f"links are only unpacked from tar archives, not {fmt}")
+    root = destination.resolve()
+    with tarfile.open(archive, mode) as tar:
+        members = tar.getmembers()
+        for m in members:
+            components._check_member_within(destination, m.name)
+            if m.isdir() or m.isfile():
+                continue
+            if not m.issym():
+                raise components.UnsafeArchive(f"the archive contains a member that is not a file or a symbolic link ({m.name!r})")
+            link = m.linkname.replace("\\", "/")
+            if not link or link.startswith("/") or re.match(r"^[A-Za-z]:", link):
+                raise components.UnsafeArchive(f"the archive has an absolute symbolic link ({m.name!r})")
+            resolved = (destination / m.name).parent.joinpath(link).resolve()
+            if resolved != root and root not in resolved.parents:
+                raise components.UnsafeArchive(f"the symbolic link {m.name!r} leaves the package")
+        destination.mkdir(parents=True, exist_ok=True)
+        links = []
+        for m in members:
+            target = components._check_member_within(destination, m.name)
+            if m.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif m.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = tar.extractfile(m)
+                with target.open("wb") as out:
+                    shutil.copyfileobj(source, out)
+                if m.mode & 0o111:
+                    target.chmod(0o755)
+            else:
+                links.append((target, m.linkname))
+        for target, linkname in links:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(linkname, target)
+
+def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *, allow_links: bool = False) -> None:
+    try:
+        total = _archive_size(archive, fmt)
+    except (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError) as exc:
+        raise UpdateError(f"the downloaded archive cannot be read ({type(exc).__name__})", 5) from None
+    if total > installed_bytes:
+        raise UpdateError(f"the archive holds {total} bytes, the signed feed says the package is {installed_bytes}; not unpacked", 5)
+    destination = longpath.long_path(destination)
+    if destination.exists():
+        shutil.rmtree(destination, ignore_errors=True)
+    try:
+        if allow_links:
+            _extract_with_links(archive, destination, fmt)
+        else:
+            components.safe_extract(archive, destination, fmt=fmt)
+    except components.ComponentError as exc:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise UpdateError(f"the archive was refused: {exc}", 5) from None
+    except OSError as exc:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise UpdateError(f"the package could not be unpacked: {longpath.describe_oserror(exc)}", 6) from None
 
 def _free_space_check(root: Path, need: int, ctx: "Context | None" = None, sha256: str = "", component: str = "") -> None:
     root.mkdir(parents=True, exist_ok=True)
@@ -904,6 +984,26 @@ def light_test_args(args: list) -> list:
 LOW_MEMORY_MODE = "binary-low-memory"
 TABLE_OS_SHARE_GB = 4.0
 _SETUP_MODELS: list = []
+
+def _setup_models() -> dict:
+    if not _SETUP_MODELS:
+        table: dict = {}
+        try:
+            import importlib.util
+            path = Path(__file__).resolve().parents[1] / "setup.py"
+            spec = importlib.util.spec_from_file_location("litor_setup_for_update", path)
+            mod = importlib.util.module_from_spec(spec)
+            real = sys.stdout
+            sys.stdout = sys.stderr
+            try:
+                spec.loader.exec_module(mod)
+            finally:
+                sys.stdout = real
+            table = dict(getattr(mod, "MODELS", {}) or {})
+        except (Exception, SystemExit):
+            table = {}
+        _SETUP_MODELS.append(table)
+    return _SETUP_MODELS[0]
 
 TEST_HEADROOM_GB = 4.0
 ENGINE_BASE_GB = 5.3

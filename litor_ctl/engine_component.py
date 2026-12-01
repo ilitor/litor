@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from litor_ctl import acquisition, longpath
+from litor_ctl.targets import BACKEND_MATRIX, backend_supported, host_platform
+
 SCHEMA_VERSION = 2
 READABLE_SCHEMAS = (1, 2)
 MANIFEST = "engine-component.json"
@@ -408,6 +410,51 @@ def save_backend(value, environ=None) -> Path | None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=1), encoding="utf-8")
     return path
+
+def detect_backend(environ=None) -> tuple[str | None, str]:
+    environ = os.environ if environ is None else environ
+    forced = split_backend(environ.get(ENV_BACKEND, ""))[0]
+    if forced:
+        if forced not in BACKEND_MATRIX:
+            raise ComponentProblem(f"{ENV_BACKEND}={forced!r} is not one of {', '.join(sorted(BACKEND_MATRIX))}")
+        return forced, "environment"
+    chosen = saved_backend(environ)
+    if chosen:
+        return chosen, "saved choice"
+    if host_platform().startswith("macos"):
+        return "metal", "platform"
+
+    adapters = windows_display_adapters() if host_platform().startswith("windows") else []
+    present = adapter_makes(adapters)
+    if present:
+        return _first_make(present), "display adapters"
+    probes = (("cuda", ("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")),
+              ("hip", ("rocminfo",) if os.name != "nt" else ("hipInfo",)),
+              ("sycl", ("sycl-ls",)))
+    vendor_of = {"cuda": "10de", "hip": "1002", "sycl": "8086"}
+
+    vendors_here = {a.get("vendor") for a in adapters} & set(vendor_of.values())
+    for backend, command in probes:
+        if vendors_here and vendor_of[backend] not in vendors_here:
+            continue
+        tool = nvidia_smi_path() if command[0] == "nvidia-smi" else shutil.which(command[0])
+        if not tool:
+            continue
+        try:
+            done = subprocess.run([tool, *command[1:]], capture_output=True, timeout=8, text=True, errors="replace",
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode == 0 and (done.stdout or "").strip():
+            if backend == "hip" and "gfx" not in done.stdout:
+                continue
+            if backend == "sycl" and "level_zero" not in done.stdout.lower() and "gpu" not in done.stdout.lower():
+                continue
+            return backend, command[0]
+    found = _drm_vendor_backend() if os.name != "nt" else _windows_vendor_backend()
+    if found:
+        return found, "sysfs pci vendor" if os.name != "nt" else "display adapters"
+    return None, "no GPU tool answered"
 
 def _first_make(makes) -> str:
     return next(m for m in ("cuda", "hip", "sycl") if m in makes)
@@ -824,6 +871,98 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
     make = MAKE_NAMES.get(here, here)
     return f"This Litor is for {built_for} cards. Your PC has an {make} card: download the {make} version from {RELEASES_URL}"
 
+def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
+            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID) -> EngineComponent:
+    base = root or components_dir()
+    target = target or host_platform()
+    found, problems = scan(base, component_id)
+    if not found and not problems:
+        raise EngineMissing("the component folder holds no engine package", base)
+    wanted = split_backend(backend)[0] or None if backend else backend
+    how = "requested"
+    if wanted is None:
+        wanted, how = detect_backend()
+    if wanted is None:
+
+        wanted = "cpu"
+    usable, reasons, broken = [], [], []
+    compatible, driver_blocked, arch_blocked = 0, [], []
+    archs_here = cuda_archs_present() if wanted == "cuda" else []
+    driver_here = nvidia_driver_version() if wanted == "cuda" else None
+    hip_here = hip_archs_present() if wanted == "hip" else []
+    have_runtime = runtime if runtime is not None else runtime_version()
+    for item in found:
+        label = f"{item.version} {item.platform}-{item.backend}"
+        if item.platform != target:
+            reasons.append(f"{label} is for {item.platform}, this PC is {target}")
+            continue
+        ok, why = backend_supported(item.backend, target)
+        if not ok:
+            reasons.append(f"{label}: {why}")
+            continue
+        if item.backend != wanted:
+            reasons.append(f"{label} is a {item.backend} engine, this PC needs {wanted} ({how})")
+            continue
+        compatible += 1
+        if item.min_runtime and have_runtime and _version_key(have_runtime) < _version_key(item.min_runtime):
+            reasons.append(f"{label} needs control {item.min_runtime} or newer, this is {have_runtime}")
+            continue
+        if item.cuda_archs and archs_here and not arch_covers(item.cuda_archs, archs_here):
+            reasons.append(f"{label} has code for {', '.join(item.cuda_archs)}, this PC's GPU is "
+                           f"{', '.join(archs_here)}")
+            continue
+        if item.hip_archs and hip_here and not set(item.hip_archs) & set(hip_here):
+            reasons.append(f"{label} has code for {', '.join(item.hip_archs)}, this PC's GPU is "
+                           f"{', '.join(hip_here)}")
+            arch_blocked.append(item)
+            continue
+        need = item.min_driver.get("nvidia")
+        if need and driver_here and _version_key(driver_here) < _version_key(need):
+            reasons.append(f"{label} needs NVIDIA driver {need} or newer, this PC has {driver_here}")
+            driver_blocked.append(need)
+            continue
+        try:
+            verify_signature(item)
+            verify(item, full=full)
+        except ComponentProblem as exc:
+            reasons.append(f"{label}: {exc}")
+            broken.append(f"{label}: {exc}")
+            continue
+        usable.append(item)
+    if not usable:
+        everything = reasons + [p["folder"] + ": " + p["problem"] for p in problems]
+        if broken and len(broken) == len(reasons):
+            raise EngineIntegrityError("; ".join(broken), base, problems=problems)
+        plain = None
+        if arch_blocked and len(arch_blocked) == compatible and not broken:
+            plain = arch_notice(tuple(sorted({a for item in arch_blocked for a in item.hip_archs})), hip_here)
+        if plain is None and not compatible and not broken and wanted in MAKE_NAMES:
+            here_target = [item for item in found if item.platform == target]
+            other = [item for item in here_target if item.backend in MAKE_NAMES and item.backend != wanted]
+            if other and len(other) == len(here_target):
+                top = max(other, key=lambda item: _version_key(item.version))
+                plain = wrong_make_notice(top.backend, top.archs, wanted)
+        missing = EngineMissing("; ".join(everything) or "nothing matched", base, problems=problems, notice=plain)
+        if driver_blocked and len(driver_blocked) == compatible and not broken:
+
+            missing.driver_notice = driver_notice(driver_here, min(driver_blocked, key=_version_key))
+        raise missing
+    pin = pinned_folder(base)
+    if pin:
+        for item in usable:
+            if item.root.name == pin:
+                return item
+
+    chosen_only = [item for item in usable if item.local]
+    usable = [item for item in usable if not item.local]
+    if not usable:
+        names = ", ".join(item.root.name for item in chosen_only)
+        raise EngineMissing(f"the only engine for this PC is a local build you haven't chosen ({names}): `litor components use {chosen_only[0].root.name}` uses it",
+                            base, problems=problems)
+
+    return max(usable, key=lambda item: (_version_key(item.version), _version_key(item.min_driver.get("nvidia", "0")),
+                                         hip_preference(item.hip_archs), arch_native(item.cuda_archs, archs_here)))
+
 REFERENCE_PREFIX = "component:"
 
 def is_reference(value: object) -> bool:
@@ -847,3 +986,31 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
             raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title")) from None
     return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full).exe)
 
+def status(root: Path | None = None, *, backend: str | None = None, full: bool = False) -> dict:
+    base = root or components_dir()
+    found, problems = scan(base)
+    backend = split_backend(backend)[0] or None if backend else backend
+    try:
+        detected, how = detect_backend()
+    except ComponentProblem as exc:
+        detected, how = None, str(exc)
+    report = {"schema_version": 1, "components_dir": str(base), "platform": host_platform(),
+              "backend": backend or detected, "backend_source": "requested" if backend else how,
+              "installed": [item.to_dict() for item in found], "problems": problems,
+              "engine": None, "usable": False, "notice": None, "acquires": False,
+              "pinned": pinned_folder(base), "previous": previous_folder(base), "update_notice": cached_notice(base),
+              "update_available": cached_offers(base)}
+    try:
+        chosen = resolve(base, backend=backend, full=full)
+        report["engine"] = chosen.to_dict()
+        report["usable"] = True
+    except EngineMissing as exc:
+        report["notice"] = getattr(exc, "driver_notice", None) or getattr(exc, "plain_notice", None) or str(exc)
+    try:
+        from litor_ctl import shape_engine
+        shapes = shape_engine.status(root)
+        if shapes:
+            report["shapes"] = shapes
+    except Exception:
+        pass
+    return report

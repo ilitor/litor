@@ -597,6 +597,1930 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
     elif choice is False:
         env.pop("LITOR_BATCH_TELEMETRY", None)
 
+class LitorEngine:
+    silence_s = ENGINE_SILENCE_S
+    silent_note = None
+    gpu_busy = None
+    last_err = None
+    batch = 0
+    _ctl_mode = _RequestOwned()
+    _ctl_result = _RequestOwned()
+    _yielded = _RequestOwned()
+    _last_done = _RequestOwned()
+    _ctl_erred = _RequestOwned(False)
+    _ctl_held = _RequestOwned(False)
+    CONTROL_WAIT_S = 300.0
+    DRAIN_TIMEOUT_S = 300.0
+    QUARANTINE_S = 600.0
+
+    @property
+    def last(self):
+        if self.batch:
+            tl = self.__dict__.setdefault("_tl", threading.local())
+            if not hasattr(tl, "last"):
+                tl.last = {}
+            return tl.last
+        return self.__dict__.get("_last", {})
+
+    @last.setter
+    def last(self, value):
+        self.__dict__["_last"] = value
+        if self.batch:
+            tl = self.__dict__.setdefault("_tl", threading.local())
+            tl.last = value
+
+    def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
+                 env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
+                 retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None):
+
+        self.spawn = (exe, list(args), cwd, log, env, False, cpus)
+
+        self.split_engine = os.path.basename(str(exe)).startswith("litor-split")
+        self.session_save_reclaim = '--session-save-reclaim' in args
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
+        self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
+        self.log_path = log
+        self.proc, self.pump, self.log = None, None, None
+        self.ended, self.unloaded = True, True
+        self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
+        self.can_stop = False
+        self.can_hold = False
+        self.can_hold_batch = False
+        self.last = {}
+        self.info = {}
+        self.terminal_stages: list[dict] = []
+        self.terminal_batch_sample: dict | None = None
+        self.terminal_stage_sample: dict | None = None
+        self.prefill_tok_s_mean = None
+        self.progress = None
+        self.progress_ms = 0
+        self.reused = 0
+        self.silent_note = None
+        self.last_err = None
+        try:
+            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
+        except (OSError, ValueError):
+            self.info["version"] = None
+        if lazy:
+            return
+        self.unloaded = False
+        self.log = appendlog.open_append(log) if log else subprocess.DEVNULL
+        loading = threading.Event()
+        log_start = os.path.getsize(log) if log else 0
+        self.log_start = log_start
+        if log:
+            threading.Thread(target=narrate_start, args=(log, os.path.getsize(log), args, loading),
+                             daemon=True).start()
+
+            if os.environ.get("LITOR_REQUEST_LINES") and os.path.abspath(log) not in _echoing:
+                _echoing.add(os.path.abspath(log))
+                threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
+        if log:
+            try:
+                self.log.write(f"[litor] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
+                               f"{' '.join(args)}\n")
+                self.log.flush()
+            except OSError:
+                pass
+        self.max_context = 0
+        pin = {}
+        if cpus and hasattr(os, "sched_setaffinity"):
+            pin["preexec_fn"] = lambda: os.sched_setaffinity(0, cpus)
+        nice = engine_nice(env)
+        if nice:
+            say_nice = pin.get("preexec_fn")
+            pin["preexec_fn"] = lambda: (say_nice() if say_nice else None, os.nice(nice))[0]
+            print(f"[litor] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
+                  "LITOR_ENGINE_NICE=0 turns it off)", flush=True)
+        end_leftover_engines(exe)
+        oomd_pacer.make_room(args)
+        spawned_at = time.monotonic()
+        try:
+            self.proc = popen("the Litor engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
+                              bufsize=1, env=env, **pin)
+        except OSError:
+            loading.set()
+            if log:
+                self.log.close()
+            raise
+        proc = self.proc
+        oomd_pacer.start(proc, loading, args=args)
+
+        ready_q: queue.Queue = queue.Queue()
+        threading.Thread(target=self._ready_pump, args=(self.proc, ready_q), daemon=True).start()
+        ready_deadline = None if ENGINE_READY_S is None else time.monotonic() + ENGINE_READY_S
+        timed_out = False
+        while True:
+            left = None if ready_deadline is None else ready_deadline - time.monotonic()
+            if left is not None and left <= 0:
+                timed_out = True
+                break
+            try:
+                line = ready_q.get(timeout=left)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            if line.startswith("INFO "):
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+            if line.startswith("READY"):
+                f = line.split()
+                self.max_context = int(f[1])
+                self.can_stop = "stop" in f[2:]
+                self.can_hold = "hold" in f[2:]
+                self.can_hold_batch = "holdb" in f[2:]
+                break
+        loading.set()
+        if self.max_context <= 0:
+            if timed_out:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+                proc.stdin.close()
+                proc.stdout.close()
+                if log:
+                    self.log.close()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if not timed_out and _attempt < START_RETRIES and \
+                    transient_start_failure(log, log_start, time.monotonic() - spawned_at, proc.returncode):
+                wait_s = 2.0 * (2 ** _attempt)
+                exit_words = engine_exit_words(proc.returncode)
+                if start_log_marks(log, log_start):
+                    print(f"[litor] the engine stopped while the GPU runtime was starting (most often right after "
+                          f"another engine exited, whose GPU queues were still being released"
+                          f"{'; ' + exit_words if exit_words else ''}): starting it again in {wait_s:.0f} s "
+                          f"(try {_attempt + 2} of {START_RETRIES + 1})", flush=True)
+                else:
+                    print(f"[litor] the engine exited before it wrote anything to its log"
+                          f"{' (' + exit_words + ')' if exit_words else ''}; it may be a GPU runtime that was not "
+                          f"ready yet: starting it again in {wait_s:.0f} s (try {_attempt + 2} of {START_RETRIES + 1})",
+                          flush=True)
+                time.sleep(wait_s)
+                LitorEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1, retry_args, retry_vram_args)
+                return
+            short_reason = None if timed_out else vram_fit.engine_stop_reason(start_log_text(log, log_start).splitlines())
+            if short_reason and retry_vram_args and retry_vram_args != list(args):
+
+                print(f"[litor] {drafting.line('off', drafting.SHORT_OF_VRAM)}: starting again without a drafter ({short_reason})", flush=True)
+                try:
+                    with open(log, "a", encoding="utf-8") as handle:
+                        handle.write(f"[litor] {time.strftime('%Y-%m-%d %H:%M:%S')} the engine ended before it was ready because a card was short of memory "
+                                     f"(exit code {proc.returncode}); starting it again without a drafter\n")
+                except (OSError, TypeError):
+                    pass
+                drafting.remember_note(drafting.SHORT_OF_VRAM)
+                LitorEngine.__init__(self, exe, retry_vram_args, cwd, log, env, lazy, cpus, 0, None, None)
+                return
+            if not timed_out and not short_reason and retry_args and retry_args != list(args):
+
+                print(f"[litor] {drafting.line('mtp', drafting.DIDNT_START)}: starting again with the MTP", flush=True)
+                try:
+                    with open(log, "a", encoding="utf-8") as handle:
+                        handle.write(f"[litor] {time.strftime('%Y-%m-%d %H:%M:%S')} the engine ended before it was ready with the DFlash2 drafter "
+                                     f"(exit code {proc.returncode}); starting it again with the MTP\n")
+                except (OSError, TypeError):
+                    pass
+                drafting.remember_note(drafting.DIDNT_START)
+                LitorEngine.__init__(self, exe, retry_args, cwd, log, env, lazy, cpus, 0, None, None)
+                return
+            why = (f"the engine did not report READY within {ENGINE_READY_S:.0f} s" if timed_out else
+                   "the engine exited before it was ready")
+
+            note = "" if timed_out else start_exit_note(proc.returncode, exe)
+            tail = start_log_tail(log, log_start)
+            lines = [x for x in tail.split("\n")[2:] if x.strip()]
+            if tail and lines and all(x.strip().startswith("[litor]") for x in lines):
+                tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
+            raise EngineDied(why + (f" (see {log})" if log else "") + note +
+                             start_failure_hint(log, log_start) + tail)
+        self.known_ctx = self.max_context
+
+        if self.info.get("engine"):
+            self.info["version"] = str(self.info["engine"])
+        self.terminal_stages = read_engine_stage_log(log, log_start) if log else []
+        self.info.pop("commit_warning", None)
+        try:
+            warned = commit_limit.commit_warning(start_log_text(log, log_start)) if log else None
+            if warned:
+                self.info["commit_warning"] = warned
+        except Exception:
+            pass
+        try:
+            self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
+        except Exception:
+            pass
+        self.ended = False
+        self.closing = False
+
+        self.gen = self.__dict__.get("gen", 0) + 1
+
+        self.lines: queue.Queue = queue.Queue()
+
+        asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
+        self.batch = int(self.info.get("batch_slots") or 0)
+        if asked and self.batch != asked:
+            print(f"[litor] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
+                  "(its log says why)", flush=True)
+        _bg = args[args.index("--batch-groups") + 1] if "--batch-groups" in args else "default"
+
+        groups = int(self.info.get("batch_groups") or 1) if _bg in ("auto", "default") else int(_bg)
+        groups = groups if self.batch and groups > 0 and self.batch % groups == 0 else 1
+        gs = self.batch // groups if self.batch else 0
+
+        self.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
+        self.slot_group = [b // gs if gs else 0 for b in range(self.batch)]
+        self.slot_groups = groups
+
+        groups_run = int(self.info.get("batch_groups") or groups)
+        self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
+        self.slot_q = [queue.Queue() for _ in range(self.batch)]
+        self.slot_busy = [False] * self.batch
+
+        self.slot_claims: set[int] = set()
+        self.slot_releasing: set[int] = set()
+        self._orphan_seen: dict[int, float] = {}
+
+        self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        self.slot_used = [0.0] * self.batch
+        self.slot_live: list[dict | None] = [None] * self.batch
+
+        if "slot_cv" not in self.__dict__:
+            self.slot_cv = threading.Condition()
+            self.waiting = 0
+            self.admitting = 0
+            self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
+            self.wait_lens: list[list[int]] = []
+            self.arrivals = collections.deque(maxlen=64)
+            self.ctl_epoch = 0
+            self.ctl = threading.Lock()
+        self._ctl_erred = False
+        self._yielded = None
+        self.wlock = threading.Lock()
+        self.pump = threading.Thread(target=self._pump, daemon=True)
+        self.pump.start()
+
+    def _pump(self):
+        proc, lines = self.proc, self.lines
+        slot_q = self.slot_q
+        slot_busy = self.slot_busy
+        log = getattr(self, "log", None)
+        line = None
+        for line in proc.stdout:
+
+            if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
+                try:
+                    log.write(f"[litor] {time.strftime('%Y-%m-%d %H:%M:%S')} native {line.rstrip()}\n")
+                    log.flush()
+                except (OSError, ValueError):
+                    pass
+
+            if line.startswith(FATAL_PREFIXES):
+
+                if self.proc is proc:
+                    self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
+                    self.ended = True
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                break
+            if line.startswith("BSTAT"):
+                sample = parse_batch_window_sample(line)
+                if sample is not None and self.proc is proc:
+                    self.terminal_batch_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith("PSTAT"):
+                sample = parse_stage_in_flight_sample(line)
+                if sample is not None and self.proc is proc:
+                    self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith(("BT ", "BDONE ")) and slot_q:
+                try:
+                    b = int(line.split()[1])
+                    if 0 <= b < len(slot_q) and not slot_busy[b]:
+
+                        self.stale_frames = getattr(self, "stale_frames", 0) + 1
+                        btrace("stale frame dropped", line.strip()[:60])
+                        continue
+                    slot_q[b].put(line)
+                    continue
+                except (IndexError, ValueError):
+                    pass
+            lines.put(line)
+        if self.proc is proc:
+            self.ended = True
+            if line and line.startswith("ERR"):
+                self.last_err = line[4:].strip()
+        lines.put(None)
+        for q in slot_q:
+            q.put(None)
+
+    def death_note(self) -> str:
+        if getattr(self, "silent_note", None):
+            return self.silent_note
+        tail = wide = ""
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 262144))
+                wide = f.read().decode("utf-8", "replace")
+            tail = wide[-4096:]
+        except (OSError, TypeError):
+            pass
+
+        for line in reversed(wide.splitlines()):
+            if "issue #29" in line:
+                return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
+                        "line: " + line.strip() + " - please report it at github.com/Niko1221/Litor/issues.")
+        if (self.last_err or "").startswith("fatal GPU error"):
+            return ("The graphics card reported a fatal error (" + self.last_err[len("fatal GPU error:"):].strip()[:160] + "), so the engine "
+                    "ended. The next request starts it again. If this repeats, please report it at github.com/Niko1221/Litor/issues "
+                    "with the log.")
+        proc = self.proc
+        rc = proc.poll() if proc is not None else None
+        if rc is not None and rc >= 0 and self.last_err:
+            return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
+                    "github.com/Niko1221/Litor/issues with the log.")
+        last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("litor", "ERR"))), "")
+        if rc is not None and rc >= 0 and last:
+            return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
+                    "report it at github.com/Niko1221/Litor/issues with the log.")
+        card = next((x.strip() for x in reversed(tail.splitlines())
+                     if re.search(r"out of memory", x, re.I) and re.search(r"cuda|hip|vram|gpu|graphics", x, re.I)), "")
+        if card and rc != -9:
+            return ("The engine stopped because the graphics card ran out of memory (its log says: " + card[:200] + "). Close other programs "
+                    "that use the graphics card and try again. If it keeps happening, keep more graphics memory free: "
+                    "litor launch --set vram-reserve-mib=2048.")
+        rt_note = rttime_limit_note() if rc == -9 else ""
+        if rt_note:
+            return ("The engine was ended by signal 9. " + rt_note + " If dmesg (sudo dmesg | grep -i -E 'killed "
+                    "process|out of memory') shows an out-of-memory kill instead, close other programs or use a smaller "
+                    "model (Q2_0 / IQ2_XS).")
+        return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
+                "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
+                "smaller model (Q2_0 / IQ2_XS).")
+
+    def alive(self) -> bool:
+        proc = self.proc
+        return proc is not None and not getattr(self, "ended", False) and proc.poll() is None
+
+    def exit_code(self):
+        if self.proc is None:
+            return None
+        try:
+            return self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def unload(self):
+        self.close()
+        self.unloaded = True
+
+    RESTART_RETRY_S = 15.0
+
+    @staticmethod
+    def _ready_pump(proc, out: queue.Queue) -> None:
+        done = False
+        try:
+            for line in proc.stdout:
+                out.put(line)
+                if line.startswith("READY"):
+                    done = True
+                    return
+        except (OSError, ValueError):
+            pass
+        finally:
+            if not done:
+                out.put(None)
+
+    def restart(self, tries: int = 3):
+        info = dict(self.info)
+        self.starting = True
+        try:
+            self.close()
+            for i in range(tries):
+
+                self.ended = True
+                try:
+                    self.__init__(*self.spawn)
+                    break
+                except RuntimeError:
+                    try:
+                        self.proc.wait(timeout=60)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+                    if i == tries - 1:
+                        raise
+                    print(f"[litor] the engine did not start (try {i + 1} of {tries}); again in "
+                          f"{self.RESTART_RETRY_S:g} s", flush=True)
+                    time.sleep(self.RESTART_RETRY_S)
+        finally:
+            self.starting = False
+
+            if "slot_cv" in self.__dict__:
+                with self.slot_cv:
+                    self.slot_cv.notify_all()
+        self.info = {**info, **self.info}
+
+    def _parse_done(self, line):
+        f = line.split()
+        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+                     "decode_ms": float(f[4]), "finish": f[5]}
+        if len(f) >= 9:
+            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+        if len(f) >= 11:
+            self.last.update(hits=int(f[9]), lookups=int(f[10]))
+        if len(f) >= 14:
+            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
+        if len(f) >= 15:
+            self.last.update(prompt_read=int(f[14]))
+        if len(f) >= 16:
+            self.last.update(offloaded=int(f[15]))
+        for tok in f[16:]:
+            key, eq, value = tok.partition("=")
+            if eq and key in ("chunk", "experts_streamed"):
+                try:
+                    self.last[key] = int(value)
+                except ValueError:
+                    pass
+
+    @contextlib.contextmanager
+    def _exclusive_control(self):
+        ctl = self.__dict__.get("ctl")
+        if not self.batch or ctl is None or self._ctl_held:
+            yield
+            return
+        if not ctl.acquire(timeout=self.CONTROL_WAIT_S):
+            raise ValueError("a request is still running; try again when it has finished")
+        try:
+            yield
+        finally:
+            ctl.release()
+
+    def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
+        with self._exclusive_control():
+            return self._vram(reserve_mib, timeout)
+
+    def swap(self, path: str, timeout: float = 60.0) -> int:
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        self.proc.stdin.write(f"SWAP {path}\n")
+        self.proc.stdin.flush()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                break
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused the SWAP command")
+            if line.startswith("SWAP rows="):
+                return int(line.split("=", 1)[1])
+        raise EngineDied("the engine did not answer the SWAP command")
+
+    def _vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        self.proc.stdin.write("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}") + "\n")
+        self.proc.stdin.flush()
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer the VRAM command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused the VRAM command")
+            if line.startswith("VRAM "):
+                out = {}
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    out[k] = int(v) if v.lstrip("-").isdigit() else v
+                self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
+                self.info["vram"] = out
+                return out
+            if time.time() > deadline:
+                raise EngineDied("the engine did not answer the VRAM command")
+
+    def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
+        if self.split_engine or prompt_len <= orig_len:
+            return ""
+        return f" pen_from={orig_len - 1}"
+
+    @staticmethod
+    def sampling_keys(sampling: dict) -> str:
+        keys = ""
+        t = sampling.get("temperature")
+        if isinstance(t, (int, float)) and float(t) > 0.0:
+            keys += f" temperature={float(t)!r}"
+        tp = sampling.get("top_p")
+        if isinstance(tp, (int, float)) and float(tp) < 1.0:
+            keys += f" top_p={float(tp)!r}"
+        tk = sampling.get("top_k")
+        if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
+
+            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+        mp = sampling.get("min_p")
+        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+            keys += f" min_p={float(mp)!r}"
+        rp = sampling.get("repetition_penalty")
+        rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
+        pf = sampling.get("frequency_penalty")
+        pf_on = isinstance(pf, (int, float)) and float(pf) != 0.0
+        pp = sampling.get("presence_penalty")
+        pp_on = isinstance(pp, (int, float)) and float(pp) != 0.0
+        if rp_on:
+            keys += f" penalty_repeat={float(rp)!r}"
+        if pf_on:
+            keys += f" penalty_freq={float(pf)!r}"
+        if pp_on:
+            keys += f" penalty_present={float(pp)!r}"
+        if rp_on or pf_on or pp_on:
+
+            pln = sampling.get("penalty_last_n")
+            if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
+                keys += f" penalty_last_n={pln}"
+            else:
+                keys += " penalty_last_n=64"
+        seed = sampling.get("seed")
+        if isinstance(seed, int) and seed > 0:
+            keys += f" seed={seed}"
+
+        tune = sampling.get("litor_tune")
+        if isinstance(tune, dict):
+            for k in ("pcie_frac", "spec_min_p"):
+                v = tune.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
+                    keys += f" {k}={float(v)!r}"
+
+            v = tune.get("prefill_pipe")
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 262144.0:
+                keys += f" pipe={float(v)!r}"
+
+            ac = tune.get("aux_cpus")
+            if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
+                keys += f" aux_cpus={int(ac)}"
+
+        hold = sampling.get(HOLD_KEY)
+        if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
+                and hold[0] > 0 and hold[1] >= 0):
+            keys += f" hold={hold[0]}:{hold[1]}"
+
+        if sampling.get("litor_checkpoint") is False:
+            keys += " ckpt=0"
+
+        ik = sampling.get("litor_img_keys")
+        if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
+                                               for k in ik):
+            keys += " img_keys=" + ",".join(ik)
+
+        prefix = sampling.get("litor_prefix")
+        if isinstance(prefix, dict):
+            pn = prefix.get("tokens")
+            if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
+                keys += f" pin={pn}"
+
+        k = top_logprobs(sampling)
+        if k is not None:
+            keys += f" logprobs={k}"
+            ids = allowed_ids(sampling)
+            if ids:
+
+                keys += " allowed=" + ",".join(str(i) for i in ids)
+        return keys + LitorEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+
+    @staticmethod
+    def projection_key(sampling: dict) -> str:
+        on = sampling.get("experimental_speed_projection")
+        return f" cvec={int(on)}" if isinstance(on, bool) else ""
+
+    def _send(self, text: str):
+        btrace("send>", text[:60])
+        try:
+            with self.wlock:
+                self.proc.stdin.write(text + "\n")
+                self.proc.stdin.flush()
+        except (OSError, AttributeError, ValueError):
+
+            if getattr(self, "closing", False):
+                raise EngineClosing("this instance is draining; retry against the next instance") from None
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+
+    def _send_for(self, born: int, text: str):
+        if self.gen != born:
+            raise EngineDied("the engine restarted while this request was running; it was not completed")
+        self._send(text)
+
+    def _quarantine_control(self, until: str, born: int, lines_q, slot, holding: bool) -> None:
+        if slot is not None:
+            with self.slot_cv:
+                self.slot_releasing.add(slot)
+                self.slot_claims.discard(slot)
+
+        def run():
+            try:
+                line = self._drain_control(until, timeout=self.QUARANTINE_S, born=born, lines_q=lines_q)
+                if line is None:
+                    self._end_out_of_step(born, "the engine did not end an interrupted request (STOP) in time")
+                cont = bool(until == "BADM" and line and line.startswith("BADM ") and line.split()[2:3] == ["1"])
+                if slot is not None and self.gen == born:
+                    if cont and self.alive():
+                        self._release_slot_when_done(slot, None, born)
+                    else:
+                        with self.slot_cv:
+                            self.slot_busy[slot] = False
+                            self.slot_releasing.discard(slot)
+                            self.slot_cv.notify_all()
+            finally:
+                if holding:
+                    self.ctl.release()
+                with self.slot_cv:
+                    self.slot_cv.notify_all()
+        threading.Thread(target=run, daemon=True).start()
+
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
+        stopped = False
+        beat = time.monotonic()
+        held = NO_LINE
+        lines_q = self.lines if lines_q is None else lines_q
+
+        def send_stop():
+            if lines_q is self.lines:
+                self._send("STOP")
+        while True:
+            if held is not NO_LINE:
+                line, held = held, NO_LINE
+            else:
+                try:
+
+                    line = lines_q.get(timeout=0.5)
+                except queue.Empty:
+                    if cancel.is_set() and not stopped:
+                        send_stop()
+                        stopped = True
+                    if on_quiet is not None:
+                        on_quiet()
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+            beat = time.monotonic()
+            if line is None:
+                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+            if not line.startswith(("PP ", "INFO")):
+                btrace("ctl<", self._ctl_mode, line.strip()[:60])
+            if line.startswith("T "):
+                t = int(line[2:])
+                if want_lp:
+
+                    try:
+                        held = lines_q.get(timeout=0.5)
+                    except queue.Empty:
+                        held = NO_LINE
+                    if isinstance(held, str) and held.startswith("LP "):
+                        own = getattr(cancel, "_litor_lp_lines", None)
+                        if own is not None:
+                            own.append((t, held))
+                        held = NO_LINE
+                on_token(t)
+                if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
+                    send_stop()
+                    stopped = True
+                yield False
+            elif line.startswith("PP "):
+                f = line.split()
+                if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                    self.progress = (int(f[1]), int(f[2]))
+                    self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                    self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                if not stopped and cancel.is_set():
+
+                    send_stop()
+                    stopped = True
+                yield None
+            elif line.startswith("RESUME "):
+                try:
+                    self.reused = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
+            elif line.startswith("DONE"):
+                self._parse_done(line)
+                self._last_done = line
+            elif line.startswith("BADM "):
+                f = line.split()
+                self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1")
+                return
+            elif line.startswith("BCOK "):
+                pass
+            elif line.startswith("YIELDED "):
+                f = line.split()
+                if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
+                    self._yielded = (int(f[1]), int(f[2]))
+            elif line.startswith("ERR"):
+                self._ctl_erred = True
+                self._raise_if_fatal_gpu(line)
+                raise ValueError(line[4:].strip())
+            if line.startswith("DONE") and self._ctl_mode == "solo":
+                self._ctl_result = ("done", None)
+                return
+
+    def _raise_if_closed_under(self, finish: str | None, cancel: threading.Event) -> None:
+        if finish == "cancel" and getattr(self, "closing", False) and not cancel.is_set():
+            raise EngineClosing("this instance is draining; retry against the next instance")
+
+    def _done_finish(self) -> str | None:
+        f = (getattr(self, "_last_done", None) or "").split()
+        return f[5] if len(f) > 5 else None
+
+    def _drain_control(self, until: str, timeout: float | None = None, born: int | None = None, lines_q=None):
+        wait_s = self.DRAIN_TIMEOUT_S if timeout is None else timeout
+        end = time.monotonic() + wait_s
+        lines_q = self.lines if lines_q is None else lines_q
+        while time.monotonic() < end:
+            if born is not None and (self.gen != born or not self.alive()):
+                return None
+            try:
+                line = lines_q.get(timeout=max(0.1, min(1.0, end - time.monotonic())))
+            except queue.Empty:
+                continue
+            if line is None:
+                return None
+            end = time.monotonic() + wait_s
+            if line.startswith("DONE"):
+                self._parse_done(line)
+            if line.startswith(until) or line.startswith("ERR"):
+                return line
+        return None
+
+    def _apply_bdone(self, f: list[str]) -> None:
+        if len(f) >= 5 and isinstance(self.last, dict):
+            admission_ms = self.last.get("decode_ms")
+            self.last = {**self.last, "finish": f[3],
+                         "decode_ms": admission_ms + float(f[4]) if admission_ms is not None else None,
+                         "generated": int(f[2]) if f[2].isdigit() else None}
+            for tok in f[5:]:
+                key, eq, value = tok.partition("=")
+                if eq and key == "read":
+                    try:
+                        self.last["prompt_ms"] = (self.last.get("prompt_ms") or 0.0) + float(value)
+                    except ValueError:
+                        pass
+                elif eq and key == "drafts":
+                    offered, colon, accepted = value.partition(":")
+                    if colon and offered.isdigit() and accepted.isdigit():
+                        self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
+                        self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
+
+    def _raise_if_fatal_gpu(self, line: str) -> None:
+        text = line[4:].strip()
+        if not text.startswith("fatal GPU error"):
+            return
+        self.last_err = text
+        self.ended = True
+        raise EngineDied("the GPU reported a fatal error and the engine ended: " + text[len("fatal GPU error:"):].strip()[:200])
+
+    def _bdone_after_eos(self, slot: int, wait_s: float = 2.0, q=None):
+        if q is None and slot >= len(self.slot_q):
+            return None
+        q = self.slot_q[slot] if q is None else q
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end:
+            try:
+                line = q.get(timeout=max(0.05, end - time.monotonic()))
+            except queue.Empty:
+                return None
+            if line is None:
+                return None
+            if line.startswith("BDONE "):
+                return line
+        return None
+
+    def _end_out_of_step(self, born: int, what: str) -> None:
+        if self.gen == born and self.alive():
+            self._silent(what)
+
+    def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None):
+        if slot >= len(self.slot_q):
+            return
+        if born is not None and self.gen != born:
+            return
+        born = self.gen if born is None else born
+        try:
+            self._send(f"BSTOP {slot}")
+        except EngineDied:
+            pass
+        q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held
+        releasing, claims = self.slot_releasing, self.slot_claims
+        if self.gen != born:
+            return
+        with self.slot_cv:
+
+            releasing.add(slot)
+            claims.discard(slot)
+
+        def wait():
+            end = time.monotonic() + self.QUARANTINE_S
+            tail = list(stream or [])
+            confirmed = False
+            while time.monotonic() < end:
+                try:
+                    line = q.get(timeout=5.0)
+                except queue.Empty:
+                    if self.gen != born or not self.alive():
+                        break
+                    continue
+                if line is None:
+                    tail = []
+                    break
+                end = time.monotonic() + self.QUARANTINE_S
+                if line.startswith("BT "):
+                    try:
+                        tail.append(int(line.split()[2]))
+                    except (IndexError, ValueError):
+                        tail = []
+                if line.startswith("BDONE "):
+                    confirmed = True
+                    if line.split()[3:4] == ["nonfinite"]:
+                        tail = []
+                    break
+            if not confirmed:
+                tail = []
+
+                self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
+            held[slot] = tail[:-1] if stream and tail else []
+            with self.slot_cv:
+                busy[slot] = False
+                releasing.discard(slot)
+                self.slot_cv.notify_all()
+        threading.Thread(target=wait, daemon=True).start()
+
+    BGEN_REFUSALS_MAX = 6
+    SLOT_PARK_S = 2.0
+
+    def _park_slot(self, slot: int) -> None:
+        with self.slot_cv:
+            self.slot_claims.discard(slot)
+            self.slot_busy[slot] = True
+        busy = self.slot_busy
+
+        def free():
+            with self.slot_cv:
+                if slot not in self.slot_claims and slot not in self.slot_releasing:
+                    busy[slot] = False
+                self.slot_cv.notify_all()
+        t = threading.Timer(self.SLOT_PARK_S, free)
+        t.daemon = True
+        t.start()
+
+    ORPHAN_SLOT_S = 3.0
+
+    def _reap_orphan_slots(self) -> list[int]:
+        now = time.monotonic()
+        freed = []
+        for b, busy in enumerate(self.slot_busy):
+            if busy and b not in self.slot_claims and b not in self.slot_releasing:
+                first = self._orphan_seen.setdefault(b, now)
+                if now - first >= self.ORPHAN_SLOT_S:
+                    self.slot_busy[b] = False
+                    self._orphan_seen.pop(b, None)
+                    freed.append(b)
+            else:
+                self._orphan_seen.pop(b, None)
+        if freed:
+            print(f"[litor] parallel: slot(s) {', '.join(map(str, freed))} were marked busy with no request using them "
+                  "(issue #1603); freed, the waiting request goes on", flush=True)
+            self.slot_cv.notify_all()
+        return freed
+
+    YIELDS_MAX = 2
+
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+        entry = [plen, time.monotonic(), new, prompt, cancel]
+        with self.slot_cv:
+            self.waiting += 1
+            self.wait_lens.append(entry)
+            self.arrivals.append(entry[1])
+        beat = time.monotonic()
+        try:
+            while True:
+                deadline = getattr(cancel, "_litor_queue_deadline", None)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                if not self.alive() and not getattr(self, "starting", False):
+
+                    raise EngineDied("the engine stopped while this request waited; it was not sent")
+                with self.slot_cv:
+                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    if turn and new and ADMIT_SHORT_FIRST > 0:
+                        turn = self._admit_next() is entry
+                left = deadline - time.monotonic() if deadline is not None else 0.5
+                if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
+                    if new and ADMIT_SHORT_FIRST > 0:
+                        with self.slot_cv:
+                            first = self._admit_next() is entry
+                        if not first:
+                            self.ctl.release()
+                            with self.slot_cv:
+                                self.slot_cv.notify_all()
+                            continue
+                    if self.alive():
+                        if deadline is not None and time.monotonic() >= deadline:
+                            self.ctl.release()
+                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        break
+                    self.ctl.release()
+                    turn = False
+                if not turn:
+                    with self.slot_cv:
+
+                        eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                        if eligible and new and ADMIT_SHORT_FIRST > 0:
+                            eligible = self._admit_next() is entry
+                        if not eligible or not self.alive():
+                            self.slot_cv.wait(timeout=min(0.5, max(0, left)))
+                if cancel.is_set():
+                    return False
+                if time.monotonic() - beat >= 10.0:
+                    beat = time.monotonic()
+                    yield None
+        finally:
+            with self.slot_cv:
+                previous_waiting = self.waiting
+                self.waiting = max(0, self.waiting - 1)
+                if entry in self.wait_lens:
+                    self.wait_lens.remove(entry)
+                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+
+                    self.slot_cv.notify_all()
+        with self.slot_cv:
+            self.ctl_epoch += 1
+            self.slot_cv.notify_all()
+        return True
+
+    def _release_preslot(self, cancel):
+        slot = getattr(cancel, "_litor_preslot", None)
+        if slot is None:
+            return
+        cancel._litor_preslot = None
+        with self.slot_cv:
+            self.slot_busy[slot] = False
+            self.slot_claims.discard(slot)
+            self.slot_cv.notify_all()
+
+    def _coalesce(self, cancel, lead_prompt):
+        picked = []
+        total = len(lead_prompt)
+        def seen() -> int:
+            now = time.monotonic()
+            with self.slot_cv:
+                return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
+        recent = seen()
+        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+            time.sleep(0.010)
+            recent = seen()
+        if recent < COALESCE_MIN_REQS:
+            return
+        if COALESCE_WAIT_MS > 0:
+            time.sleep(COALESCE_WAIT_MS / 1000.0)
+        with self.slot_cv:
+            for e in list(self.wait_lens):
+                if len(picked) >= COALESCE_PREFILL - 1:
+                    break
+                prompt = e[3] if len(e) > 4 else None
+                rq = e[4] if len(e) > 4 else None
+                if prompt is None or rq is None or rq is cancel or getattr(rq, "_litor_preslot", None) is not None:
+                    continue
+                if getattr(rq, "_litor_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                    continue
+                slot = self.pick_slot(prompt)
+                if slot is None:
+                    break
+                self.slot_busy[slot] = True
+                self.slot_claims.add(slot)
+                self.slot_held[slot] = []
+                rq._litor_preslot = slot
+                rq._litor_co = True
+                total += len(prompt)
+                picked.append((slot, prompt))
+        for slot, prompt in picked:
+            self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+        if picked:
+            print(f"[litor] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
+                  f"request's {len(lead_prompt)}", flush=True)
+
+    def _admit_next(self):
+        now = time.monotonic()
+        ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
+        if not ordered:
+            return None
+        return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
+                                           e[1]))
+
+    SOLO_AGAIN_MAX = 2
+    SOLO_AGAIN_MIN_LEFT = 32
+
+    def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
+        if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
+                not (self.info or {}).get("slot_cache") or os.environ.get("LITOR_PARALLEL_SOLO") == "0"):
+            return False
+        if self.slot_read and self._several_chats():
+            return False
+        with self.slot_cv:
+            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
+
+    PARALLEL_STICKY_S = float(os.environ.get("LITOR_PARALLEL_STICKY_S", "20") or 0)
+
+    @property
+    def slot_read(self) -> bool:
+        return bool((self.info or {}).get("slot_read")) and os.environ.get("LITOR_SLOT_READ") != "0"
+
+    def _several_chats(self) -> bool:
+        if self.PARALLEL_STICKY_S <= 0:
+            return False
+        now = time.time()
+        with self.slot_cv:
+            return sum(1 for b in range(self.batch)
+                       if self.slot_busy[b] or now - self.slot_used[b] <= self.PARALLEL_STICKY_S) >= 2
+
+    def _turn_in_slot(self, prompt: list[int]) -> bool:
+        if not self.slot_read or not self._several_chats():
+            return False
+        with self.slot_cv:
+            agreed = {}
+            return any(not self.slot_busy[b] and self._slot_prefix(b, prompt, agreed) >= self.SLOT_PREFIX_MIN
+                       for b in range(self.batch))
+
+    def _shorter_waiting(self, plen: int) -> bool:
+        with self.slot_cv:
+            return any(e[0] * 2 <= plen for e in self.wait_lens)
+
+    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
+        if not self.alive():
+            raise EngineDied("the engine is unavailable; this request was not sent")
+        self.progress, self.progress_ms, self.reused = None, 0, 0
+        born = self.gen
+        hold = (sampling or {}).get(HOLD_KEY)
+        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY})
+
+        want_lp = top_logprobs(sampling or {}) is not None
+        if want_lp:
+            cancel._litor_lp_lines = LPLines(cancel)
+        out: list[int] = []
+        pending: list[int] = []
+        began, first_at = time.time(), None
+
+        def arrived(t):
+            nonlocal first_at
+            if first_at is None:
+                first_at = time.time()
+            pending.append(t)
+        prompt, left = list(ids), int(max_new)
+
+        def leg_keys() -> str:
+            if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
+                return keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
+            return keys0
+        orig_len = len(prompt)
+        reused0 = None
+        carry = {}
+        yielded_legs = []
+        ok = yield from self._take_control(cancel, len(prompt), new=True,
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+        if not ok:
+            self._release_preslot(cancel)
+            return
+        holding, born = True, self.gen
+        lines_q, sq = self.lines, self.slot_q
+
+        btrace("ctl acquired")
+        slot, gen0, reserved = None, None, None
+        pre = getattr(cancel, "_litor_preslot", None)
+        if pre is not None:
+            slot, cancel._litor_preslot = pre, None
+        phase = "none"
+        stop_sent = False
+        admission_pending, admission_before = False, None
+        yields, solo_again, refused = 0, 0, 0
+        admit_wait, admit_since, admit_said = False, 0.0, False
+        try:
+            while True:
+                if not holding:
+                    ok = yield from self._take_control(cancel, len(prompt))
+                    if not ok:
+                        return
+                    holding, born = True, self.gen
+                    lines_q, sq = self.lines, self.slot_q
+                with self.slot_cv:
+                    alone = not any(self.slot_busy) and self.waiting == 0
+                if alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)):
+                    pf = self.pen_from_key(orig_len, len(prompt))
+                    head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
+                    self._last_done = None
+                    deadline = getattr(cancel, "_litor_queue_deadline", None)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    if deadline is not None:
+                        cancel._litor_queue_deadline = None
+                    started = getattr(cancel, "_litor_queue_started", None)
+                    if started is not None:
+                        started()
+                    phase = "solo"
+                    self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
+                    self._ctl_erred = False
+                    def others():
+                        with self.slot_cv:
+                            return self.waiting > 0
+
+                    def give_way():
+                        nonlocal reserved
+                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                                self._shorter_waiting(len(prompt))):
+                            with self.slot_cv:
+                                reserved = self.pick_slot(prompt)
+                                if reserved is not None:
+                                    self.slot_busy[reserved] = True
+                                    self.slot_claims.add(reserved)
+                            if reserved is not None:
+                                self._send_for(born, f"BYIELD {reserved}")
+                    for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
+                                           want_lp=want_lp, lines_q=lines_q):
+                        while pending:
+                            t = pending.pop(0)
+                            out.append(t)
+                            yield t
+                        if x is None:
+                            give_way()
+                            yield None
+                    phase = "none"
+                    while pending:
+                        t = pending.pop(0)
+                        out.append(t)
+                        yield t
+                    if self._done_finish() == "nonfinite":
+                        raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                    if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
+                        yielded_legs.append(self.last)
+                        slot, reserved = reserved, None
+                    elif reserved is not None:
+                        with self.slot_cv:
+                            self.slot_busy[reserved] = False
+                            self.slot_claims.discard(reserved)
+                            self.slot_cv.notify_all()
+                        reserved = None
+                    if slot is None:
+                        finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
+                        left = int(max_new) - len(out)
+                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in EOS_IDS):
+                            return
+                        if reused0 is None:
+                            reused0 = (self.last or {}).get("reused")
+                        carry_leg(carry, self.last)
+
+                        prompt = list(ids) + out
+                while True:
+                    if slot is None:
+
+                        while True:
+                            deadline = getattr(cancel, "_litor_queue_deadline", None)
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            with self.slot_cv:
+                                slot = self.pick_slot(prompt)
+                                if slot is not None:
+                                    self.slot_busy[slot] = True
+                                    self.slot_claims.add(slot)
+                                    if admit_wait:
+                                        admit_wait = False
+                                        self.admitting = max(0, self.admitting - 1)
+                                        if PAR_COUNTERS:
+                                            self.par_counters["queued"] += 1
+                                            self.par_counters["queue_wait_s"] += time.monotonic() - admit_since
+                                    break
+                                if not admit_wait:
+                                    admit_wait, admit_since = True, time.monotonic()
+                                    self.admitting += 1
+                            if holding:
+                                self.ctl.release()
+                                holding = False
+                            with self.slot_cv:
+                                if self.pick_slot(prompt) is None:
+                                    if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
+
+                                        if not admit_said:
+                                            admit_said = True
+                                            busy = [b for b, v in enumerate(self.slot_busy) if v]
+                                            print(f"[litor] parallel: a request has waited {time.monotonic() - admit_since:.0f} s "
+                                                  f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
+                                                  f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
+                                    self._reap_orphan_slots()
+                                if self.pick_slot(prompt) is None:
+                                    wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
+                                    self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
+                            if cancel.is_set():
+                                return
+                            if not holding:
+                                ok = yield from self._take_control(cancel, len(prompt))
+                                if not ok:
+                                    return
+                                holding, born = True, self.gen
+                                lines_q, sq = self.lines, self.slot_q
+                    if self._yielded is not None:
+                        self.slot_held[slot] = list(prompt[:self._yielded[1]])
+                        self._yielded = None
+                        yields += 1
+                        self.ctl.release()
+                        holding = False
+                        with self.slot_cv:
+                            epoch = self.ctl_epoch
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        if not ok:
+                            return
+                        if self.gen != born:
+                            holding = True
+                            raise EngineDied("the engine restarted while this request waited for it; it was not completed")
+                        holding, born = True, self.gen
+                    while not sq[slot].empty():
+                        sq[slot].get_nowait()
+                    pf = self.pen_from_key(orig_len, len(prompt))
+                    sr = " slot_read=1" if self.slot_read else ""
+                    head = (f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings
+                            else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}")
+                    live = {"slot": slot, "request_id": getattr(cancel, "_litor_request_id", None),
+                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
+                            "started": began, "first_token": None}
+                    deadline = getattr(cancel, "_litor_queue_deadline", None)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    self.slot_live[slot] = live
+                    self._last_done = None
+                    if COALESCE_PREFILL > 1 and not embeddings:
+                        self._coalesce(cancel, prompt)
+                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    if deadline is not None:
+                        cancel._litor_queue_deadline = None
+                    started = getattr(cancel, "_litor_queue_started", None)
+                    if started is not None:
+                        started()
+                    self.slot_held[slot] = []
+                    adm_from = len(out)
+                    admission_pending, admission_before = True, self.last
+                    phase = "admit"
+                    self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
+                    self._ctl_erred = False
+                    asked = False
+
+                    def ask():
+                        nonlocal asked
+                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
+                                self._shorter_waiting(len(prompt))):
+                            self._send_for(born, f"BYIELD {slot}")
+                            asked = True
+
+                    def note_progress():
+
+                        if self.progress and live["state"] == "reading":
+                            live["prompt_read"] = self.progress[0]
+                    try:
+                        for x in self._control(cancel, arrived, on_quiet=lambda: (ask(), note_progress()),
+                                               want_lp=want_lp, lines_q=lines_q):
+                            while pending:
+                                t = pending.pop(0)
+                                out.append(t)
+                                yield t
+                            if x is None:
+                                ask()
+                                note_progress()
+                                yield None
+                    except ValueError as e:
+
+                        if not (self._ctl_erred and str(e).startswith("BGEN:") and left >= 1 and not cancel.is_set()):
+                            raise
+                        refused += 1
+                        print(f"[litor] parallel: the engine refused slot {slot} ({e}); trying another slot "
+                              f"({refused}/{self.BGEN_REFUSALS_MAX}) (issue #1994)", flush=True)
+                        if refused > self.BGEN_REFUSALS_MAX:
+                            raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
+                                      retry_after=5) from e
+                        self.slot_live[slot] = None
+                        self.slot_held[slot] = []
+                        phase = "none"
+                        self._ctl_erred = False
+                        self._park_slot(slot)
+                        slot = None
+                        continue
+                    cont = bool(self._ctl_result and self._ctl_result[1])
+                    admission_pending = cont
+                    phase = "slot" if cont else "none"
+                    while pending:
+                        t = pending.pop(0)
+                        out.append(t)
+                        yield t
+                    if not cont and self._done_finish() == "nonfinite":
+                        raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                    if not cont:
+                        self._raise_if_closed_under(self._done_finish(), cancel)
+                    if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
+                        yielded_legs.append(self.last)
+                        continue
+                    break
+                self.ctl.release()
+                holding = False
+                if not cont:
+                    return
+
+                adm_tok = len(out) > adm_from
+                live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
+                            generated=len(out))
+                gen0 = len(out) - 1 if adm_tok else len(out)
+                going_solo = False
+                while True:
+                    try:
+                        line = sq[slot].get(timeout=10.0)
+                    except queue.Empty:
+                        if self.gen != born:
+                            phase = "none"
+                            raise EngineDied("the engine restarted while this request was running; it was not completed")
+                        if cancel.is_set() and not stop_sent:
+                            self._send_for(born, f"BSTOP {slot}")
+                            stop_sent = True
+                        yield None
+                        continue
+                    if line is None:
+                        phase = "none"
+                        raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                    if line.startswith("BT "):
+                        t = int(line.split()[2])
+                        out.append(t)
+                        live["generated"] = len(out)
+                        if live["first_token"] is None:
+                            live.update(state="decoding", first_token=first_at or time.time())
+                        if cancel.is_set():
+                            if not stop_sent:
+                                self._send_for(born, f"BSTOP {slot}")
+                                stop_sent = True
+                            continue
+                        yield t
+                        if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
+                                                                                  embeddings):
+                            self._send_for(born, f"BSTOP {slot}")
+                            going_solo = True
+                    elif line.startswith("BDONE "):
+                        phase = "none"
+                        f = line.split()
+                        self._apply_bdone(f)
+                        admission_pending = False
+
+                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        if f[3:4] == ["nonfinite"]:
+                            self.slot_held[slot] = []
+                            raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)
+                        if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
+                                and not (out and out[-1] in EOS_IDS)):
+
+                            carry_leg(carry, self.last)
+                            self.slot_live[slot] = None
+                            self.slot_used[slot] = time.time()
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            slot, gen0 = None, None
+                            if reused0 is None:
+                                reused0 = (self.last or {}).get("reused")
+                            prompt, left = list(ids) + out, int(max_new) - len(out)
+                            solo_again += 1
+                            btrace("back to the solo path")
+                            break
+                        return
+        finally:
+
+            btrace("finally phase", phase, "slot", slot, "holding", holding)
+            same = self.gen == born
+
+            undrained = None
+            try:
+                if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
+                    phase = "none"
+                if phase in ("solo", "admit") and self._ctl_erred:
+                    phase = "none"
+                if phase == "solo":
+                    self._send("STOP")
+                    if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
+                        undrained = "DONE"
+                elif phase == "admit":
+                    line = self._drain_control("BADM", born=born, lines_q=lines_q)
+                    if line and line.startswith("BADM "):
+                        admission_pending = line.split()[2:3] == ["1"]
+                    if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
+                        phase = "slot"
+                    elif line is None and self.gen == born and self.alive():
+                        undrained = "BADM"
+            except EngineDied:
+                pass
+            handed = False
+            if undrained is not None:
+
+                self._quarantine_control(undrained, born, lines_q, slot if undrained == "BADM" else None, holding)
+                holding, handed = False, True
+            bdone_in = False
+            if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and same:
+                bd = self._bdone_after_eos(slot, q=sq[slot])
+                if bd is not None:
+                    self._apply_bdone(bd.split())
+                    admission_pending = False
+                    bdone_in = True
+            ended_on_yield = bool(yielded_legs and self.last is yielded_legs[-1])
+            if admission_pending and isinstance(self.last, dict) and (self.last is not admission_before or carry):
+
+                self.last = {**self.last, "generated": None, "decode_ms": None}
+            if reused0 is not None and isinstance(self.last, dict):
+                self.last = {**self.last, "reused": reused0}
+            if carry and isinstance(self.last, dict):
+                self.last = add_carry(carry, self.last)
+            earlier_reads = yielded_legs[:-1] if ended_on_yield else yielded_legs
+            if earlier_reads and isinstance(self.last, dict):
+                self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
+            if holding:
+                self.ctl.release()
+            if admit_wait:
+                with self.slot_cv:
+                    self.admitting = max(0, self.admitting - 1)
+            if reserved is not None and same:
+                with self.slot_cv:
+                    self.slot_busy[reserved] = False
+                    self.slot_claims.discard(reserved)
+                    self.slot_cv.notify_all()
+            if slot is not None and same and not handed:
+                self.slot_live[slot] = None
+                self.slot_used[slot] = time.time()
+                if phase == "slot" and bdone_in:
+                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+                    self.slot_held[slot] = stream[:-1] if stream else []
+                    with self.slot_cv:
+                        self.slot_busy[slot] = False
+                        self.slot_claims.discard(slot)
+                        self.slot_cv.notify_all()
+                elif phase == "slot":
+                    self.slot_held[slot] = []
+                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+                    self._release_slot_when_done(slot, stream, born)
+                else:
+                    with self.slot_cv:
+                        self.slot_busy[slot] = False
+                        self.slot_claims.discard(slot)
+                        self.slot_cv.notify_all()
+
+    slot_groups = 1
+    SLOT_PREFIX_MIN = 512
+    BRANCH_BOUNDARY_MIN = 8192
+    TURN_ID = 248045
+
+    def _slot_agree(self, b: int, prompt: list[int], agreed: dict) -> int:
+        if b not in agreed:
+            h = self.slot_held[b]
+            lo, hi = 0, min(len(h), len(prompt))
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if h[:mid] == prompt[:mid]:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            agreed[b] = lo
+        return agreed[b]
+
+    def _slot_prefix(self, b: int, prompt: list[int], agreed: dict) -> int:
+        h = self.slot_held[b]
+        if not h:
+            return 0
+        if len(h) < len(prompt) and prompt[:len(h)] == h:
+            return len(h)
+        if self.TURN_ID not in h:
+            return 0
+        lo = self._slot_agree(b, prompt, agreed)
+        last = len(h) - 1 - h[::-1].index(self.TURN_ID)
+        if 0 < last < len(prompt) and last <= lo:
+            return last
+
+        i = min(lo, len(prompt) - 1, last - 1)
+        if i < self.BRANCH_BOUNDARY_MIN:
+            return 0
+        window = h[self.BRANCH_BOUNDARY_MIN:i + 1]
+        if self.TURN_ID not in window:
+            return 0
+        i -= window[::-1].index(self.TURN_ID)
+
+        if not any(self._slot_agree(c, prompt, agreed) < i for c in range(self.batch) if c != b and self.slot_held[c]):
+            return 0
+        return i
+
+    def pick_slot(self, prompt: list[int]) -> int | None:
+        free = [b for b in self.slot_order if not self.slot_busy[b]]
+        if not free:
+            return None
+        gs = getattr(self, "slot_gs", 0)
+        if gs > 1:
+
+            def fills_hole(b):
+                g0 = b - b % gs
+                return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
+            return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
+        agreed = {}
+        held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
+        best = max(free, key=held_prefix)
+
+        if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
+            return best
+
+        busy_in = {}
+        for b in range(self.batch):
+            if self.slot_busy[b]:
+                busy_in[self.slot_group[b]] = busy_in.get(self.slot_group[b], 0) + 1
+        return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
+                                        bool(self.slot_held[b]), self.slot_used[b]))
+
+    def slots_view(self) -> list[dict]:
+        now, view = time.time(), []
+        for b in range(self.batch):
+            r = self.slot_live[b]
+            if r is None:
+                view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
+                continue
+            ft = r.get("first_token")
+            view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
+                         "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
+                         "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
+                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+        return view
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+        if not self.alive():
+            raise EngineDied("the engine is unavailable; this request was not sent")
+        bias_api.validate_request(sampling or {}, self, None)
+        refuse_for_split(self, sampling or {})
+        if getattr(self, "batch", 0):
+            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
+            return
+        self.progress, self.progress_ms, self.reused = None, 0, 0
+        self.prefill_tok_s_mean = None
+        lines_q, stop_line = self.lines, "STOP\n"
+        proc0 = self.proc
+
+        want_lp = top_logprobs(sampling or {}) is not None
+        self.lp_lines = LPLines(cancel)
+        carry = NO_LINE
+
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        if prefill_only:
+            if embeddings or int(max_new) != 0:
+                raise ValueError("prefill_only is a text prompt and max_new 0")
+            head = "GEN 0 prefill=1"
+        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"
+        try:
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError, EngineDied):
+            if getattr(self, "closing", False):
+                raise EngineClosing("this instance is draining; retry against the next instance") from None
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+        done = False
+
+        silence = float(self.silence_s or 0)
+        allow = silence + min(len(ids), PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence > 0 else 0.0
+        heard, read_to = time.monotonic(), 0
+        beat = heard
+        stall_s = ENGINE_STALL_S or 0.0
+        stall_state: dict = {}
+        try:
+            while True:
+                wait = 10.0
+                if allow > 0:
+                    wait = min(wait, allow - (time.monotonic() - heard))
+                    if wait <= 0:
+                        done = True
+                        raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
+                                           "the request")
+                try:
+                    if carry is not NO_LINE:
+                        line, carry = carry, NO_LINE
+                    else:
+                        line = lines_q.get(timeout=min(wait, 0.5))
+                except queue.Empty:
+                    if cancel.is_set():
+                        return
+                    if stall_s > 0:
+                        try:
+                            self._stall_check(heard, stall_state, stall_s)
+                        except EngineSilent:
+                            done = True
+                            raise
+                    if allow > 0 and time.monotonic() - heard >= allow:
+                        continue
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+                if line is None:
+                    done = True
+                    raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                heard = time.monotonic()
+                beat = heard
+                if stall_state:
+                    stall_state.clear()
+                if line.startswith("T "):
+                    allow = silence
+                    if cancel.is_set():
+                        return
+                    t = int(line[2:])
+                    if want_lp:
+
+                        try:
+                            carry = lines_q.get(timeout=0.5)
+                        except queue.Empty:
+                            carry = NO_LINE
+                        if isinstance(carry, str) and carry.startswith("LP "):
+                            self.lp_lines.append((t, carry))
+                            carry = NO_LINE
+                    yield t
+                elif line.startswith("PP "):
+                    f = line.split()
+                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                        self.progress = (int(f[1]), int(f[2]))
+                        self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
+                        read_to = int(f[1])
+                        if silence > 0 and rate > 0 and chunk > 0:
+                            allow = max(silence, PP_SLACK * chunk / rate)
+                    if cancel.is_set():
+                        return
+                    yield None
+                elif line.startswith("RESUME "):
+                    try:
+                        read_to = self.reused = int(line.split()[1])
+                    except (IndexError, ValueError):
+                        pass
+                elif line.startswith("DONE"):
+                    self._parse_done(line)
+                    done = True
+                    if self.last.get("finish") == "nonfinite":
+                        raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                    self._raise_if_closed_under(self.last.get("finish"), cancel)
+                    return
+                elif line.startswith("ERR"):
+                    done = True
+                    self._raise_if_fatal_gpu(line)
+                    self._swallow_trailing_done(lines_q)
+                    raise ValueError(line[4:].strip())
+        finally:
+            if not done:
+
+                proc = self.proc
+                if proc is not proc0:
+                    proc = None
+                if self.can_stop and proc is not None:
+                    try:
+                        proc.stdin.write(stop_line)
+                        proc.stdin.flush()
+                    except (OSError, ValueError):
+                        pass
+
+                heard = time.monotonic()
+                while True:
+                    left = allow - (time.monotonic() - heard) if allow > 0 else None
+                    try:
+                        if carry is not NO_LINE:
+                            line, carry = carry, NO_LINE
+                        elif left is not None and left <= 0:
+                            raise queue.Empty
+                        else:
+                            line = lines_q.get(timeout=left)
+                    except queue.Empty:
+                        raise self._silent("the engine did not finish the request after it was stopped (STOP) "
+                                           f"within {allow:.0f} s") from None
+                    if line is None or line.startswith("ERR"):
+                        break
+                    if line.startswith("DONE"):
+                        self._parse_done(line)
+                        break
+                    if not self.can_stop:
+                        heard = time.monotonic()
+
+    @staticmethod
+    def _swallow_trailing_done(lines_q, wait: float = 0.3) -> None:
+        end = time.monotonic() + wait
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            try:
+                late = lines_q.get(timeout=left)
+            except queue.Empty:
+                return
+            if late is None or late.startswith(("DONE", "ERR")):
+                return
+
+    def _activity(self) -> tuple[float, int] | None:
+        try:
+            import psutil
+            pr = psutil.Process(self.proc.pid)
+            t = pr.cpu_times()
+            io = pr.io_counters()
+            return (t.user + t.system, io.read_bytes + io.write_bytes)
+        except Exception:
+            return None
+
+    def _stall_check(self, heard: float, state: dict, stall_s: float) -> None:
+        age = time.monotonic() - heard
+        if state.get("base") is None:
+            state["base"] = self._activity()
+            return
+        if age < state.get("next", stall_s) or state["base"] is None:
+            return
+        now = self._activity()
+        try:
+            gpu_working = bool(self.gpu_busy()) if self.gpu_busy is not None else False
+        except Exception:
+            gpu_working = False
+        if now is not None and not gpu_working and engine_frozen(state["base"], now):
+            raise self._silent(f"the engine said nothing for {age:.0f} s and used no CPU or disk in that time (frozen; "
+                               "LITOR_ENGINE_STALL_S sets this, 0 = off)")
+        if now is not None:
+            state["base"], state["next"] = now, age + stall_s
+            if not state.get("warned"):
+                state["warned"] = True
+                print(f"[litor] the engine has said nothing for {age:.0f} s but is still working; it is not ended (the "
+                      "limit is engine_silence_s). If it is stuck, \"engine_silence_s\" can be set lower.", flush=True)
+        else:
+            state["next"] = float("inf")
+
+    def _silent(self, what: str) -> EngineSilent:
+        self.silent_note = ("The engine and the server lost step (issue #481; a very slow PC can raise "
+                            "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please add "
+                            "the end of the engine log to github.com/Niko1221/Litor/issues/481.")
+        self.ended = True
+        proc = self.proc
+        try:
+            proc.kill()
+            proc.wait(timeout=20)
+        except (OSError, AttributeError, subprocess.TimeoutExpired):
+            pass
+        return EngineSilent(f"{what}; the server ended the engine")
+
+    def end_for_restart(self) -> None:
+        self.ended = True
+        try:
+            self.proc.kill()
+            self.proc.wait(timeout=20)
+        except (OSError, AttributeError, subprocess.TimeoutExpired):
+            pass
+
+    def session_file(self, action: str, path: str) -> dict:
+        with self._exclusive_control():
+            return self._session_file(action, path)
+
+    def _session_file(self, action: str, path: str) -> dict:
+        if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
+            raise ValueError("invalid session command")
+        try:
+            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+            self.proc.stdin.flush()
+        except OSError:
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+        silence = float(self.silence_s or 0)
+        heard = time.monotonic()
+        want = "SAVED" if action == "save" else "RESTORED"
+
+        def out_of_step(line: str) -> EngineDied:
+            self.ended = True
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=20)
+            except (OSError, AttributeError, subprocess.TimeoutExpired):
+                pass
+            return EngineDied(f"the engine answered a session {action} with {line.strip()[:200]!r}; "
+                              "the server ended the engine")
+
+        def count(s: str) -> int:
+            if not s.isdigit():
+                raise ValueError
+            return int(s)
+
+        last_done = -1
+        allow = 0.0
+        while True:
+            limit = max(silence, allow)
+            left = limit - (time.monotonic() - heard) if silence > 0 else None
+            try:
+                if left is not None and left <= 0:
+                    raise queue.Empty
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                raise self._silent(f"the engine said nothing for {limit:.0f} s during a session {action}"
+                                   + (f" (in a blocking step allowed {allow:.0f} s)" if allow > silence else "")) from None
+            if line is None:
+                raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+            f = line.split()
+            head = f[0] if f else ""
+            if head == "SESSION":
+                try:
+                    if len(f) != 3:
+                        raise ValueError
+                    done, total = count(f[1]), count(f[2])
+                    if done > total or done < last_done:
+                        raise ValueError
+                except ValueError:
+                    raise out_of_step(line) from None
+                last_done = done
+                heard, allow = time.monotonic(), 0.0
+                continue
+            if head == "SWAIT":
+                try:
+                    if len(f) != 3 or not f[1].isalpha() or not f[1].isascii():
+                        raise ValueError
+                    seconds = count(f[2])
+                    if not 0 < seconds <= SESSION_WAIT_MAX_S:
+                        raise ValueError
+                except ValueError:
+                    raise out_of_step(line) from None
+                heard, allow = time.monotonic(), float(seconds)
+                continue
+            if head == "FATAL":
+                raise EngineDied(line[6:].strip() or "the engine ended during a session restore")
+            if head == "SERR":
+                parts = line.rstrip("\r\n").split(" ", 3)
+                if len(parts) != 4 or parts[1] not in SessionRefused.STATUS or parts[2] not in ("0", "1"):
+                    raise out_of_step(line)
+                raise SessionRefused(parts[1], parts[3].strip(), parts[2] == "1")
+            if head == want:
+                try:
+                    if len(f) != 4:
+                        raise ValueError
+                    tokens, size, ms = count(f[1]), count(f[2]), float(f[3])
+                    if not math.isfinite(ms) or ms < 0:
+                        raise ValueError
+                except ValueError:
+                    raise out_of_step(line) from None
+                return {"tokens": tokens, "bytes": size, "ms": ms}
+            if head == "INFO" or head == "WARN":
+                heard = time.monotonic()
+                continue
+            raise out_of_step(line)
+
+    def close(self):
+        if self.proc is None:
+            return
+        try:
+            if self.proc.poll() is None:
+                try:
+
+                    self.closing = True
+                    self.proc.stdin.write("STOP\nQUIT\n")
+                    self.proc.stdin.flush()
+                    self.proc.stdin.close()
+                    self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    self.proc.terminate()
+                    self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            try:
+                self.proc.wait(timeout=ENGINE_KILL_WAIT_S)
+            except subprocess.TimeoutExpired:
+                raise EngineStuck("Litor is still releasing GPU/RAM; retry unloading after it exits") from None
+        except OSError:
+            pass
+        finally:
+            if self.proc.poll() is not None:
+                if self.pump is not None and self.pump.ident is not None:
+                    self.pump.join(timeout=2)
+                try:
+                    self.proc.stdin.close()
+                except OSError:
+                    pass
+                self.proc.stdout.close()
+                if self.log not in (None, subprocess.DEVNULL):
+                    self.log.close()
+                self.proc = None
+                self.ended = True
+                self.progress, self.last = None, {}
+                self.progress_ms, self.reused = 0, 0
+
 IMAGE_URL_MAX = 32 << 20
 
 def card_free_mib(index: int | None, amd: bool = False) -> int | None:

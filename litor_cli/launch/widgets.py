@@ -9,6 +9,8 @@ from rich.text import Text
 from textual.widgets import Static
 
 BG, PANEL, FG, MUTE = "#0e1113", "#161a1d", "#eef1f3", "#8e979f"
+ACCENT, WARN, BAD, SEL, RULE = "#34d399", "#f5c56b", "#f28b82", "#1f2a27", "#3a4146"
+
 @dataclass(frozen=True)
 class Palette:
 
@@ -21,6 +23,8 @@ class Palette:
     bad: str
     sel: str
     rule: str
+
+DARK = Palette(BG, PANEL, FG, MUTE, ACCENT, WARN, BAD, SEL, RULE)
 
 LIGHT = Palette("#f9fafb", "#ffffff", "#221e1f", "#5b5f66", "#0a6b4a", "#8a5a00", "#b01a2e", "#cfeadf", "#c9ced3")
 
@@ -228,6 +232,9 @@ def heading(text: str) -> Text:
 
 def muted(text: str) -> Text:
     return Text(text, style=MUTE)
+
+def warn(text: str) -> Text:
+    return Text(text, style=WARN)
 
 def bad(text: str) -> Text:
     return Text(text, style=BAD)
