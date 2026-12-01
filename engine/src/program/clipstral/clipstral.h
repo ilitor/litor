@@ -659,6 +659,7 @@ namespace clipstral
                                 (size_t)hp.projection_dim * sizeof(float),
                                 cudaMemcpyDeviceToHost, stream),
                 "clipstral text d2h");
+        cuda_ok(cudaStreamSynchronize(stream), "clipstral text sync");
         return out;
     }
 
@@ -773,6 +774,7 @@ namespace clipstral
                                 (size_t)hp.projection_dim * sizeof(float),
                                 cudaMemcpyDeviceToHost, stream),
                 "clipstral img d2h");
+        cuda_ok(cudaStreamSynchronize(stream), "clipstral img sync");
         return out;
     }
 
@@ -855,6 +857,7 @@ namespace clipstral
                                 (size_t)hp.projection_dim * sizeof(float),
                                 cudaMemcpyDeviceToHost, stream),
                 "clipstral vid d2h");
+        cuda_ok(cudaStreamSynchronize(stream), "clipstral vid sync");
 
         cx size_t trim_cap = 16u << 20;
         s.norm.trim(trim_cap);

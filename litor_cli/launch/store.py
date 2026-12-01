@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import tempfile
+import time
 from litor_ctl import atomic as _atomic_mod
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,10 @@ def _private_write(path: Path, payload: bytes) -> None:
             private_files.restrict_to_current_user(path, directory=False)
         except Exception:
             pass
+
+def now_text() -> str:
+    now = time.time()
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)) + f".{int((now % 1) * 1000000):06d}"
 
 def check_name(name: str) -> None:
     if not (name or "").strip():

@@ -25,6 +25,13 @@ def limit_own_arenas() -> bool:
     except (OSError, AttributeError, ValueError):
         return False
 
+def developer_wants_backtrace(env=None) -> bool:
+    for source in (env, os.environ):
+        value = str((source or {}).get(DEVELOPER_SWITCH, "")).strip().lower()
+        if value and value not in ("0", "no", "off", "false"):
+            return True
+    return False
+
 def quiet_crash_env(env: dict | None = None) -> dict:
     target = os.environ if env is None else env
     if NO_BACKTRACE not in target and not developer_wants_backtrace(target):

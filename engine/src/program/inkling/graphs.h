@@ -169,6 +169,41 @@ namespace
                 return;
         }
         size_t added = 0;
+        int steps = 0;
+        for (bool core : {true, false})
+            for (bool any = true; any;)
+            {
+                any = false;
+                for (size_t l = 0; l < s.residents.size(); ++l)
+                {
+                    if ((hp.n_core() && (int)l >= hp.core_start && (int)l < hp.core_end) != core)
+                        continue;
+                    if (s.vram_limit)
+                    {
+                        if (s.vram_bytes + added + arena_chunk > s.vram_limit)
+                        {
+                            s.vram_bytes += added;
+                            return;
+                        }
+                    }
+                    else if ((steps & 15) == 0)
+                    {
+                        cuda_ok(cudaMemGetInfo(&free_b, &total_b),
+                                "cudaMemGetInfo");
+                        if (free_b < arena_chunk + keep)
+                        {
+                            s.vram_bytes += added;
+                            return;
+                        }
+                    }
+                    const size_t got = s.residents[l].take();
+                    if (!got)
+                        continue;
+                    added += got;
+                    ++steps;
+                    any = true;
+                }
+            }
         s.vram_bytes += added;
     }
 

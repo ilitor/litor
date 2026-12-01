@@ -33,6 +33,9 @@ namespace litor::kernels
                                                      float xt, int c, int n, int p0)
         -> void
     {
+        const float conv = o.w.x * o.s0 + o.w.y * o.s1 + o.w.z * o.s2 + o.w.w * xt;
+
+        const float v = __fmul_rn(xt + conv, 1.0f / sqrtf(4.0f + 1.0f));
         r.ring[(size_t)(p0 % ink_conv_ring) * n + c] = xt;
         if (r.keep)
         {

@@ -34,6 +34,30 @@ def running_launch() -> dict | None:
         return None
     return info if info and info.get("running") and info.get("url") else None
 
+def add_monitor(sp: argparse._SubParsersAction) -> None:
+    monitor = sp.add_parser("monitor", help="read-only terminal monitor: seven views (Overview ... Logs, Connect), the same as the one litor launch opens")
+    _connection(monitor)
+    monitor.add_argument("--once", action="store_true", help="print one snapshot without starting the TUI")
+    monitor.add_argument("--output", choices=("human", "json"), default="human")
+    monitor.add_argument("--json", action="store_true", help="alias for --output json with --once")
+    monitor.add_argument("--quiet", action="store_true", help="suppress one-shot human output")
+    monitor.add_argument("--theme", choices=("auto", "dark", "light", "terminal"), default="auto")
+    monitor.add_argument("--color", choices=("auto", "always", "never"), default="auto")
+    monitor.add_argument("--glyphs", choices=("auto", "unicode", "braille", "ascii"), default="auto")
+    monitor.add_argument("--interval", type=float, default=1.0)
+    monitor.add_argument("--requests", type=int, default=12)
+
+def add_logs(sp: argparse._SubParsersAction) -> None:
+    logs = sp.add_parser("logs", help="bounded redacted request activity (read only)")
+    _connection(logs)
+    logs.add_argument("--source", choices=("runtime", "harness"), default="runtime")
+    logs.add_argument("--follow", action="store_true", help="poll for new transitions until Ctrl+C")
+    logs.add_argument("--interval", type=float, default=2.0,
+                      help="follow poll interval in seconds (0.5–30; default 2)")
+    logs.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
+    logs.add_argument("--json", action="store_true", help="alias for --output json without --follow")
+    logs.add_argument("--quiet", action="store_true", help="suppress human progress text")
+
 def add_connections(sp: argparse._SubParsersAction) -> None:
     connection = sp.add_parser("connection", help="save monitor endpoints without storing credential values")
     actions = connection.add_subparsers(dest="connection_command", required=True)
@@ -120,6 +144,84 @@ def _local_command(a: argparse.Namespace, machine: bool) -> int:
     print(json.dumps(payload if machine else {k: v for k, v in payload.items() if k not in ("schema_version", "ok")},
                      indent=None if machine else 2, ensure_ascii=False))
     return 0
+
+def run(a: argparse.Namespace) -> int:
+    machine = a.output in ("json", "jsonl") or getattr(a, "json", False)
+    quiet = bool(getattr(a, "quiet", False) and not machine)
+    try:
+        if a.command in ("connection", "config"):
+            if quiet:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return _local_command(a, machine)
+            return _local_command(a, machine)
+        if a.command == "logs":
+            if not 0.5 <= a.interval <= 30:
+                return _error("--interval must be 0.5–30 seconds", 2, machine)
+            if a.json:
+                if a.follow or a.output == "jsonl":
+                    return _error("--json is one-shot only; use --follow --output jsonl", 2, machine)
+                a.output = "json"
+            if a.follow and a.output == "json":
+                return _error("--follow requires human or jsonl output", 2, machine)
+            if not a.follow and a.output == "jsonl":
+                return _error("jsonl output requires --follow", 2, machine)
+            if a.source == "harness":
+                return _error("shared local harness activity is unavailable; use --source runtime", 5, machine)
+        if a.command == "monitor" and (a.interval < 0.5 or a.interval > 30 or not 1 <= a.requests <= 50):
+            return _error("--interval must be 0.5–30 seconds and --requests must be 1–50", 2, machine)
+        if a.command == "monitor" and (a.json or a.output == "json") and not a.once:
+            return _error("JSON monitor output requires --once; interactive monitor uses a terminal", 2, machine)
+        if a.command == "monitor" and not a.once and not sys.stdout.isatty():
+            return _error("interactive monitor needs a terminal; use --once or litor status --json", 2, machine)
+        found = running_launch() if a.command in ("monitor", "status", "logs") and not (a.url or a.connection) else None
+        resolved = connections.resolve(url=found["url"] if found else a.url, connection=a.connection,
+                                       credential_env=a.credential_env, timeout=a.timeout)
+        endpoint = Endpoint(resolved["url"], os.environ.get(resolved["credential_env"]) or (found or {}).get("key"),
+                            resolved["timeout_s"], resolved["prefix"])
+        if a.command == "logs":
+            from litor_cli.logs import run as run_logs
+            return run_logs(endpoint, follow=a.follow, output=a.output, interval=a.interval, quiet=quiet)
+        if machine or a.command == "status" or a.once:
+            snapshot = endpoint.snapshot()
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": True, "snapshot": snapshot},
+                             ensure_ascii=False, allow_nan=False))
+            return 0
+        if a.command == "status" or a.once:
+            from litor_cli.render import render_view
+            if not quiet:
+                print(render_view(snapshot, "overview", width=80, height=24))
+            return 0
+        try:
+            from litor_cli.launch.monitor_ext import LaunchMonitor
+        except ImportError:
+
+            try:
+                from litor_cli.monitor import MonitorApp
+            except ImportError:
+                return _error("monitor component missing; install the optional terminal UI dependency", 5, machine)
+            MonitorApp(endpoint, None, interval=a.interval, requests=a.requests,
+                       theme=a.theme, color=a.color, glyphs=a.glyphs).run()
+            return 0
+
+        LaunchMonitor(endpoint, None, info={"url": endpoint.base_url, "urls": [endpoint.base_url], "key": endpoint.credential or "", "model": "",
+                                            "profile": None, "name": None}, ask_quit=False, interval=a.interval, requests=a.requests,
+                      theme=a.theme, color=a.color, glyphs=a.glyphs).run()
+        return 0
+    except ClientError as e:
+        return _error(str(e), e.exit_code, machine)
+    except connections.ConnectionError as e:
+        return _error(str(e), e.exit_code, machine)
+    except ValueError as e:
+        return _error(str(e), 2, machine)
+    except BrokenPipeError:
+        return 0
+    except OSError as e:
+        return _error(_file_words(e), 6, machine)
+    except KeyboardInterrupt:
+        if a.command == "logs" and a.follow:
+            return 0
+        return _error("interrupted; operation completion may be unknown", 130, machine)
 
 def main(argv: list[str] | None = None) -> int:
     return run(parser().parse_args(argv))

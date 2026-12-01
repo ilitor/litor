@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -300,6 +301,156 @@ def _prune(folder: Path, stop_at: Path) -> None:
         except OSError:
             return
         p = p.parent
+
+def move(old: Path, new: Path, *, on_progress: Callable[[dict], None] | None = None, cancelled: Callable[[], bool] | None = None,
+         configs: list[Path] | None = None, now: Callable[[], float] = time.time) -> dict:
+    old, new = Path(old), Path(new)
+    emit = on_progress or (lambda _e: None)
+    stop = cancelled or (lambda: False)
+    p = plan(old, new, write_test=True)
+    if p["issue"]:
+        raise MoveError(p["issue"]["code"], p["issue"]["message"], p["issue"]["details"])
+    entries = inventory(old)
+    total = sum(e.size for e in entries)
+    if not p["choices"]["move"]["possible"] and entries:
+        raise MoveError("disk_full", p["choices"]["move"]["reason"])
+
+    for top in _item_dirs(new):
+        for root, _d, files in os.walk(top):
+            for name in files:
+                if name.endswith(".part"):
+                    _quiet_remove(Path(root) / name)
+    same = p["same_drive"]
+    todo = {e.group: [] for e in entries}
+    for e in entries:
+        todo[e.group].append(e)
+    left = {g: len(v) for g, v in todo.items()}
+    moved_groups: list[str] = []
+    before = _read_state(old)
+    if not (_same_path(before.get("from", ""), old) and _same_path(before.get("to", ""), new)):
+        before = {}
+    try:
+        from litor_ctl import procs
+        token = procs.start_token(os.getpid())
+    except Exception:
+        token = None
+    state = {"state": "running", "from": str(old), "to": str(new), "started": now(), "bytes": total, "pid": os.getpid(), "token": token,
+             "files": sorted({e.rel for e in entries} | set(before.get("files") or []))}
+    _save_state(old, new, **state)
+    done_bytes = 0
+    files_moved = 0
+    last_emit = [0.0]
+    started = now()
+    seen_inodes: dict[tuple, Path] = {}
+    base_event = lambda **kw: {"event": "progress", "total": total, "same_drive": same, **kw}
+
+    def progress(current: str, group: str, index: int, force: bool = False):
+        t = now()
+        if not force and t - last_emit[0] < 0.25:
+            return
+        last_emit[0] = t
+        rate = done_bytes / max(t - started, 0.001)
+        emit(base_event(done=done_bytes, file=current, group=group, index=index, count=len(entries),
+                        seconds_left=(int((total - done_bytes) / rate) if rate > 0 and not same else 0)))
+
+    def repoint(only_whole: bool = True):
+        for cfg in (configs or []):
+            try:
+                repoint_config(cfg, old, new)
+            except OSError:
+                pass
+
+    try:
+        for index, e in enumerate(entries, 1):
+            if stop():
+                raise Stopped()
+            src, dst = old / e.rel, new / e.rel
+            progress(e.rel, e.group, index, force=True)
+            if not src.exists():
+                done_bytes += e.size
+                left[e.group] -= 1
+            else:
+                if same:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        if dst.exists():
+                            os.remove(dst)
+                        os.replace(src, dst)
+                    except OSError as err:
+                        raise MoveError("io", f"Litor could not move {src.name}.", f"{type(err).__name__}: {err}") from err
+                    done_bytes += e.size
+                else:
+                    ino = None
+                    try:
+                        st = src.stat()
+                        ino = (st.st_dev, st.st_ino) if st.st_nlink > 1 and st.st_ino else None
+                    except OSError:
+                        pass
+                    if ino and ino in seen_inodes and seen_inodes[ino].exists():
+
+                        try:
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            if dst.exists():
+                                os.remove(dst)
+                            os.link(seen_inodes[ino], dst)
+                        except OSError:
+                            _copy_verified(src, dst, e.size, stop, lambda n: None)
+                        done_bytes += e.size
+                    else:
+                        resumed = False
+                        if dst.exists() and dst.stat().st_size == e.size:
+
+                            resumed = _sha256_of(dst, stop) == _sha256_of(src, stop)
+                        if resumed:
+                            done_bytes += e.size
+                        else:
+                            def tick(n, group=e.group, rel=e.rel, idx=index):
+                                nonlocal done_bytes
+                                done_bytes += n
+                                progress(rel, group, idx)
+                            before = done_bytes
+                            try:
+                                _copy_verified(src, dst, e.size, stop, tick)
+                            except BaseException:
+                                done_bytes = before
+                                raise
+                    if ino:
+                        seen_inodes[ino] = dst
+                    try:
+                        os.remove(src)
+                    except OSError as err:
+                        raise MoveError("io", f"Litor copied {src.name} but could not remove the old copy.", f"{type(err).__name__}: {err}") from err
+                _prune(src.parent, old)
+                files_moved += 1
+                left[e.group] -= 1
+            if left[e.group] == 0:
+                moved_groups.append(e.group)
+                repoint()
+        repoint()
+        state.update(state="done", finished=now())
+        _clear_state(old, new)
+        return {"done": True, "stopped": False, "moved": moved_groups, "remaining": [], "bytes_moved": done_bytes, "total_bytes": total,
+                "files_moved": files_moved, "same_drive": same}
+    except Stopped:
+        repoint()
+        state.update(state="stopped")
+        if files_moved:
+            _save_state(old, new, **state)
+        else:
+            _clear_state(old, new)
+        remaining = [g for g, n in left.items() if n > 0]
+        return {"done": False, "stopped": True, "moved": moved_groups, "remaining": remaining, "bytes_moved": done_bytes, "total_bytes": total,
+                "files_moved": files_moved, "same_drive": same}
+    except MoveError as err:
+        repoint()
+        state.update(state="failed", error=err.code)
+        if files_moved:
+            _save_state(old, new, **state)
+        else:
+            _clear_state(old, new)
+        err.summary = {"moved": moved_groups, "remaining": [g for g, n in left.items() if n > 0], "bytes_moved": done_bytes, "total_bytes": total,
+                       "files_moved": files_moved}
+        raise
 
 def leave(old: Path, new: Path, *, configs: list[Path] | None = None) -> dict:
     old, new = Path(old), Path(new)

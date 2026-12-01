@@ -158,6 +158,24 @@ def initialize(profile: str) -> list[str]:
             raise ProfileError(f"recipe {name!r} exists with a different kind; choose another name")
     return created
 
+def load(profile: str, name: str) -> tuple[dict, str]:
+    path = _path(profile, name)
+    try:
+        details = path.lstat()
+        if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_BYTES:
+            raise ProfileError("recipe must be a regular file under 64 KiB", 5)
+        if os.name == "posix" and (posix_owner.owner_only_wrong(path, details)):
+            raise ProfileError(posix_owner.owner_only_text("recipe file must be owner-only (mode 0600)", path), 5)
+        data = path.read_bytes()
+        value = json.loads(data.decode("utf-8-sig"))
+    except FileNotFoundError:
+        raise ProfileError(f"recipe {name!r} is missing; use litor ops init --profile {profile}", 5) from None
+    except (OSError, UnicodeError, ValueError) as exc:
+        if isinstance(exc, ProfileError):
+            raise
+        raise ProfileError(f"cannot read recipe ({type(exc).__name__})", 5) from None
+    return _validate(value, profile, name), profiles._revision(data)
+
 def list_recipes(profile: str) -> list[dict]:
     directory = _directory(profile)
     if not directory.exists():
@@ -315,3 +333,80 @@ def plan(profile: str, name: str) -> dict:
             "recipe": name, "recipe_revision": revision,
             "kind": kind, "operation": operation, "would_execute": False}
 
+def run(profile: str, name: str, *, exclusive_ack: bool = False,
+        expected_revision: str | None = None,
+        expected_profile_revision: str | None = None,
+        expected_owner_id: str | None = None,
+        expected_instance_id: str | None = None,
+        expected_source_sha256: str | None = None) -> dict:
+    recipe, revision = load(profile, name)
+    if expected_revision is not None and revision != expected_revision:
+        raise ProfileError("recipe changed after preview; plan it again before running", 6)
+    if expected_profile_revision is not None and profiles.load(profile)[1] != expected_profile_revision:
+        raise ProfileError("profile changed after preview; plan it again before running", 6)
+    kind = recipe["kind"]
+    if kind == "runtime.restart":
+        from litor_ctl import runtime
+        if (expected_owner_id is None) != (expected_instance_id is None):
+            raise ProfileError("restart recipe needs both reviewed owner and instance IDs")
+        if any(value is not None for value in (expected_owner_id, expected_instance_id,
+                                               expected_source_sha256)):
+            preflight = runtime.plan_restart(profile)
+            if not preflight["ok"]:
+                raise ProfileError(preflight.get("error", "restart preflight failed"),
+                                   preflight.get("exit_code", 6))
+            if expected_owner_id is not None and preflight["current_owner_id"] != expected_owner_id:
+                raise ProfileError("owner_changed_after_restart_plan", 6)
+            if expected_instance_id is not None and preflight["current_instance_id"] != expected_instance_id:
+                raise ProfileError("instance_changed_after_restart_plan", 6)
+            if (expected_source_sha256 is not None and
+                    preflight["candidate_source_sha256"] != expected_source_sha256):
+                raise ProfileError("source_changed_after_preview", 6)
+    elif any(value is not None for value in (expected_owner_id, expected_instance_id,
+                                             expected_source_sha256)):
+        raise ProfileError("owner, instance and source preconditions require a restart recipe")
+    if kind == "engine.calibrate.measure" and not exclusive_ack:
+        raise ProfileError("calibration recipe requires --exclusive for each run")
+    from litor_ctl import journal
+    profile_revision = profiles.load(profile)[1]
+    record = journal.begin(profile, name, kind, revision, profile_revision,
+                           intent=dict(recipe["params"]))
+    try:
+        if kind == "runtime.restart":
+            from litor_ctl import runtime
+            kwargs = {"startup_wait": recipe["params"]["startup_wait_s"]}
+            if expected_profile_revision is not None:
+                kwargs["expected_profile_revision"] = expected_profile_revision
+            if expected_owner_id is not None:
+                kwargs["expected_owner_id"] = expected_owner_id
+                kwargs["expected_instance_id"] = expected_instance_id
+            if expected_source_sha256 is not None:
+                kwargs["expected_source_sha256"] = expected_source_sha256
+            result = runtime.restart(profile, **kwargs)
+        elif kind == "engine.calibrate.measure":
+            from litor_ctl import calibration
+            directory = Path(recipe["params"]["report_dir"])
+            _private_mkdir(directory, exist_ok=True)
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                raise ProfileError("report_dir must be a directory, not a symlink", 5)
+            report_path = directory / f"calibration-{uuid.uuid4().hex}.json"
+            report = calibration.measure(profile, report_path, exclusive_ack=True,
+                                         say=lambda message: print(message, file=sys.stderr))
+            result = {"ok": True, "report_path": str(report_path), "report": report,
+                      "requires_review_before_apply": True}
+        else:
+            from litor_ctl.doctor import inspect as inspect_components
+            path, _, _ = profiles.resolve(profile)
+            report = inspect_components(path, profile_id=profile, live=recipe["params"].get("live", False))
+            result = {"ok": report["ok"], "report": report}
+    except BaseException as exc:
+        unknown = isinstance(exc, (KeyboardInterrupt, SystemExit)) or \
+            (isinstance(exc, ProfileError) and exc.exit_code == 8)
+        journal.finish(profile, record["operation_id"], "completion_unknown" if unknown else "failed",
+                       {"error_type": type(exc).__name__,
+                        "exit_code": exc.exit_code if isinstance(exc, ProfileError) else 130 if unknown else 6})
+        raise
+    journal.finish(profile, record["operation_id"], "succeeded" if result["ok"] else "failed",
+                   journal.compact_result(kind, result))
+    return {"profile": profile, "recipe": name, "recipe_revision": revision,
+            "kind": kind, "operation_id": record["operation_id"], "result": result}

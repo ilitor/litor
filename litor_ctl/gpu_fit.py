@@ -17,6 +17,9 @@ def _round1(x: float) -> float:
 
 BACKEND_VENDOR = {"cuda": "nvidia", "hip": "amd", "sycl": "intel", "metal": "apple"}
 VENDOR_NAME = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel", "apple": "Apple"}
+SECOND_MODEL_SENTENCE = ("Running two models at the same time, one on each make of graphics card, is not supported yet. "
+                         "Litor runs one model at a time on the cards of one make.")
+
 def vendor_of_backend(backend: str | None) -> str | None:
     return BACKEND_VENDOR.get(str(backend or "").lower())
 

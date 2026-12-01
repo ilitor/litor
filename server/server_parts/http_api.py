@@ -471,6 +471,23 @@ def check_request_sampling(req) -> None:
         if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
 
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "inkling2": "inkling-2-mini"}
+
+MODEL_CARD_SAMPLING = {
+
+    "qwen4exp": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+                 "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+
+    "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
+                  "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+
+    "qwen35": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+               "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
+
+    "inkling2": {"thinking": {"temperature": 0.8, "top_p": 0.95, "top_k": 40, "presence_penalty": 0.5},
+                 "instruct": {"temperature": 0.7, "top_p": 0.95, "top_k": 40, "presence_penalty": 0.4}},
+}
+
 CARD_PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty")
 
 def model_card_sampling(arch, thinking, greedy=False) -> dict:

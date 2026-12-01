@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from litor_ctl import profiles
@@ -144,9 +145,92 @@ def _import_problem(plan: dict) -> str:
         text += " " + holds
     return text
 
+def _models_move(a: argparse.Namespace) -> int:
+    from litor_ctl import discovery, models, models_move as mm
+    machine = a.output in ("json", "jsonl")
+    old = Path(a.source) if a.source else discovery.data_dir(Path.home() / "Litor")[0]
+    if a.status or a.resume or a.leave:
+        return _models_move_unfinished(a, old)
+    if not a.to:
+        print("litor: name the new folder, or use --resume / --leave / --status for an interrupted move.", file=sys.stderr)
+        return 2
+    new = Path(a.to).expanduser()
+    if a.plan:
+        result = mm.plan(old, new)
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": result["ok"], "plan": result}, ensure_ascii=False, allow_nan=False))
+        else:
+            print(result["issue"]["message"] if result["issue"] else
+                  f"{len(result['models'])} model(s), {result['models_bytes'] / 1e9:.1f} GB; {result['free_bytes'] / 1e9:.1f} GB free in {new}.")
+        return 0 if result["ok"] else 5
+    try:
+        installs = [models.resolve_install(a.install_dir)[0]] if a.install_dir else [p for p, _s in models.all_installs()]
+    except Exception:
+        installs = []
+    configs = [c for i in installs for c in mm.config_files(i)]
+    cancel = Path(a.cancel_file) if a.cancel_file else None
+
+    def show(event: dict) -> None:
+        if a.output == "jsonl":
+            print(json.dumps(event, ensure_ascii=False, allow_nan=False), flush=True)
+        elif not machine:
+            print(f"\r{event['done'] / 1e9:.1f} of {event['total'] / 1e9:.1f} GB  {event['file']}", end="", flush=True)
+    try:
+        summary = mm.move(old, new, on_progress=show, cancelled=(lambda: cancel.exists()) if cancel else None, configs=configs)
+    except mm.MoveError as e:
+        extra = getattr(e, "summary", {})
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": e.code, "message": str(e), "details": e.details}, **extra}, ensure_ascii=False))
+        else:
+            print(f"\nlitor: {e} {e.details}".rstrip(), file=sys.stderr)
+        return 5
+    if machine:
+        print(json.dumps({"schema_version": 1, "ok": True, "event": "result", **summary}, ensure_ascii=False))
+    else:
+        print("\n" + ("Your models are moved." if summary["done"] else "Moving stopped. Nothing was lost."))
+    return 0 if summary["done"] else 6
+
 def _interrupted_words(st: dict) -> str:
     return (f"A move of your models was interrupted. They are in {st['from']} and {st['to']}. "
             "Finish it: litor models move --resume. Leave it (keep the models in the first folder): litor models move --leave.")
+
+def _models_move_unfinished(a: argparse.Namespace, old: Path) -> int:
+    from litor_ctl import models, models_move as mm
+    machine = a.output in ("json", "jsonl")
+    st = mm.interrupted(old)
+    if a.status:
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": True, "interrupted": st}, ensure_ascii=False, allow_nan=False))
+        else:
+            print(_interrupted_words(st) if st else "No move was interrupted.")
+        return 0
+    if not st:
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": "nothing", "message": "No move was interrupted.", "details": ""}}))
+        else:
+            print("litor: no move was interrupted.", file=sys.stderr)
+        return 5
+    try:
+        installs = [models.resolve_install(a.install_dir)[0]] if a.install_dir else [p for p, _s in models.all_installs()]
+    except Exception:
+        installs = []
+    configs = [c for i in installs for c in mm.config_files(i)]
+    if a.leave:
+        try:
+            result = mm.leave(Path(st["from"]), Path(st["to"]), configs=configs)
+        except mm.MoveError as e:
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": e.code, "message": str(e), "details": e.details}}, ensure_ascii=False))
+            else:
+                print(f"litor: {e} {e.details}".rstrip(), file=sys.stderr)
+            return 5
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": True, "event": "result", "left": True, **result}, ensure_ascii=False))
+        else:
+            print(f"Done. Your models stay in {st['from']}; the partial copies in {st['to']} were removed.")
+        return 0
+    a.to, a.source, a.resume, a.status, a.leave = st["to"], st["from"], False, False, False
+    return _models_move(a)
 
 def _import_words(plan: dict) -> str:
     cand = plan.get("candidate_selection") or {}
@@ -265,6 +349,75 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
             "notes": [line for line in notes.getvalue().splitlines() if line]}
     return plan, server_args
 
+def _serve_error(a: argparse.Namespace, message: str, code: int = 2) -> int:
+    if a.output == "jsonl":
+        print(json.dumps({"schema_version": 1, "event": "failed", "at": time.time(),
+                          "exit_code": code, "error": {"message": message}},
+                         ensure_ascii=False, allow_nan=False))
+        return code
+    return _error(message, code, a.output == "json")
+
+def _serve_jsonl(server_main, args: list[str], plan: dict, *, quiet: bool = False) -> int:
+    output = sys.stdout
+    output_open = True
+    ready = False
+    stopped = False
+    fields = {"starting": ("profile", "model_id", "pid"),
+              "ready": ("instance_id", "pid", "api_url", "bound_host", "bound_port",
+                        "model_id", "model_state", "api_state"),
+              "stopping": ("instance_id", "reason"),
+              "draining": ("instance_id", "pending_requests", "deadline_s"),
+              "stopped": ("instance_id", "reason", "drained", "cancelled_requests", "exit_code"),
+              "failed": ("phase", "exit_code")}
+
+    def emit(kind: str, values: dict) -> None:
+        nonlocal output_open, ready, stopped
+        if kind not in fields:
+            return
+        ready |= kind == "ready"
+        stopped |= kind == "stopped"
+        if not output_open:
+            return
+        record = {"schema_version": 1, "event": kind, "at": time.time(),
+                  **{key: values[key] for key in fields[kind] if key in values}}
+        try:
+            output.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+            output.flush()
+        except BrokenPipeError:
+
+            output_open = False
+
+    emit("starting", {"profile": plan["profile"], "model_id": plan["model_name"], "pid": os.getpid()})
+    try:
+        with (open(os.devnull, "w", encoding="utf-8") if quiet else
+              contextlib.nullcontext(sys.stderr)) as human_output:
+            with contextlib.redirect_stdout(human_output):
+                result = server_main(args, lifecycle_event=emit, interrupt_exit_code=130)
+    except SystemExit as exc:
+        result = exc.code if type(exc.code) is int else 6
+        if result == 0 and not ready:
+            result = 6
+        if not isinstance(exc.code, int):
+            print("litor: foreground service startup failed; inspect the profile and component checks",
+                  file=sys.stderr)
+        emit("failed", {"phase": "startup" if not ready else "running", "exit_code": result})
+        return result
+    except KeyboardInterrupt:
+        emit("failed", {"phase": "startup" if not ready else "running", "exit_code": 130})
+        return 130
+    except Exception as exc:
+        print(f"litor: foreground service failed ({type(exc).__name__})", file=sys.stderr)
+        emit("failed", {"phase": "startup" if not ready else "running", "exit_code": 6})
+        return 6
+    if not ready:
+        emit("failed", {"phase": "startup", "exit_code": result or 6})
+        return result or 6
+    if not stopped:
+        emit("failed" if result else "stopped",
+             {"phase": "running", "exit_code": result,
+              "reason": "normal", "drained": result == 0})
+    return result
+
 def _serve_foreground(server_main, args: list[str], plan: dict, *, output: str, quiet: bool) -> int:
     if output == "jsonl":
         return _serve_jsonl(server_main, args, plan, quiet=quiet)
@@ -320,6 +473,70 @@ def _serve(a: argparse.Namespace) -> int:
         return _serve_foreground(server_main, args, plan, output=a.output, quiet=a.quiet)
     finally:
         os.close(lease)
+
+def _profile_command(a: argparse.Namespace) -> int:
+    machine = a.output == "json"
+    if a.profile_command == "create":
+        saved, revision = profiles.create(a.name, a.from_config)
+        return _success({"profile": saved, "revision": revision}, machine=machine,
+                        human=f"Saved profile {a.name} at revision {revision}")
+    if a.profile_command == "list":
+        items = profiles.list_profiles()
+        human = "\n".join(f"{item['id']}  {item.get('revision', item.get('error'))}" for item in items) or "No saved profiles"
+        return _success({"profiles": items}, machine=machine, human=human)
+    saved, revision = profiles.load(a.name)
+    if a.profile_command == "use-config":
+        proposed, previous = profiles.propose_source(a.name, a.from_config)
+        if previous != revision:
+            raise ProfileError("profile changed during source preview; plan it again", 6)
+        if a.if_revision is not None and a.if_revision != previous:
+            raise ProfileError("profile changed after preview; plan it again before selecting a config", 6)
+        change = {"before": saved["source_config"], "after": proposed["source_config"]}
+        if a.plan:
+            return _success({"profile": a.name, "revision": previous, "source_config": change,
+                             "model_name": profiles.read_run_config(Path(proposed["source_config"])).get("model_name"),
+                             "would_save": change["before"] != change["after"]}, machine=machine,
+                            human=f"Config: {change['before']} -> {change['after']}")
+        saved, revision = profiles.save(a.name, proposed, expected_revision=previous)
+        return _success({"profile": saved, "previous_revision": previous, "revision": revision,
+                         "source_config": change}, machine=machine,
+                        human=f"Saved source config for {a.name}: {change['before']} -> {change['after']}; "
+                              "running instance unchanged")
+    if a.profile_command == "set":
+        proposed, previous = profiles.propose_values(a.name, a.assignments)
+        changes = {key: {"before": saved["overrides"].get(key), "after": value}
+                   for key, value in proposed["overrides"].items() if saved["overrides"].get(key) != value}
+        if a.plan:
+            return _success({"profile": a.name, "revision": previous, "changes": changes,
+                             "would_save": bool(changes)}, machine=machine)
+        saved, revision = profiles.save(a.name, proposed, expected_revision=previous)
+        return _success({"profile": saved, "previous_revision": previous, "revision": revision,
+                         "changes": changes}, machine=machine,
+                        human=f"Saved profile {a.name}: {previous} -> {revision}\n" +
+                              "\n".join(f"  {key}: {value['before']!r} -> {value['after']!r}" for key, value in changes.items()))
+    if a.profile_command == "edit":
+        previous_value = saved
+        saved, previous, revision = profiles.edit(a.name)
+        changes = {key: {"before": previous_value.get(key), "after": saved.get(key)}
+                   for key in saved if previous_value.get(key) != saved.get(key)}
+        return _success({"profile": saved, "previous_revision": previous, "revision": revision,
+                         "changes": changes}, machine=machine,
+                        human=f"Saved profile {a.name}: {previous} -> {revision}")
+    if a.profile_command == "history":
+        entries = profiles.history(a.name)
+        return _success({"profile": a.name, "history": entries}, machine=machine,
+                        human="\n".join(f"{item['revision']}  {'current' if item.get('current') else 'saved'}"
+                                        for item in entries))
+    if a.profile_command == "rollback":
+        saved, previous, revision = profiles.rollback(a.name, a.to)
+        return _success({"profile": saved, "previous_revision": previous, "revision": revision}, machine=machine,
+                        human=f"Restored profile {a.name}: {previous} -> {revision}; running instances are unchanged")
+    result = {"profile": saved, "revision": revision}
+    if a.profile_command == "validate" or a.effective:
+        plan, _ = _launch_plan(a.name)
+        result["plan"] = plan
+    return _success(result, machine=machine, human=(f"Profile {a.name} is valid at revision {revision}"
+                    if a.profile_command == "validate" else None))
 
 def _doctor(a: argparse.Namespace) -> int:
     machine = a.output == "json"
@@ -698,6 +915,211 @@ def _engine_log_hint(profile: str) -> list[str]:
     tail = lines[-3:]
     return [f"engine log: {log}"] + [f"  {line[:300]}" for line in tail]
 
+def _ops(a: argparse.Namespace) -> int:
+    from litor_ctl import journal, recipes
+    machine = a.output == "json"
+    action = a.ops_command
+    if action == "init":
+        created = recipes.initialize(a.profile)
+        return _success({"profile": a.profile, "created": created}, machine=machine,
+                        human=("Created: " + ", ".join(created) if created else "Recipes already initialized"))
+    if action == "list":
+        items = recipes.list_recipes(a.profile)
+        return _success({"profile": a.profile, "recipes": items}, machine=machine,
+                        human="\n".join(f"{item['id']}  {item.get('kind', item.get('error'))}" for item in items)
+                              or "No recipes; use litor ops init --profile NAME")
+    if action == "runs":
+        runs = journal.list_runs(a.profile, limit=a.limit)
+        return _success({"profile": a.profile, "runs": runs}, machine=machine,
+                        human="\n".join(f"{item['operation_id']}  {item.get('state', item.get('error'))}"
+                                        for item in runs) or "No operation runs recorded")
+    if action == "result":
+        record = journal.load(a.profile, a.operation_id)
+        return _success({"record": record}, machine=machine)
+    if action == "create":
+        recipe, revision = recipes.create(a.profile, a.name, a.kind)
+        return _success({"recipe": recipe, "revision": revision}, machine=machine,
+                        human=f"Created recipe {a.name} ({a.kind}) at {revision}")
+    if action == "show":
+        recipe, revision = recipes.load(a.profile, a.name)
+        return _success({"recipe": recipe, "revision": revision}, machine=machine)
+    if action == "edit":
+        recipe, previous, revision = recipes.edit(a.profile, a.name)
+        return _success({"recipe": recipe, "previous_revision": previous, "revision": revision},
+                        machine=machine, human=f"Saved recipe {a.name}: {previous} -> {revision}")
+    if action == "set":
+        recipe, revision = recipes.propose_value(a.profile, a.name, a.assignment)
+        if a.plan:
+            current, _ = recipes.load(a.profile, a.name)
+            return _success({"recipe": recipe, "revision": revision, "would_save": recipe != current}, machine=machine)
+        saved, new_revision = recipes.save(a.profile, a.name, recipe, revision)
+        return _success({"recipe": saved, "previous_revision": revision, "revision": new_revision},
+                        machine=machine, human=f"Saved recipe {a.name}: {revision} -> {new_revision}")
+    if action == "history":
+        entries = recipes.history(a.profile, a.name)
+        return _success({"profile": a.profile, "recipe": a.name, "history": entries}, machine=machine,
+                        human="\n".join(f"{item['revision']}  {'current' if item.get('current') else 'saved'}"
+                                        for item in entries))
+    if action == "rollback":
+        recipe, previous, revision = recipes.rollback(a.profile, a.name, a.to)
+        return _success({"recipe": recipe, "previous_revision": previous, "revision": revision},
+                        machine=machine, human=f"Restored recipe {a.name}: {previous} -> {revision}")
+    if action == "plan":
+        plan = recipes.plan(a.profile, a.name)
+        ok = plan["operation"]["ok"]
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": ok, "plan": plan}, ensure_ascii=False, allow_nan=False))
+        else:
+            print(json.dumps(plan, indent=2, ensure_ascii=False))
+        return 0 if ok else plan["operation"].get("exit_code", 5)
+    recipe, _ = recipes.load(a.profile, a.name)
+    if a.exclusive and recipe["kind"] != "engine.calibrate.measure":
+        return _error("--exclusive applies only to calibration recipes", 2, machine)
+    with contextlib.redirect_stdout(sys.stderr):
+        operation = recipes.run(a.profile, a.name, exclusive_ack=a.exclusive,
+                                expected_revision=a.if_revision,
+                                expected_profile_revision=a.if_profile_revision,
+                                expected_owner_id=a.if_owner_id,
+                                expected_instance_id=a.if_instance_id,
+                                expected_source_sha256=a.if_source_sha256)
+    ok = operation["result"]["ok"]
+    if machine:
+        print(json.dumps({"schema_version": 1, "ok": ok, "operation": operation},
+                         ensure_ascii=False, allow_nan=False))
+    else:
+        print(json.dumps(operation, indent=2, ensure_ascii=False))
+    return 0 if ok else operation["result"].get("exit_code", 5)
+
+def _timeskip(a: argparse.Namespace) -> int:
+    from litor_ctl import time_skip
+
+    def state_root() -> Path:
+        if getattr(a, "state_dir", None):
+            return Path(a.state_dir)
+        env = os.environ.get("LITOR_TIMESKIP_DIR")
+        if env:
+            return Path(env)
+        from litor_ctl.paths import state_base
+        return state_base() / "time-skip"
+
+    store = time_skip.TimeSkipStore(state_root())
+
+    if a.timeskip_command == "list":
+        runs = store.list()
+        if a.output == "json":
+            return _success({"runs": runs}, machine=True)
+        if not runs:
+            print("no Time-skip runs recorded")
+            return 0
+        for r in runs:
+            decision = (r.get("decision") or {}).get("outcome") or "-"
+            print(f"{r['id'][:12]}  {str(r.get('state','?')):<18} {decision:<12} "
+                  f"{(r.get('prompt') or '')[:48]}")
+        return 0
+
+    if a.timeskip_command == "status":
+        try:
+            data = store.get(a.run_id)
+        except time_skip.TimeSkipError as e:
+            return _error(str(e), 2, a.output == "json")
+        if a.output == "json":
+            return _success({"run": data}, machine=True)
+        print(f"run       {data['id']}")
+        print(f"state     {data['state']}")
+        print(f"workspace {data['workspace']}")
+        print(f"prompt    {data['prompt']}")
+        for cp in data.get("checkpoints", []):
+            outcomes = ", ".join(f"{c['id']}={c['outcome']}" for c in cp.get("checks", [])) or "no checks"
+            print(f"  {cp['id']:<16} {cp['digest'][:12]}  {outcomes}")
+        for att in data.get("attempts", []):
+            print(f"  attempt {att['index']}: {att.get('decision')} - {att.get('reason','')}")
+        dec = data.get("decision") or {}
+        if dec:
+            print(f"decision  {dec.get('outcome')} ({dec.get('reason')})")
+            print(f"retained  {dec.get('retained')}")
+            if dec.get("needs_user_review"):
+                print("          needs user review: the evidence does not justify an automatic choice")
+        return 0
+
+    if a.timeskip_command == "apply":
+        try:
+            data = store.get(a.run_id)
+        except time_skip.TimeSkipError as e:
+            return _error(str(e), 2, a.output == "json")
+        run = _reopen_run(store, data)
+        destination = Path(a.workspace) if a.workspace else None
+        try:
+            if a.restore:
+                outcome = run.restore_original(destination)
+                if a.output == "json":
+                    return _success({"restore": outcome}, machine=True)
+                print(f"restored {outcome['checkpoint']} to {destination or data['workspace']}")
+                return 0
+            outcome = run.apply(destination, dry_run=a.dry_run, attempt=a.attempt)
+        except time_skip.TimeSkipError as e:
+            return _error(str(e), 2, a.output == "json")
+        if outcome.get("conflict"):
+
+            return _error(outcome["reason"], 6, a.output == "json")
+        if not outcome.get("applied") and not outcome.get("dry_run"):
+            return _error(outcome.get("reason", "apply did not complete"), 6, a.output == "json")
+        if a.output == "json":
+            return _success({"apply": outcome}, machine=True)
+        if outcome.get("dry_run"):
+            print("would write: " + (", ".join(outcome.get("would_write") or []) or "(nothing)"))
+            if outcome.get("would_remove"):
+                print("would remove: " + ", ".join(outcome["would_remove"]))
+            return 0
+        print("applied " + (", ".join(outcome.get("wrote") or []) or "(no changes)"))
+        print(f"rollback copy: {outcome.get('rollback')}")
+        return 0
+
+    workspace = Path(a.workspace)
+    if not workspace.is_dir():
+        return _error(f"workspace is not a directory: {workspace}", 2, a.output == "json")
+    try:
+        checks = store.load_checks(workspace)
+    except (time_skip.TimeSkipError, ValueError, OSError) as e:
+        return _error(f"could not read .litor/checks.json: {e}", 2, a.output == "json")
+    if not checks:
+        print("litor: no checks are declared for this workspace (.litor/checks.json); the run "
+              "will checkpoint and report inconclusive rather than claim an improvement",
+              file=sys.stderr)
+
+    run = time_skip.TimeSkipRun(state_root(), workspace, a.prompt, checks, max_attempts=a.attempts)
+
+    def revise(candidate: Path, prompt: str, attempt: int):
+        if not a.revise_command:
+            return None
+        env = {**os.environ, "LITOR_TIMESKIP_PROMPT": prompt,
+               "LITOR_TIMESKIP_ATTEMPT": str(attempt)}
+        proc = subprocess.run(a.revise_command, shell=True, cwd=str(candidate), env=env,
+                              capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            raise time_skip.TimeSkipError(
+                f"the revision command failed (exit {proc.returncode}): "
+                f"{(proc.stderr or proc.stdout or '')[-300:]}")
+        return (proc.stdout or "").strip()[-500:] or None
+
+    result = run.run(revise)
+    if a.output == "json":
+        if result["state"] in ("failed", "interrupted"):
+            return _error(result.get("error") or result["state"], 6, True)
+        return _success({"run": result}, machine=True)
+    print(f"run {result['id']} -> {result['state']}")
+    for att in result.get("attempts", []):
+        print(f"  attempt {att['index']}: {att.get('decision')} - {att.get('reason','')}")
+    dec = result.get("decision") or {}
+    if dec:
+        print(f"  decision: {dec.get('outcome')} ({dec.get('reason')})")
+        if dec.get("needs_user_review"):
+            print("  the evidence does not justify an automatic choice; compare and select")
+    print(f"  inspect: litor timeskip status {result['id']}")
+    print(f"  preview: litor timeskip apply {result['id']} --dry-run")
+    if result["state"] in ("failed", "interrupted"):
+        return _error(result.get("error") or result["state"], 6, False)
+    return 0
+
 def _reopen_run(store, data: dict):
     from litor_ctl import time_skip
     run = time_skip.TimeSkipRun(store.root, Path(data["workspace"]), data["prompt"], [],
@@ -1062,6 +1484,25 @@ def _install(a: argparse.Namespace) -> int:
         env.setdefault("LITOR_INSTALL_DIR", str(install_root()))
     return subprocess.call([sys.executable, str(installer), "--update" if a.update else "--setup", *extra],
                            cwd=str(installer.parent), env=env)
+
+def _access_retry(a: argparse.Namespace, error: BaseException) -> int | None:
+    try:
+        from litor_ctl import private_files
+    except ImportError:
+        return None
+    if not (isinstance(error, PermissionError) or "PermissionError" in str(error)):
+        return None
+    as_json = bool(getattr(a, "json", False) or getattr(a, "output", None) in ("json", "jsonl"))
+    in_use = private_files.is_sharing_violation(error)
+    if getattr(a, "_access_retried", False):
+        message = private_files.IN_USE_MESSAGE if in_use else private_files.ACCESS_MESSAGE
+        return _error(f"{message} (details: {error})", 5, as_json)
+    a._access_retried = True
+    if in_use:
+        time.sleep(1.5)
+    else:
+        private_files.repair_known_roots()
+    return _run(a)
 
 def _repair_access(a: argparse.Namespace) -> int:
     from litor_ctl import private_files

@@ -28,6 +28,18 @@ def gpu_total_mib() -> int:
     return _GPU_VRAM_MIB
 
 
+def qwen35_ctx_limit(model_bytes: int = 0, gpu_mib: int | None = None) -> int:
+    vram_mib = int(gpu_mib) if (isinstance(gpu_mib, (int, float)) and gpu_mib > 0) else gpu_total_mib()
+    weights_mib = (int(model_bytes) // MIB) if model_bytes > 0 else 7600
+    avail_mib = vram_mib - weights_mib - 2400
+    if avail_mib >= 6800:
+        return 131072
+    if avail_mib >= 3100:
+        return 65536
+    if avail_mib >= 1300:
+        return 32768
+    return 16384
+
 PROFILES = {
     "basico": {
         "id": "basico",
@@ -68,6 +80,30 @@ def normalize_profile(name: str | None) -> str:
     if isinstance(name, str) and name.lower() in PROFILES:
         return name.lower()
     return "mediano"
+
+
+def normalize_ctx(
+    ctx,
+    profile: str,
+    is_lfm2: bool = False,
+    fast_gpu: bool = True,
+    is_qwen35: bool = False,
+    model_bytes: int = 0,
+    gpu_mib: int | None = None,
+) -> int:
+    limit = qwen35_ctx_limit(model_bytes, gpu_mib) if is_qwen35 else (128000 if is_lfm2 else (262144 if fast_gpu else 172032))
+    if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) and int(ctx) >= 4096:
+        return min(int(ctx), limit)
+    default_ctx = min(32768, limit) if is_qwen35 else PROFILES[normalize_profile(profile)]["default_ctx"]
+    return min(default_ctx, limit)
+
+
+def normalize_parallel(parallel, is_lfm2: bool = False, is_qwen35: bool = False) -> int:
+    if is_lfm2 or is_qwen35:
+        return 1
+    if isinstance(parallel, (int, float)) and not isinstance(parallel, bool) and int(parallel) >= 1:
+        return max(1, min(int(parallel), 16))
+    return 1
 
 
 def strip_parallel_args(args: list[str]) -> list[str]:

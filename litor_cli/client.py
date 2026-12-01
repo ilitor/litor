@@ -4,6 +4,7 @@ import json
 import math
 import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -345,3 +346,179 @@ def _replica_stage_samples(value: Any, replica_stages: list[dict]) -> list[dict]
         rows.append({"replica": replica, **(_stage_sample(raw, counts.get(replica, 0)) or {})})
     return rows
 
+def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
+    instance, model = _object(raw.get("instance")), _object(raw.get("model"))
+    work, rates = _object(raw.get("work")), _object(raw.get("rates"))
+    topology, ram = _object(raw.get("topology")), _object(raw.get("ram"))
+    quality, totals = _object(raw.get("quality")), _object(raw.get("totals"))
+    activity = _activity(raw.get("activity"))
+    stages = _stage_rows(topology.get("stages"))
+    replica_devices = _replica_devices(topology.get("replica_devices"))
+    replica_stages = _replica_stages(topology.get("replica_stages"), replica_devices)
+    batch = _batch_sample(work)
+    replica_batches = _replica_batches(work.get("replica_batches"))
+    replica_mode = (str(topology.get("mode") or "").startswith("replicas") or
+                    bool(replica_batches) or bool(replica_stages))
+    replica_stage_samples = (_replica_stage_samples(work.get("replica_stage_samples"), replica_stages)
+                             if replica_mode else [])
+    if replica_mode:
+        batch = None
+        stages = []
+    stage_sample = None if replica_mode else _stage_sample(work, len(stages))
+    safe_slots = _rows(work.get("slots"), ("slot", "group", "replica", "request_id", "state", "held_tokens",
+                                               "prompt_tokens", "prompt_read", "generated", "elapsed_s", "tok_s"), 64)
+    for row in safe_slots:
+        replica = row.get("replica")
+        row["replica"] = replica if type(replica) is int and 0 <= replica < 16 else None
+    safe_requests = _rows(work.get("requests"), ("id", "state", "queued_at", "admitted_at", "slot",
+                                                     "group", "replica", "prompt_tokens", "prompt_read",
+                                                     "generated", "first_engine_token_s"), 50)
+    for row in safe_requests:
+        replica = row.get("replica")
+        row["replica"] = replica if type(replica) is int and 0 <= replica < 16 else None
+    reported_slots = complete_slots({"slots": safe_slots, "slots_effective": _number(work.get("slots_effective"))})
+    occupied_slots = (sum(row["state"] != "idle" for row in reported_slots)
+                      if reported_slots is not None else None)
+    placement_resolved = topology.get("resolved") is True and bool(stages) and all(
+        row["device_index"] is not None for row in stages)
+    return {
+        "schema_version": 1, "source": _short(raw.get("source")), "sampled_at": _number(raw.get("sampled_at")),
+        "instance": {"id": _short(instance.get("id"), 64), "boot_time": _number(instance.get("boot_time")),
+                     "server": _short(instance.get("server")),
+                     "state": instance.get("state") if instance.get("state") in ("ready", "draining") else None},
+        "model": {"id": _short(model.get("id")),
+                  "loaded": model.get("loaded") if isinstance(model.get("loaded"), bool) else None,
+                  "context": _number(model.get("context"))},
+        "work": {**{k: _number(work.get(k)) for k in ("slots_requested", "slots_effective", "active", "queued",
+                                                       "waiting", "outside_slots", "groups",
+                                                       "requests_omitted", "max_queue", "admission_limit",
+                                                       "admission_reserved", "admission_rejected", "oldest_queue_s",
+                                                       "queue_timeout_s", "queue_timeouts",
+                                                       "client_disconnect_cancels")},
+                 **(batch or {"effective_rows_window": None, "batch_active_rows_window": None,
+                              "batch_sample_windows": None, "batch_sample_rows": None,
+                              "batch_sample_active_rows": None, "batch_sample_span_s": None,
+                              "batch_sample_age_s": None}),
+                 **(stage_sample or {"stage_in_flight": [], "stage_sample_span_s": None,
+                                    "stage_sample_age_s": None}),
+                 "occupied_slots": occupied_slots,
+                 "replica_batches": replica_batches,
+                 "replica_stage_samples": replica_stage_samples,
+                 "slots": safe_slots,
+                 "requests": safe_requests},
+        "rates": {k: _number(rates.get(k)) for k in ("answer_tok_s", "answer_window_s", "prefill_tok_s",
+                                                       "output_tokens_server_counter")},
+        "topology": {"mode": _short(topology.get("mode")), "configured_split": _short(topology.get("configured_split")),
+                     "selected_devices": _selected_devices(topology.get("selected_devices")),
+                     "replica_devices": replica_devices, "replica_stages": replica_stages,
+                     "resolved": placement_resolved,
+                     "stages": stages, "source": _short(topology.get("source"), 40)},
+        "devices": _rows(raw.get("devices"), ("index", "name", "mem_used", "mem_total", "util", "temp", "power",
+                                              "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width", "pcie_width_max"),
+                         16),
+        "ram": {"used": _number(ram.get("used")), "total": _number(ram.get("total"))},
+        "recent": _rows(raw.get("recent"), ("id", "time", "duration_s", "finish", "prompt_tokens",
+                                           "reused", "output_tokens", "prompt_ms", "decode_ms",
+                                           "first_engine_token_s"), 50),
+        "totals": {k: _number(totals.get(k)) for k in ("since", "requests", "prompt_tokens", "output_tokens")},
+        "activity": activity,
+        "quality": {**{k: _short(quality.get(k)) for k in ("request_correlation", "per_device")},
+                    "telemetry": "unavailable" if raw.get("source") == "status-only" else "available",
+                    "batch_window_rows": "measured" if batch else "unavailable",
+                    "batch_window_source": "engine_bstat" if batch else None,
+                    "stage_in_flight": "measured_host_span" if stage_sample else "unavailable",
+                    "stage_in_flight_source": "engine_pstat_host_span" if stage_sample else None,
+                    "replica_stage_in_flight": ("measured_host_span" if any(
+                        row.get("stage_in_flight") for row in replica_stage_samples) else "unavailable"),
+                    "replica_stage_in_flight_source": ("engine_pstat_host_span" if any(
+                        row.get("stage_in_flight") for row in replica_stage_samples) else None),
+                    "placement": "reported" if placement_resolved else "partial" if stages else "unavailable"},
+    }
+
+def normalize_status_only(status: dict[str, Any]) -> dict[str, Any]:
+    concurrency = _object(status.get("concurrency"))
+    return {"schema_version": 1, "source": "status-only", "sampled_at": time.time(),
+            "instance": {"boot_time": _number(status.get("started")),
+                         "server": _short(status.get("service"))},
+            "model": {"id": _short(status.get("model")),
+                      "loaded": status.get("loaded") if isinstance(status.get("loaded"), bool) else None,
+                      "context": _number(status.get("cache_max_tokens"))},
+            "work": {"slots_effective": _number(concurrency.get("serving"))}}
+
+def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
+    live = metrics.get("live") if isinstance(metrics.get("live"), dict) else {}
+    engine = metrics.get("engine") if isinstance(metrics.get("engine"), dict) else {}
+    hardware = metrics.get("hardware") if isinstance(metrics.get("hardware"), dict) else {}
+    static = metrics.get("hardware_static") if isinstance(metrics.get("hardware_static"), dict) else {}
+    concurrency = status.get("concurrency") if isinstance(status.get("concurrency"), dict) else {}
+    slots = live.get("slots") if isinstance(live.get("slots"), list) else []
+    devices = hardware.get("gpus") if isinstance(hardware.get("gpus"), list) else []
+    safe_slots = []
+    for row in slots[:64]:
+        if isinstance(row, dict):
+            safe_slots.append({k: row.get(k) for k in ("slot", "group", "replica", "request_id", "state", "held_tokens",
+                                                       "prompt_tokens", "prompt_read", "generated", "elapsed_s", "tok_s")})
+    effective_slots = _number(concurrency.get("serving"))
+    reported_slots = complete_slots({"slots": safe_slots, "slots_effective": effective_slots})
+    safe_devices = []
+    for row in devices[:16]:
+        if isinstance(row, dict):
+            safe_devices.append({"index": row.get("index"), "name": _short(row.get("name")),
+                                 "mem_used": _number(row.get("mem_used")),
+                                 "mem_total": _number(row.get("mem_total")),
+                                 "util": _number(row.get("util")), "temp": _number(row.get("temp")),
+                                 "power": _number(row.get("power")), "power_limit": _number(row.get("power_limit")),
+
+                                 "pcie_gen": _number(row.get("pcie_gen")),
+                                 "pcie_gen_max": _number(row.get("pcie_gen_max")),
+                                 "pcie_width": _number(row.get("pcie_width")),
+                                 "pcie_width_max": _number(row.get("pcie_width_max"))})
+
+    if not safe_devices and static.get("gpu_count") == 1 and static.get("gpu_name"):
+        safe_devices = [{"index": 0, "name": _short(static.get("gpu_name")),
+                         "mem_used": _number(hardware.get("gpu_mem_used")),
+                         "mem_total": _number(hardware.get("gpu_mem_total")),
+                         "util": _number(hardware.get("gpu_util")), "temp": _number(hardware.get("gpu_temp")),
+                         "power": _number(hardware.get("gpu_power")), "power_limit": _number(hardware.get("gpu_power_limit")),
+                         "pcie_gen": _number(hardware.get("gpu_pcie_gen")),
+                         "pcie_gen_max": _number(hardware.get("gpu_pcie_gen_max")),
+                         "pcie_width": _number(hardware.get("gpu_pcie_width")),
+                         "pcie_width_max": _number(hardware.get("gpu_pcie_width_max"))}]
+    recent = []
+    for row in (metrics.get("requests") if isinstance(metrics.get("requests"), list) else [])[:50]:
+        if isinstance(row, dict):
+            recent.append({k: row.get(k) for k in ("id", "time", "duration_s", "finish", "prompt_tokens",
+                                                      "reused", "output_tokens", "prompt_ms", "decode_ms",
+                                                      "first_engine_token_s")})
+    return {"schema_version": 1, "source": "legacy-adapter", "sampled_at": _number(metrics.get("time")),
+            "instance": {"boot_time": _number(status.get("started")), "server": _short(status.get("service"))},
+            "model": {"id": _short(status.get("model")), "loaded": status.get("loaded") if isinstance(status.get("loaded"), bool) else None,
+                      "context": _number(status.get("cache_max_tokens"))},
+            "work": {"slots_requested": None, "slots_effective": effective_slots,
+                     "active": _number(live.get("running")) if "running" in live else (1 if live.get("state") in ("reading", "generating") else 0),
+                     "occupied_slots": (sum(row["state"] != "idle" for row in reported_slots)
+                                        if reported_slots is not None else None),
+                     "queued": _number(live.get("queued")), "waiting": _number(live.get("waiting")),
+                     "outside_slots": _number(live.get("outside_slots")), "slots": safe_slots,
+                     "groups": _number(engine.get("batch_groups")), "effective_rows_window": None,
+                     "batch_active_rows_window": None, "batch_sample_windows": None,
+                     "batch_sample_rows": None, "batch_sample_active_rows": None,
+                     "batch_sample_span_s": None, "batch_sample_age_s": None,
+                     "stage_in_flight": [], "stage_sample_span_s": None, "stage_sample_age_s": None,
+                     "requests": [], "requests_omitted": None, "max_queue": None,
+                     "admission_limit": None, "admission_reserved": None,
+                     "admission_rejected": None, "oldest_queue_s": None,
+                     "queue_timeout_s": None, "queue_timeouts": None,
+                     "client_disconnect_cancels": None},
+            "rates": {"answer_tok_s": _number(live.get("tok_s")),
+                      "answer_window_s": _number(live.get("tok_s_window_s")),
+                      "prefill_tok_s": _number(live.get("prefill_tok_s_mean"))},
+            "topology": {"mode": None, "stages": []}, "devices": safe_devices,
+            "ram": {"used": _number(hardware.get("ram_used")), "total": _number(hardware.get("ram_total"))},
+            "recent": recent, "totals": {k: _number(v) for k, v in
+                                          (metrics.get("totals") if isinstance(metrics.get("totals"), dict) else {}).items()
+                                          if k in ("since", "requests", "prompt_tokens", "output_tokens")},
+            "quality": {"request_correlation": "unavailable", "batch_window_rows": "unavailable",
+                        "batch_window_source": None,
+                        "stage_in_flight": "unavailable", "stage_in_flight_source": None,
+                        "per_device": "measured" if safe_devices else "unavailable"}}

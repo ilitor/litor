@@ -9,9 +9,98 @@ import struct
 import subprocess
 import sys
 import threading
+import time
+
 HISTORY = 60
 
 PCIE_KB_S_MAX = 150 << 20
+
+class _Nvml:
+    class Util(ctypes.Structure):
+        _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+    class Mem(ctypes.Structure):
+        _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+    def __init__(self, index=0):
+        self.lib = self.dev = None
+        names = ["nvml.dll", os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                                          "NVIDIA Corporation", "NVSMI", "nvml.dll")] if os.name == "nt" \
+            else ["libnvidia-ml.so.1", "libnvidia-ml.so"]
+        for n in names:
+            try:
+                self.lib = ctypes.CDLL(n)
+                break
+            except OSError:
+                continue
+        if self.lib is None:
+            return
+        try:
+            init = getattr(self.lib, "nvmlInit_v2", None) or self.lib.nvmlInit
+            if init() != 0:
+                self.lib = None
+                return
+            h = ctypes.c_void_p()
+            get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
+            if get(ctypes.c_uint(index), ctypes.byref(h)) != 0:
+                self.lib = None
+                return
+            self.dev = h
+        except (AttributeError, OSError):
+            self.lib = None
+
+    def ok(self):
+        return self.lib is not None and self.dev is not None
+
+    def _uint(self, fn, *args):
+        v = ctypes.c_uint()
+        try:
+            return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
+        except (AttributeError, OSError):
+            return None
+
+    def name(self):
+        buf = ctypes.create_string_buffer(96)
+        try:
+            if self.lib.nvmlDeviceGetName(self.dev, buf, ctypes.c_uint(96)) == 0:
+                return buf.value.decode(errors="replace")
+        except (AttributeError, OSError):
+            pass
+        return None
+
+    def read(self):
+        out = {}
+        u = self.Util()
+        try:
+            if self.lib.nvmlDeviceGetUtilizationRates(self.dev, ctypes.byref(u)) == 0:
+                out["util"] = u.gpu
+        except (AttributeError, OSError):
+            pass
+        m = self.Mem()
+        try:
+            if self.lib.nvmlDeviceGetMemoryInfo(self.dev, ctypes.byref(m)) == 0:
+                out["mem_used"], out["mem_total"] = m.used, m.total
+        except (AttributeError, OSError):
+            pass
+        out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))
+        mw = self._uint("nvmlDeviceGetPowerUsage")
+        out["power"] = mw / 1000.0 if mw is not None else None
+        lim = self._uint("nvmlDeviceGetEnforcedPowerLimit")
+        out["power_limit"] = lim / 1000.0 if lim is not None else None
+        out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")
+        out["pcie_gen_max"] = self._uint("nvmlDeviceGetMaxPcieLinkGeneration")
+        out["pcie_width"] = self._uint("nvmlDeviceGetCurrPcieLinkWidth")
+
+        out["pcie_width_max"] = self._uint("nvmlDeviceGetMaxPcieLinkWidth")
+        out["pcie_rx_mb"] = self._pcie_mb(1)
+        out["pcie_tx_mb"] = self._pcie_mb(0)
+        return out
+
+    def _pcie_mb(self, counter):
+        kb = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(counter))
+        if kb is not None and kb > PCIE_KB_S_MAX:
+            kb = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(counter))
+        return kb / 1024.0 if kb is not None and kb <= PCIE_KB_S_MAX else None
 
 SYSFS = "/sys"
 
@@ -403,6 +492,48 @@ _DM_LINK_RETRY = 0.0
 _DM_LINK_STARTED = False
 _DM_LINK_LOCK = threading.Lock()
 
+def _dm_link_map():
+    global _DM_LINK, _DM_LINK_STARTED
+    if _DM_LINK is not None:
+        return _DM_LINK
+    if os.name != "nt":
+        _DM_LINK = {}
+        return _DM_LINK
+    if time.monotonic() >= _DM_LINK_RETRY:
+        with _DM_LINK_LOCK:
+            if _DM_LINK is None and not _DM_LINK_STARTED:
+                _DM_LINK_STARTED = True
+                threading.Thread(target=_dm_link_query, daemon=True, name="dm-link").start()
+    return _DM_LINK if _DM_LINK is not None else {}
+
+def _dm_link_query():
+    global _DM_LINK, _DM_LINK_RETRY, _DM_LINK_STARTED
+    ps = ("Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Connected' } | "
+          "ForEach-Object { $id = $_.InstanceId; if ($id -match 'DEV_([0-9A-Fa-f]{4})') { $dev = $matches[1] } else { return }; "
+          "$v = foreach ($k in 'CurrentLinkSpeed','CurrentLinkWidth','MaxLinkSpeed','MaxLinkWidth') { "
+          "(Get-PnpDeviceProperty -InstanceId $id -KeyName ('DEVPKEY_PciDevice_' + $k) -ErrorAction SilentlyContinue).Data }; "
+          "Write-Output ('DEV_' + $dev + ' ' + ($v -join ' ')) }")
+    try:
+        done = subprocess.run(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
+                              text=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        _DM_LINK_RETRY = time.monotonic() + 60
+        _DM_LINK_STARTED = False
+        return
+    m = {}
+    for line in (done.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) == 5 and parts[0].startswith("DEV_"):
+            try:
+                m[parts[0][4:].upper()] = tuple(int(x) for x in parts[1:])
+            except ValueError:
+                continue
+    if not m and done.returncode != 0:
+        _DM_LINK_RETRY = time.monotonic() + 60
+        _DM_LINK_STARTED = False
+        return
+    _DM_LINK = m
+
 def metal_working_set():
     if sys.platform != "darwin":
         return None
@@ -456,10 +587,332 @@ def smc_gpu_keys(brand):
         return first + keys if first else None
     return keys
 
+class _AppleNative:
+    EV_TEMP = 15
+    UTF8 = 0x08000100
+    SINT32 = 3
+    SMC_INDEX, SMC_KEY_INFO, SMC_READ = 2, 9, 5
+    SMC_FLT = int.from_bytes(b"flt ", "big")
+
+    def __init__(self):
+        self.hid = None
+        self.rep = None
+        self.smc = None
+        self._prev = None
+        try:
+            self.cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            self.io = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        except OSError:
+            return
+        try:
+            self._cf_init()
+        except (AttributeError, ValueError):
+            return
+        for init in (self._hid_init, self._report_init, self._smc_init):
+            try:
+                init()
+            except (OSError, AttributeError, ValueError):
+                pass
+
+    @staticmethod
+    def _sig(lib, sigs):
+        for name, res, args in sigs:
+            f = getattr(lib, name)
+            f.restype, f.argtypes = res, args
+
+    def _cf_init(self):
+        vp, long_ = ctypes.c_void_p, ctypes.c_long
+        self._sig(self.cf, [
+            ("CFRelease", None, [vp]),
+            ("CFStringCreateWithCString", vp, [vp, ctypes.c_char_p, ctypes.c_uint32]),
+            ("CFStringGetCString", ctypes.c_bool, [vp, ctypes.c_char_p, long_, ctypes.c_uint32]),
+            ("CFNumberCreate", vp, [vp, long_, vp]),
+            ("CFDictionaryCreate", vp, [vp, vp, vp, long_, vp, vp]),
+            ("CFDictionaryCreateMutableCopy", vp, [vp, long_, vp]),
+            ("CFDictionaryGetCount", long_, [vp]),
+            ("CFDictionaryGetValue", vp, [vp, vp]),
+            ("CFArrayGetCount", long_, [vp]),
+            ("CFArrayGetValueAtIndex", vp, [vp, long_])])
+
+    def _str(self, s):
+        return self.cf.CFStringCreateWithCString(None, s.encode(), self.UTF8)
+
+    def _pystr(self, ref):
+        buf = ctypes.create_string_buffer(256)
+        return buf.value.decode("utf-8", "replace") if ref and self.cf.CFStringGetCString(ref, buf, 256, self.UTF8) else ""
+
+    def _hid_init(self):
+        vp = ctypes.c_void_p
+        self._sig(self.io, [
+            ("IOHIDEventSystemClientCreate", vp, [vp]),
+            ("IOHIDEventSystemClientSetMatching", ctypes.c_int, [vp, vp]),
+            ("IOHIDEventSystemClientCopyServices", vp, [vp]),
+            ("IOHIDServiceClientCopyProperty", vp, [vp, vp]),
+            ("IOHIDServiceClientCopyEvent", vp, [vp, ctypes.c_int64, ctypes.c_int32, ctypes.c_int64]),
+            ("IOHIDEventGetFloatValue", ctypes.c_double, [vp, ctypes.c_int32])])
+        cf = self.cf
+        page, usage = ctypes.c_int32(0xFF00), ctypes.c_int32(5)
+        keys = (vp * 2)(self._str("PrimaryUsagePage"), self._str("PrimaryUsage"))
+        vals = (vp * 2)(cf.CFNumberCreate(None, self.SINT32, ctypes.byref(page)),
+                        cf.CFNumberCreate(None, self.SINT32, ctypes.byref(usage)))
+        kcb = ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryKeyCallBacks"))
+        vcb = ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryValueCallBacks"))
+        match = cf.CFDictionaryCreate(None, ctypes.cast(keys, vp), ctypes.cast(vals, vp), 2, kcb, vcb)
+        for o in (*keys, *vals):
+            if o:
+                cf.CFRelease(o)
+        if not match:
+            return
+        client = self.io.IOHIDEventSystemClientCreate(None)
+        if client:
+            self.io.IOHIDEventSystemClientSetMatching(client, match)
+            self._product = self._str("Product")
+            self.hid = client
+        cf.CFRelease(match)
+
+    def _report_init(self):
+        vp = ctypes.c_void_p
+        rep = ctypes.CDLL("/usr/lib/libIOReport.dylib")
+        self._sig(rep, [
+            ("IOReportCopyChannelsInGroup", vp, [vp, vp, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64]),
+            ("IOReportCreateSubscription", vp, [vp, vp, ctypes.POINTER(vp), ctypes.c_uint64, vp]),
+            ("IOReportCreateSamples", vp, [vp, vp, vp]),
+            ("IOReportCreateSamplesDelta", vp, [vp, vp, vp]),
+            ("IOReportChannelGetChannelName", vp, [vp]),
+            ("IOReportChannelGetUnitLabel", vp, [vp]),
+            ("IOReportSimpleGetIntegerValue", ctypes.c_int64, [vp, ctypes.c_int32])])
+        self.lib_rep = rep
+        group = self._str("Energy Model")
+        chan = rep.IOReportCopyChannelsInGroup(group, None, 0, 0, 0)
+        self.cf.CFRelease(group)
+        if not chan:
+            return
+        mut = self.cf.CFDictionaryCreateMutableCopy(None, self.cf.CFDictionaryGetCount(chan), chan)
+        self.cf.CFRelease(chan)
+        subbed = vp()
+        sub = rep.IOReportCreateSubscription(None, mut, ctypes.byref(subbed), 0, None)
+        if sub and subbed:
+            self._channels_key = self._str("IOReportChannels")
+            self.rep = (sub, subbed)
+
+    def _smc_init(self):
+        brand = ctypes.create_string_buffer(128)
+        size = ctypes.c_size_t(len(brand))
+        libc = ctypes.CDLL("/usr/lib/libSystem.dylib")
+        if libc.sysctlbyname(b"machdep.cpu.brand_string", brand, ctypes.byref(size), None, 0):
+            return
+        keys = smc_gpu_keys(brand.value.decode("utf-8", "replace"))
+        if not keys:
+            return
+        vp, u32 = ctypes.c_void_p, ctypes.c_uint32
+        self._sig(self.io, [
+            ("IOServiceMatching", vp, [ctypes.c_char_p]),
+            ("IOServiceGetMatchingService", u32, [u32, vp]),
+            ("IOServiceOpen", ctypes.c_int, [u32, u32, u32, ctypes.POINTER(u32)]),
+            ("IOObjectRelease", ctypes.c_int, [u32]),
+            ("IOConnectCallStructMethod", ctypes.c_int,
+             [u32, u32, vp, ctypes.c_size_t, vp, ctypes.POINTER(ctypes.c_size_t)])])
+        dev = self.io.IOServiceGetMatchingService(0, self.io.IOServiceMatching(b"AppleSMC"))
+        if not dev:
+            return
+        conn = u32()
+        opened = self.io.IOServiceOpen(dev, u32.in_dll(libc, "mach_task_self_").value, 0, ctypes.byref(conn)) == 0
+        self.io.IOObjectRelease(dev)
+        if opened:
+            self.smc = (conn.value, keys)
+
+    def _smc_call(self, key, cmd, size=0):
+        i, o = _SMCKeyData(), _SMCKeyData()
+        i.key, i.data8, i.info.size = int.from_bytes(key.encode(), "big"), cmd, size
+        n = ctypes.c_size_t(ctypes.sizeof(o))
+        r = self.io.IOConnectCallStructMethod(self.smc[0], self.SMC_INDEX, ctypes.byref(i), ctypes.sizeof(i),
+                                              ctypes.byref(o), ctypes.byref(n))
+        return o if r == 0 and o.result == 0 else None
+
+    def gpu_smc(self):
+        if not self.smc:
+            return []
+        out = []
+        for key in self.smc[1]:
+            info = self._smc_call(key, self.SMC_KEY_INFO)
+            if not info or (info.info.type, info.info.size) != (self.SMC_FLT, 4):
+                continue
+            val = self._smc_call(key, self.SMC_READ, 4)
+            if val:
+                out.append(struct.unpack("<f", bytes(val.bytes[:4]))[0])
+        return out
+
+    def temps(self):
+        if not self.hid:
+            return []
+        cf, io = self.cf, self.io
+        svcs = io.IOHIDEventSystemClientCopyServices(self.hid)
+        if not svcs:
+            return []
+        out = []
+        try:
+            for i in range(cf.CFArrayGetCount(svcs)):
+                s = cf.CFArrayGetValueAtIndex(svcs, i)
+                name = io.IOHIDServiceClientCopyProperty(s, self._product)
+                ev = io.IOHIDServiceClientCopyEvent(s, self.EV_TEMP, 0, 0)
+                try:
+                    if name and ev:
+                        out.append((self._pystr(name), io.IOHIDEventGetFloatValue(ev, self.EV_TEMP << 16)))
+                finally:
+                    for o in (name, ev):
+                        if o:
+                            cf.CFRelease(o)
+        finally:
+            cf.CFRelease(svcs)
+        return out
+
+    def energy(self):
+        if not self.rep:
+            return []
+        cf, rep = self.cf, self.lib_rep
+        cur = rep.IOReportCreateSamples(self.rep[0], self.rep[1], None)
+        prev, self._prev = self._prev, cur
+        if not (prev and cur):
+            if prev:
+                cf.CFRelease(prev)
+            return []
+        delta = rep.IOReportCreateSamplesDelta(prev, cur, None)
+        cf.CFRelease(prev)
+        if not delta:
+            return []
+        out = []
+        try:
+            arr = cf.CFDictionaryGetValue(delta, self._channels_key)
+            for i in range(cf.CFArrayGetCount(arr) if arr else 0):
+                ch = cf.CFArrayGetValueAtIndex(arr, i)
+                out.append((self._pystr(rep.IOReportChannelGetChannelName(ch)),
+                            self._pystr(rep.IOReportChannelGetUnitLabel(ch)),
+                            rep.IOReportSimpleGetIntegerValue(ch, 0)))
+        finally:
+            cf.CFRelease(delta)
+        return out
+
+class AppleSensors:
+    GPU_PREFIX = "GPU MTR Temp"
+    JOULES = {"mJ": 1e-3, "uJ": 1e-6, "µJ": 1e-6, "nJ": 1e-9}
+
+    def __init__(self, native=None, clock=time.monotonic):
+        self.native = native if native is not None else _AppleNative()
+        self.clock = clock
+        self._t = None
+        self.energy()
+
+    def gpu_temp(self):
+        v = [t for t in getattr(self.native, "gpu_smc", list)() if 0 < t < 110]
+        if not v:
+            v = [t for name, t in self.native.temps() if name.startswith(self.GPU_PREFIX) and 0 <= t < 110]
+        return round(sum(v) / len(v), 1) if v else None
+
+    def energy(self):
+        rows, now = self.native.energy(), self.clock()
+        prev, self._t = self._t, now
+        j = [v * self.JOULES[u] for name, u, v in rows if name.endswith("GPU Energy") and u in self.JOULES]
+        return (sum(j), now - prev) if j and prev is not None and now > prev else (None, None)
+
+    def gpu_power(self):
+        j, dt = self.energy()
+        return round(j / dt, 2) if j is not None else None
+
+    def available(self):
+        return self.gpu_temp() is not None or bool(getattr(self.native, "rep", None))
+
 def apple_sensors():
     if sys.platform != "darwin" or os.environ.get("LITOR_MACOS_SENSORS") != "1":
         return None
     return AppleSensors()
+
+class _Metal:
+    note = ("no GPU temperature or power reading without root (powermetrics), and an Apple Silicon GPU sits on the "
+            "die, so there is no PCIe link to show; the engine's own figures are in its log")
+    cmd = ("ioreg", "-l", "-w0", "-r", "-c", "IOAccelerator")
+
+    _first: list = []
+
+    def __init__(self, index=0, run=None, sensors=None):
+        self.index = index
+        self._run = run or self._ioreg
+        self.sensors = None
+        if sensors is not None:
+            self.attach_sensors(sensors)
+        if run is None:
+            if not _Metal._first:
+                _Metal._first.append(self._ioreg())
+            text = _Metal._first[0]
+            blocks = self._blocks(text)
+        else:
+            blocks = self._blocks()
+        self.nodes = len(blocks)
+        self._name = None
+        b = blocks[index] if 0 <= index < len(blocks) else None
+        if b:
+            m = re.search(r'"model" = "([^"]+)"', b)
+            self._name = m.group(1) if m else None
+
+    _recent: list = []
+    FRESH_S = 1.0
+
+    @staticmethod
+    def _ioreg():
+        now = time.monotonic()
+        if _Metal._recent and now - _Metal._recent[0][0] < _Metal.FRESH_S:
+            return _Metal._recent[0][1]
+        try:
+            text = subprocess.run(list(_Metal.cmd), capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=10).stdout or ""
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+        _Metal._recent[:] = [(time.monotonic(), text)]
+        return text
+
+    def attach_sensors(self, sensors):
+        self.sensors = sensors
+        if sensors is not None and sensors.available():
+            self.note = ("GPU temperature and power from macOS's sensors without root (LITOR_MACOS_SENSORS=1 "
+                         "turned them on); an Apple Silicon GPU sits on the die, so there is no PCIe link to show")
+
+    def _blocks(self, text=None):
+        try:
+            out = (self._run() if text is None else text) or ""
+        except OSError:
+            return []
+        return [b for b in re.split(r"^\s*\+-o ", out, flags=re.M) if '"PerformanceStatistics"' in b]
+
+    def _block(self):
+        b = self._blocks()
+        return b[self.index] if 0 <= self.index < len(b) else None
+
+    def ok(self):
+        return self.index < self.nodes
+
+    def name(self):
+        return self._name
+
+    def read(self):
+        b = self._block()
+        if b is None:
+            return {}
+
+        def num(key):
+            m = re.search(r'"%s"=([0-9.]+)' % re.escape(key), b)
+            return float(m.group(1)) if m else None
+
+        out = {}
+        u = num("Device Utilization %")
+        if u is None:
+            r, t = num("Renderer Utilization %"), num("Tiler Utilization %")
+            u = max(v for v in (r, t) if v is not None) if (r is not None or t is not None) else None
+        out["util"] = int(u) if u is not None else None
+        used = num("In use system memory")
+        out["mem_used"] = int(used) if used is not None else None
+        out["mem_total"] = metal_working_set()
+        if self.sensors is not None:
+            out["temp"] = self.sensors.gpu_temp()
+            out["power"] = self.sensors.gpu_power()
+        return out
 
 ARC_NAMES = {"e223": "Arc Pro B70", "e221": "Arc Pro B60", "e211": "Arc Pro B60", "e20b": "Arc B580", "e20c": "Arc B570",
              "e212": "Arc B50", "56a0": "Arc A770", "56a1": "Arc A750", "56a2": "Arc A580", "56a5": "Arc A380",
@@ -561,6 +1014,184 @@ class _Zes:
         except (OSError, AttributeError, TypeError):
             return None
         return st.rxCounter, st.txCounter, st.timestamp
+
+class _Intel:
+    STAT = "/run/gpustat.json"
+
+    def __init__(self, index=0, sysfs=None, stat=None, proc=None, zes=None):
+        import glob
+        root = sysfs or "/sys"
+        self._proc = proc or "/proc"
+        self._stat_path = stat
+        self.dev = None
+        cards = []
+        for d in sorted(glob.glob(f"{root}/class/drm/card[0-9]*/device"), key=lambda p: int(re.sub(r"\D", "", p.split("/card")[-1]) or 0)):
+            try:
+                with open(f"{d}/vendor") as f:
+                    if f.read().strip() != "0x8086":
+                        continue
+            except OSError:
+                continue
+            if os.path.isdir(f"{d}/tile0") or glob.glob(f"{d}/hwmon/hwmon*/name"):
+                cards.append(os.path.realpath(d))
+        if 0 <= index < len(cards):
+            self.dev = cards[index]
+        self.hwmon = None
+        for n in sorted(glob.glob(f"{self.dev}/hwmon/hwmon*/name")) if self.dev else []:
+            self.hwmon = os.path.dirname(n)
+        self._e = None
+        self.pci = os.path.basename(self.dev) if self.dev else ""
+        self.zes = zes if zes is not None else (_Zes(self.pci) if self.dev and sys.platform.startswith("linux") else None)
+        self._busy_prev = {}
+        self._fd_mem = None
+        self.driver = ("xe" if os.path.isdir(f"{self.dev}/tile0") else "i915") if self.dev else None
+        self._pci = None
+
+    def ok(self):
+        return self.dev is not None and sys.platform.startswith("linux")
+
+    @staticmethod
+    def _rd(p):
+        try:
+            with open(p) as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    def _stat(self):
+        try:
+            import json
+            with open(self._stat_path or self.STAT) as f:
+                st = json.load(f)
+            return st if time.time() - float(st.get("ts", 0)) < 15 else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def name(self):
+        st = self._stat()
+        if (st or {}).get("name"):
+            return st["name"]
+        pid = (self._rd(f"{self.dev}/device") or "").lower().replace("0x", "")
+        return "Intel " + ARC_NAMES.get(pid, "Arc GPU")
+
+    def _link(self):
+        gen = {"2.5": 1, "5.0": 2, "8.0": 3, "16.0": 4, "32.0": 5, "64.0": 6}
+        d, chain = self.dev, []
+        while d and os.path.exists(f"{d}/current_link_speed"):
+            chain.append(d)
+            d = os.path.dirname(d)
+        for p in chain:
+            w = int(self._rd(f"{p}/current_link_width") or 0)
+            if w > 1:
+                g = lambda q, k: gen.get((self._rd(f"{q}/{k}_link_speed") or "").split(" ")[0])
+                card, slot = g(p, "max"), g(chain[-1], "max")
+                return g(p, "current"), min(x for x in (card, slot) if x) if (card or slot) else None, w
+        return None, None, None
+
+    def _busy(self):
+        import glob
+        now, wall, mem, drivers = {}, time.monotonic_ns(), {}, {}
+        for f in glob.glob(f"{self._proc}/[0-9]*/fdinfo/*"):
+            try:
+                with open(f, encoding="ascii", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            if f"drm-pdev:\t{self.pci}" not in text:
+                continue
+            kv = {}
+            for line in text.splitlines():
+                k, _, v = line.partition(":")
+                kv.setdefault(k, v.strip())
+            cid, drv = kv.get("drm-client-id"), kv.get("drm-driver")
+            try:
+                if drv == "xe":
+                    busy = 0.0
+                    for e in ("rcs", "ccs"):
+                        cap = int(kv.get(f"drm-engine-capacity-{e}") or 1)
+                        if cap > 0:
+                            busy += int(kv.get(f"drm-cycles-{e}", "0")) / cap
+                    total = int(kv.get("drm-total-cycles-ccs") or kv.get("drm-total-cycles-rcs") or 0)
+                elif drv == "i915":
+                    busy = sum(int((kv.get(f"drm-engine-{e}") or "0 ns").split()[0]) for e in ("render", "compute"))
+                    total = wall
+                else:
+                    continue
+            except (ValueError, IndexError):
+                continue
+            if not cid:
+                continue
+
+            key = (os.path.basename(os.path.dirname(os.path.dirname(f))), cid)
+            drivers[key] = drv
+            if total:
+                now[key] = (busy, total)
+            for k, v in kv.items():
+                if re.fullmatch(r"drm-resident-(local|vram)\d+", k):
+                    parts = v.split()
+                    if parts and parts[0].isdigit():
+                        unit = {"KiB": 2**10, "MiB": 2**20, "GiB": 2**30}.get(parts[1] if len(parts) > 1 else "", 1)
+                        mem[key + (k,)] = int(parts[0]) * unit
+
+        want = self.driver or ("xe" if "xe" in drivers.values() else "i915")
+        now = {c: v for c, v in now.items() if drivers.get(c) == want}
+        mem = {c: v for c, v in mem.items() if drivers.get(c[:2]) == want}
+        self._fd_mem = sum(mem.values()) if mem else None
+        prev, self._busy_prev = self._busy_prev, now
+        moved = [c for c in now if c in prev and now[c][1] > prev[c][1] and now[c][0] >= prev[c][0]]
+        if not moved:
+            return None
+        used = sum(now[c][0] - prev[c][0] for c in moved)
+        return max(0.0, min(100.0, 100.0 * used / max(now[c][1] - prev[c][1] for c in moved)))
+
+    def read(self):
+        out = {"util": None, "mem_used": None, "mem_total": None, "temp": None, "power": None, "power_limit": None}
+        st = self._stat()
+        if st:
+            out["util"] = st.get("busy_pct")
+            if st.get("vram_used_mb") is not None:
+                out["mem_used"] = st["vram_used_mb"] * 2**20
+                out["mem_total"] = st.get("vram_total_mb", 0) * 2**20 or None
+            out["temp"] = st.get("temp_pkg")
+            out["power"] = st.get("power_w")
+            out["power_limit"] = st.get("power_cap_w")
+        busy = self._busy()
+        if out["util"] is None:
+            out["util"] = busy
+        if out["mem_used"] is None:
+            used, total = self.zes.read() if self.zes is not None else (None, None)
+            if self.driver == "i915":
+
+                used = self._fd_mem
+            out["mem_used"], out["mem_total"] = used, total
+        if self.hwmon:
+            if out["temp"] is None:
+                files = os.listdir(self.hwmon)
+
+                src = next((lab[:-6] for lab in files if lab.startswith("temp") and lab.endswith("_label") and self._rd(f"{self.hwmon}/{lab}") == "pkg"), None)
+                v = self._rd(f"{self.hwmon}/{src or 'temp1'}_input")
+                out["temp"] = int(v) / 1000 if v and v.lstrip("-").isdigit() else None
+            if out["power"] is None:
+                e, t = self._rd(f"{self.hwmon}/energy1_input"), time.time()
+                if e and e.isdigit():
+                    if self._e and t > self._e[0] and int(e) >= self._e[1]:
+                        out["power"] = (int(e) - self._e[1]) / 1e6 / (t - self._e[0])
+                    self._e = (t, int(e))
+            if out["power_limit"] is None:
+                for cap in ("power1_cap", "power1_max"):
+                    v = self._rd(f"{self.hwmon}/{cap}")
+                    if v and v.isdigit() and int(v) > 0:
+                        out["power_limit"] = int(v) / 1e6
+                        break
+        out["pcie_gen"], out["pcie_gen_max"], out["pcie_width"] = self._link()
+        out["pcie_rx_mb"] = out["pcie_tx_mb"] = None
+        st = self.zes.pci_stats() if self.zes is not None else None
+        prev, self._pci = self._pci, st
+        if st and prev and st[2] > prev[2] and st[0] >= prev[0] and st[1] >= prev[1]:
+            dt = (st[2] - prev[2]) / 1e6
+            out["pcie_rx_mb"] = (st[0] - prev[0]) / dt / 2**20
+            out["pcie_tx_mb"] = (st[1] - prev[1]) / dt / 2**20
+        return out
 
 def gpu_reader(index=0, amd=False):
     if amd:
@@ -799,3 +1430,138 @@ def pcie_bottleneck(reads) -> dict | None:
     return {"card": index, "gen": r.get("pcie_gen"), "gen_max": r.get("pcie_gen_max"), "width": r.get("pcie_width"),
             "width_max": r.get("pcie_width_max")}
 
+class Telemetry:
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
+        self.extra = extra
+        self.lock = threading.Lock()
+        self.now: dict = {}
+        self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
+        idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
+        self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
+        self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
+        self.gpu = self.gpus[0][1]
+        try:
+            import psutil
+            self.ps = sys.modules["psutil"]
+        except ImportError:
+            self.ps = None
+        self.fallback = _CpuRamFallback()
+        gpu_name = " + ".join(g.name() or "?" for _, g in self.gpus) if self.gpu.ok() else None
+        win_amd = None
+        if gpu_name is None and amd and os.name == "nt":
+
+            cards = windows_amd_cards()
+            win_amd = [cards[i] for i in idx if 0 <= i < len(cards)] or cards[:1]
+            gpu_name = " + ".join(c["name"] for c in win_amd) if win_amd else None
+
+        vram_total = None
+        if win_amd is None and isinstance(self.gpu, _Metal) and self.gpu.ok():
+            ws = metal_working_set()
+            vram_total = ws >> 20 if ws else None
+        self.static = {
+            "gpu_name": gpu_name,
+            "gpu_vram_total_mib": (sum(c["vram_bytes"] for c in win_amd) >> 20
+                                   if win_amd and all(c["vram_bytes"] for c in win_amd) else vram_total),
+            "gpu_count": len(self.gpus),
+
+            "gpu_note": ("no GPU load or VRAM readings for AMD cards on Windows yet (Linux reads them from the amdgpu "
+                         "driver); the engine's own VRAM figures are in its log" if amd and not self.gpu.ok()
+                         else getattr(self.gpu, "note", None)),
+            "cpu_name": _cpu_name(),
+            "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
+            "threads": os.cpu_count(),
+            "sockets": _cpu_topology()[0],
+            "numa_nodes": _cpu_topology()[1],
+            "psutil": self.ps is not None,
+        }
+        self._disk_prev = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _disk(self):
+        if not self.ps:
+            return None, None
+        try:
+            c = self.ps.disk_io_counters()
+        except (OSError, RuntimeError):
+            return None, None
+        if c is None:
+            return None, None
+        t = time.time()
+        prev, self._disk_prev = self._disk_prev, (t, c.read_bytes, c.write_bytes)
+        if prev is None or t <= prev[0]:
+            return None, None
+        dt = t - prev[0]
+        return (c.read_bytes - prev[1]) / dt / 2**20, (c.write_bytes - prev[2]) / dt / 2**20
+
+    def sample(self):
+        s = {}
+        if self.gpu.ok():
+            reads = [(i, g.read()) for i, g in self.gpus]
+            g = dict(reads[0][1])
+            if len(reads) > 1:
+                def vals(k):
+                    return [r[k] for _, r in reads if r.get(k) is not None]
+                for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
+                    v = vals(k)
+                    g[k] = sum(v) if v else None
+                u = vals("util")
+                g["util"] = sum(u) / len(u) if u else None
+                t = vals("temp")
+                g["temp"] = max(t) if t else None
+
+                s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),
+                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
+                              "power_limit": r.get("power_limit"),
+                              "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
+                              "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
+                              "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
+                              "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
+                             for (i, r), (_, reader) in zip(reads, self.gpus)]
+            s.update({f"gpu_{k}": v for k, v in g.items()})
+            s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
+        if self.ps:
+            try:
+                s["cpu"] = self.ps.cpu_percent(interval=None)
+                vm = self.ps.virtual_memory()
+                s["ram_used"], s["ram_total"] = vm.total - vm.available, vm.total
+            except (OSError, RuntimeError):
+                pass
+        else:
+            s["cpu"] = self.fallback.cpu()
+            s["ram_used"], s["ram_total"] = self.fallback.ram()
+        s["disk_read_mb"], s["disk_write_mb"] = self._disk()
+        if self.extra:
+            try:
+                s.update(self.extra())
+            except Exception:
+                pass
+        return s
+
+    def close(self):
+        self._stop.set()
+
+    def _loop(self):
+        complained = False
+        while not self._stop.is_set():
+            try:
+                s = self.sample()
+            except Exception as e:
+                if not complained:
+                    print(f"[litor] metrics: a sample failed ({e}); the sampler keeps trying", flush=True)
+                    complained = True
+                self._stop.wait(1.0)
+                continue
+            with self.lock:
+                self.now = s
+                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
+                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                    v = s.get(k)
+                    self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
+            self._stop.wait(1.0)
+
+    def snapshot(self):
+        with self.lock:
+            return {"now": dict(self.now), "history": {k: list(v) for k, v in self.hist.items()},
+                    "static": dict(self.static)}

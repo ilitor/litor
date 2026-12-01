@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from litor_ctl import sysinfo
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -106,6 +107,63 @@ class HistoryRecord:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+class HistoryStore:
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def index(self) -> Path:
+        return self.root / "history.jsonl"
+
+    def record(self, *, key: dict[str, Any], outcome: str, recommendation_args: dict[str, str] | None = None,
+               median: float | None = None, baseline_median: float | None = None,
+               metric: str = "tokens_per_s", trials_run: int = 0, combinations_total: int = 0,
+               engine_path: str = "", model_path: str = "", note: str = "") -> HistoryRecord:
+        rec = HistoryRecord(
+            id=uuid.uuid4().hex, recorded_at=time.time(), key=key, outcome=outcome,
+            recommendation_args=dict(recommendation_args or {}), median=median,
+            baseline_median=baseline_median, metric=metric, trials_run=trials_run,
+            combinations_total=combinations_total, engine_path=engine_path, model_path=model_path,
+            note=note)
+        with self.index.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"schema_version": SCHEMA_VERSION, **rec.to_dict()},
+                                sort_keys=True) + "\n")
+        return rec
+
+    def records(self) -> list[HistoryRecord]:
+        if not self.index.exists():
+            return []
+        out: list[HistoryRecord] = []
+        for line in self.index.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if data.get("schema_version") != SCHEMA_VERSION:
+                continue
+            data.pop("schema_version", None)
+            try:
+                out.append(HistoryRecord(**data))
+            except TypeError:
+                continue
+        return out
+
+    def comparable(self, key: dict[str, Any]) -> tuple[list[HistoryRecord], list[dict[str, Any]]]:
+        usable: list[HistoryRecord] = []
+        unusable: list[dict[str, Any]] = []
+        for rec in self.records():
+            reasons = incomparable_reasons(rec.key, key)
+            if reasons:
+                unusable.append({"id": rec.id, "recorded_at": rec.recorded_at, "reasons": reasons,
+                                 "outcome": rec.outcome})
+            else:
+                usable.append(rec)
+        return usable, unusable
 
 def summarise_history(store: HistoryStore, key: dict[str, Any]) -> dict[str, Any]:
     usable, unusable = store.comparable(key)

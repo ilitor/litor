@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -232,6 +233,43 @@ def render(h: Harness, t: Target) -> dict:
 
 def expand(path: str) -> Path:
     return Path(os.path.expanduser(path))
+
+def write_file(spec: dict, *, backup: bool = True, if_unchanged: bool = False) -> dict:
+    path = expand(spec["path"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existed = path.is_file()
+    text = spec["text"]
+    if existed and spec.get("merge") and spec["kind"] == "json":
+        try:
+            old = json.loads(path.read_text(encoding="utf-8-sig"))
+            merged = _merge(old, json.loads(text))
+            _keep_output_cap(old, merged)
+            text = json.dumps(merged, indent=2)
+        except ValueError:
+            pass
+    final = text if text.endswith("\n") else text + "\n"
+    if existed and if_unchanged:
+
+        try:
+            if path.read_bytes() == final.replace("\n", os.linesep).encode("utf-8"):
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                return {"path": str(path), "backup": None, "action": "unchanged"}
+        except OSError:
+            pass
+    bak = None
+    if existed and backup:
+        bak = path.with_name(path.name + ".litor-bak-" + time.strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(path, bak)
+    path.write_text(final, encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return {"path": str(path), "backup": str(bak) if bak else None,
+            "action": "merged" if existed and spec.get("merge") and spec["kind"] == "json" else ("replaced" if existed else "created")}
 
 def _keep_output_cap(old, merged) -> None:
     if not (isinstance(old, dict) and isinstance(merged, dict)):

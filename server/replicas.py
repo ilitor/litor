@@ -5,6 +5,8 @@ import copy
 import os
 import sys
 import threading
+import time
+
 BLOCK = 64
 LOAD_TOKENS = 3000
 INDEX_MAX = 262144
@@ -263,3 +265,297 @@ class Router:
                 else:
                     del self.blocks[h]
 
+class ReplicaEngine:
+
+    NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}
+    PROPAGATE = {"silence_s", "gpu_busy"}
+
+    def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
+        if len(engines) < 2:
+            raise ValueError("ReplicaEngine needs two or more engines")
+        d = self.__dict__
+        d["engines"] = list(engines)
+        d["router"] = Router(len(engines))
+        d["load_tokens"] = load_tokens
+        d["inflight"] = [0] * len(engines)
+        d["run_locks"] = [threading.Lock() for _ in engines]
+        d["lock"] = threading.Lock()
+        d["tl"] = threading.local()
+        d["healing"] = {}
+        d["heal_at"] = [0.0] * len(engines)
+        d["routed"] = [0] * len(engines)
+        d["gen_seen"] = [getattr(e, "gen", 0) for e in engines]
+
+    @property
+    def current(self):
+        return getattr(self.tl, "cur", None) or self.engines[0]
+
+    def __getattr__(self, name):
+        if name in self.NOT_HERE or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.current, name)
+
+    def __setattr__(self, name, value):
+        if name in self.PROPAGATE:
+            for e in self.engines:
+                setattr(e, name, value)
+        else:
+            self.__dict__[name] = value
+
+    @property
+    def last(self):
+        tl = self.tl
+        if not hasattr(tl, "last"):
+            tl.last = self.current.last
+        return tl.last
+
+    @last.setter
+    def last(self, value):
+        self.current.last = value
+        self.tl.last = value
+
+    @property
+    def batch(self) -> int:
+        return sum(max(1, int(getattr(e, "batch", 0) or 0)) for e in self.engines)
+
+    @property
+    def waiting(self) -> int:
+        return sum(int(getattr(e, "waiting", 0) or 0) for e in self.engines)
+
+    @property
+    def max_context(self) -> int:
+        v = [e.max_context for e in self.engines if getattr(e, "max_context", 0) and e.alive()]
+        return min(v) if v else 0
+
+    @property
+    def known_ctx(self) -> int:
+        v = [getattr(e, "known_ctx", 0) for e in self.engines]
+        return min(x for x in v if x) if any(v) else 0
+
+    @property
+    def unloaded(self) -> bool:
+        return all(getattr(e, "unloaded", False) for e in self.engines)
+
+    @property
+    def starting(self) -> bool:
+        return not self.alive() and any(getattr(e, "starting", False) for e in self.engines)
+
+    @property
+    def info(self) -> dict:
+        i = dict(self.engines[0].info)
+        i["replicas"] = len(self.engines)
+        i["replicas_alive"] = sum(1 for e in self.engines if e.alive())
+        return i
+
+    @info.setter
+    def info(self, value):
+        pass
+
+    @property
+    def spawn(self):
+        return self.engines[0].spawn
+
+    @property
+    def log_path(self):
+        return self.engines[0].log_path
+
+    @property
+    def progress(self):
+        c = getattr(self.tl, "cur", None)
+        if c is not None:
+            return c.progress
+
+        return next((e.progress for k, e in enumerate(self.engines) if self.inflight[k] and getattr(e, "progress", None)), None)
+
+    @property
+    def prefill_tok_s_mean(self):
+        c = getattr(self.tl, "cur", None)
+        if c is not None:
+            return c.prefill_tok_s_mean
+        return next((e.prefill_tok_s_mean for k, e in enumerate(self.engines)
+                     if self.inflight[k] and getattr(e, "prefill_tok_s_mean", None) is not None), None)
+
+    @property
+    def reused(self):
+        c = getattr(self.tl, "cur", None)
+        if c is not None:
+            return c.reused
+        return next((e.reused for k, e in enumerate(self.engines) if self.inflight[k] and getattr(e, "reused", 0)), 0)
+
+    @property
+    def gen(self):
+        c = getattr(self.tl, "cur", None)
+        return c.gen if c is not None else None
+
+    def alive(self) -> bool:
+        return any(e.alive() for e in self.engines)
+
+    def exit_code(self):
+        return next((c for c in (e.exit_code() for e in self.engines if not e.alive()) if c is not None), None)
+
+    def death_note(self) -> str:
+        return next((e.death_note() for e in self.engines if not e.alive()), "")
+
+    def slots_view(self) -> list[dict]:
+        out, base = [], 0
+        for k, e in enumerate(self.engines):
+            n = int(getattr(e, "batch", 0) or 0)
+            view = e.slots_view() if n and hasattr(e, "slots_view") else \
+                [{"slot": 0, "state": "busy" if self.inflight[k] else "idle", "held_tokens": 0}]
+            for s in view:
+                out.append({**s, "slot": base + s["slot"], "replica": k})
+            base += max(1, n)
+        return out
+
+    def replica_view(self) -> list[dict]:
+        return [{"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],
+                 "batch": int(getattr(e, "batch", 0) or 0)} for k, e in enumerate(self.engines)]
+
+    def restart(self, tries: int = 3):
+        dead = [k for k, e in enumerate(self.engines) if not e.alive()]
+        errors: dict[int, BaseException] = {}
+
+        def one(k):
+            try:
+                self.engines[k].restart(tries)
+                self.router.forget(k)
+            except BaseException as e:
+                errors[k] = e
+        ts = [threading.Thread(target=one, args=(k,), daemon=True) for k in dead]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        if errors and not self.alive():
+            raise next(iter(errors.values()))
+        for k, e in errors.items():
+            print(f"[litor] replica {k} did not start ({e}); the others serve", flush=True)
+
+    def unload(self):
+        for e in self.engines:
+            e.unload()
+        for k in range(len(self.engines)):
+            self.router.forget(k)
+
+    def close(self):
+        err = None
+        for e in self.engines:
+            try:
+                e.close()
+            except BaseException as x:
+                err = err or x
+        remove_arena(self.__dict__.get("arena_file"))
+        if err:
+            raise err
+
+    def route(self, ids) -> int:
+        got = self.router.matched(ids)
+        with self.lock:
+            alive = [k for k, e in enumerate(self.engines) if e.alive()]
+            if not alive:
+                return -1
+            cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in alive}
+
+            k = min(alive, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
+            self.inflight[k] += 1
+            self.routed[k] += 1
+        if len(alive) < len(self.engines):
+            self.heal()
+        return k
+
+    def heal(self) -> None:
+        now = time.monotonic()
+        for k, e in enumerate(self.engines):
+            if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing.get(k):
+                continue
+            if now < self.heal_at[k]:
+                continue
+            self.heal_at[k] = now + HEAL_COOLDOWN_S
+            self.healing[k] = True
+
+            def run(k=k):
+                try:
+                    print(f"[litor] replica {k} had stopped; starting it again", flush=True)
+                    self.engines[k].restart()
+                    self.router.forget(k)
+                    print(f"[litor] replica {k} is running again", flush=True)
+                except BaseException as x:
+                    print(f"[litor] replica {k} did not start again: {x}", flush=True)
+                finally:
+                    self.healing[k] = False
+            threading.Thread(target=run, daemon=True).start()
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+
+        from server.server import EngineDied, EngineNonFinite
+        k = self.route(ids)
+        if k < 0:
+            raise EngineDied("no replica is running; this request was not sent")
+        e = self.engines[k]
+        self.tl.cur = e
+        _ = self.last
+        produced: list[int] = []
+        held = False
+        gen = None
+        native_before = None
+        nonfinite = False
+        try:
+            selected = getattr(cancel, "_litor_replica_selected", None)
+            if selected is not None:
+                selected(k)
+            self.router.note(k, ids)
+            if not int(getattr(e, "batch", 0) or 0):
+                lock = self.run_locks[k]
+                while not lock.acquire(timeout=0.25):
+                    if cancel is not None and cancel.is_set():
+                        return
+                held = True
+            native_before = e.last
+            if embeddings is not None:
+                gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+            else:
+                gen = e.generate(ids, max_new, sampling, cancel)
+            for t in gen:
+                if t is not None:
+                    produced.append(t)
+                yield t
+        except EngineNonFinite:
+            nonfinite = True
+            raise
+        finally:
+
+            try:
+                if gen is not None:
+                    try:
+                        gen.close()
+                    except BaseException:
+                        self.quarantine(k)
+                        raise
+            finally:
+                try:
+
+                    if gen is not None and e.last is not native_before:
+                        self.tl.last = dict(e.last)
+                finally:
+                    if held:
+                        self.run_locks[k].release()
+                    with self.lock:
+                        self.inflight[k] -= 1
+                    if nonfinite:
+                        self.router.forget(k)
+                    elif produced:
+                        self.router.note(k, list(ids) + produced)
+
+    def quarantine(self, k: int) -> None:
+        e = self.engines[k]
+        try:
+            e.ended = True
+        except AttributeError:
+            pass
+        proc = getattr(e, "proc", None)
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+        except (OSError, AttributeError, ValueError):
+            pass
+        self.router.forget(k)

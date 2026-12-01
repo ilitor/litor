@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -313,6 +314,41 @@ def _config_key(path) -> str | None:
         return None
     return key if key and key.lower() != "none" else None
 
+def kept_key(name: str | None = None) -> str | None:
+    try:
+        from litor_ctl import profiles
+        from litor_cli.launch import settings as S, store
+        if name:
+            try:
+                prof, _rev = profiles.load("launch-" + S.slug(name))
+                key = _config_key(prof.get("source_config"))
+                if key:
+                    return key
+            except Exception:
+                pass
+            preset = store.load(name, missing_ok=True)
+            if preset and preset.api_key:
+                return preset.api_key
+        newest, found = -1.0, None
+        for row in profiles.list_profiles():
+            if not row["id"].startswith("launch-"):
+                continue
+            source = row.get("source_config")
+            if not source:
+                continue
+            key = _config_key(source)
+            if not key:
+                continue
+            try:
+                stamp = Path(source).stat().st_mtime
+            except OSError:
+                continue
+            if stamp > newest:
+                newest, found = stamp, key
+        return found
+    except Exception:
+        return None
+
 def mask_key(key: str | None) -> str:
     if not key:
         return "off"
@@ -327,6 +363,51 @@ def _state_dir() -> Path:
 def _tunnel_state(name: str) -> Path:
     from litor_cli.launch.settings import slug
     return _state_dir() / f"{slug(name)}.tunnel.json"
+
+def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | None, str]:
+    exe = find_cloudflared()
+    if not exe:
+        return None, missing_helper("cloudflare") or "cloudflared is not installed."
+    existing = tunnel_info(name)
+    if existing and existing.get("url") and existing.get("port") == port:
+        return existing["url"], "The tunnel was already running."
+    running = cloudflared_procs(exclude=(int(existing["pid"]),) if existing else ())
+    own = own_tunnel_pids(running, port)
+    if own:
+        return None, (f"Litor’s tunnel for this address is already running (PID {', '.join(map(str, own))}), so Litor did not start a "
+                      "second one. Stop it first (or use it as it is), then connect again here.")
+    note = other_tunnel_note([pid for pid, _ in running]) if running else ""
+    stop_tunnel(name)
+    log = _state_dir() / f"{Path(name).name}.tunnel.log"
+    argv = [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
+    with open(log, "wb") as out:
+        kw = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if WINDOWS
+              else {"start_new_session": True})
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **kw)
+    from litor_ctl import procs
+    token = procs.start_token(proc.pid)
+    url = None
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline and url is None and proc.poll() is None:
+        try:
+            m = TUNNEL_URL.search(log.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            m = None
+        if m:
+            url = m.group(0)
+            break
+        time.sleep(0.4)
+    state = {"pid": proc.pid, "token": token, "cmd": list(procs.command_line(proc.pid) or argv), "url": url, "port": port}
+    _tunnel_state(name).write_text(json.dumps(state), encoding="utf-8")
+    try:
+        log.write_bytes(b"")
+    except OSError:
+        pass
+    if url is None:
+        stop_tunnel(name)
+        return None, ("The Cloudflare tunnel did not come up in time. Check your internet connection and try again; "
+                      "the server itself is running and still works on this computer.")
+    return url, "The Cloudflare tunnel is up. Anyone with the address can reach the server; an API key keeps others out." + (" " + note if note else "")
 
 def tunnel_info(name: str) -> dict | None:
     try:

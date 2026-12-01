@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections import deque
 from typing import Any
 
@@ -241,6 +242,12 @@ def _prompt_progress(work: dict, compact: bool, glyphs: str) -> str | None:
         prefix = "Read" if compact else f"Reading {safe(row.get('id'), 11)}"
         return f"{prefix}  {number(done)}/{number(total)}  [{full * filled}{empty * (size - filled)}]"
     return None
+
+def _age(snapshot: dict) -> float | None:
+    sampled = snapshot.get("sampled_at")
+    if not isinstance(sampled, (int, float)) or isinstance(sampled, bool) or not math.isfinite(sampled):
+        return None
+    return time.time() - sampled
 
 def _gib(value: Any) -> str:
     if not isinstance(value, (int, float)) or isinstance(value, bool):

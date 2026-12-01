@@ -41,6 +41,38 @@ def _put(mine: list[str], flag: str, value: Any, bool_flags: frozenset[str]) -> 
     rest.append([flag] if value is True or flag in bool_flags else [flag, *user_args.value_tokens(flag, value)])
     return user_args.flat(rest)
 
+def layer(cfg: dict, explicit: Mapping[str, Any] | None = None, prev: Mapping[str, Any] | None = None,
+          bool_flags: frozenset[str] = tune_knobs.BOOL_FLAGS) -> dict:
+    explicit = dict(explicit or {})
+    args = [str(a) for a in cfg.get("args") or []]
+
+    rec = None
+    for source in (prev, cfg):
+        if _calibration_fits((source or {}).get(CALIBRATED_KEY), cfg):
+            rec = source[CALIBRATED_KEY]
+            break
+    cfg.pop(CALIBRATED_KEY, None)
+    if rec:
+        args = tune_knobs.apply_to_argv(args, {k: v for k, v in rec["settings"].items()})
+        cfg[CALIBRATED_KEY] = rec
+
+    mine = user_args.merge(user_args.flat(user_args.groups(cfg.get(user_args.USER_KEY))), _hand_edits(prev))
+
+    for flag, value in explicit.items():
+        mine = _put(mine, flag, value, bool_flags)
+    args = tune_knobs.apply_to_argv(args, explicit, bool_flags) if explicit else args
+    cfg["args"] = user_args.merge(args, mine)
+    if mine:
+        cfg[user_args.USER_KEY] = mine
+    else:
+        cfg.pop(user_args.USER_KEY, None)
+    if explicit:
+        cfg[EXPLICIT_KEY] = sorted(explicit)
+    else:
+        cfg.pop(EXPLICIT_KEY, None)
+    return {"calibrated": bool(rec), "persisted": [user_args.flag_of(g) for g in user_args.groups(mine) if user_args.flag_of(g) and user_args.flag_of(g) not in explicit],
+            "explicit": sorted(explicit)}
+
 SOURCE_LAUNCH, SOURCE_YOURS, SOURCE_CALIBRATED, SOURCE_TUNED = "launch", "yours", "calibrated", "tuned"
 
 def sources(cfg: Mapping[str, Any], tuned_flags: Any = ()) -> dict[str, str]:

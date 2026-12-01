@@ -272,6 +272,37 @@ def lsblk_disk(data: dict) -> list[dict] | None:
                      "model": str(item.get("model") or "unknown").strip(), "bus": bus}]
     return None
 
+def storage_of(path: Path | None) -> list[dict] | None:
+    if path is None:
+        return None
+    try:
+        path = path.resolve()
+    except OSError:
+        return None
+    if os.name == "nt":
+        letter = path.drive[:1]
+        if not letter.isalpha():
+            return None
+        out = powershell(f"Get-Partition -DriveLetter {letter} | Get-Disk | Get-PhysicalDisk | "
+                         "Select-Object MediaType,FriendlyName,BusType | ConvertTo-Json -Compress")
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return None
+        rows = data if isinstance(data, list) else [data]
+        return [{"kind": str(r.get("MediaType") or "unknown").lower(), "model": str(r.get("FriendlyName") or "unknown"),
+                 "bus": str(r.get("BusType") or "unknown").lower()} for r in rows if isinstance(r, dict)] or None
+    if sys.platform.startswith("linux"):
+        source = run_cmd(["findmnt", "-n", "-o", "SOURCE", "--target", str(path)]).strip()
+        if not source.startswith("/dev/"):
+            return None
+        try:
+            data = json.loads(run_cmd(["lsblk", "-J", "-s", "-o", "NAME,TYPE,ROTA,MODEL,TRAN", source]))
+        except ValueError:
+            return None
+        return lsblk_disk(data)
+    return None
+
 def gpu_selection(config: dict | None, argv: list[str] | None) -> list[int]:
     def parse(value):
         if value is None or value == "":
@@ -368,6 +399,39 @@ def engine_build_runtime(exe: str | None) -> dict | None:
     match = re.search(r"\+(cuda|rocm|hip|sycl)([\d.]+)\Z", str(record.get("build_id") or "")) if isinstance(record, dict) else None
     return {"name": "rocm" if match.group(1) == "hip" else match.group(1), "version": match.group(2)} if match else None
 
+def software(why: Why, machine: dict, *, engine_version: str | None, build_options: list[str] | None,
+             engine_build: dict | None = None) -> dict:
+    commit = git_commit()
+    runtime = []
+    if engine_build:
+
+        runtime.append(engine_build)
+        if machine.get("cuda") and engine_build["name"] == "cuda":
+            runtime.append({"name": "cuda-driver-supports", "version": machine["cuda"]})
+    elif machine.get("cuda"):
+        runtime.append({"name": "cuda", "version": machine["cuda"]})
+    if machine.get("rocm") and not any(r.get("name") == "rocm" for r in runtime):
+        runtime.append({"name": "rocm", "version": machine["rocm"]})
+    if sys.platform == "darwin":
+        runtime.append({"name": "metal", "version": platform.mac_ver()[0] or sysinfo.release()})
+    drivers = [{"name": "gpu-driver", "version": machine["driver"]}] if machine.get("driver") else []
+    block = {"os": os_info(), "drivers": drivers or None, "runtime": runtime or None,
+             "litor_commit": commit, "engine_version": engine_version,
+             "build_kind": "source" if (ROOT / ".git").exists() else "release",
+             "runner_commit": commit, "build_options": build_options}
+    if not drivers:
+        why.add("/software/drivers", "no GPU driver version was reported by the local tools")
+    if not runtime:
+        why.add("/software/runtime", "no CUDA, ROCm or Metal runtime version was reported by the local tools")
+    if commit is None:
+        for field in ("litor_commit", "runner_commit"):
+            why.add(f"/software/{field}", "not a git checkout and no COMMIT file in this install; a release must carry its commit")
+    if engine_version is None:
+        why.add("/software/engine_version", "the server reported no engine version (/props build_info, /v1/status engine)")
+    if build_options is None:
+        why.add("/software/build_options", "the server does not report build options; pass --build-options for a source build")
+    return block
+
 QUANT = re.compile(r"(?i)(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z]+|Q\d_[A-Z0-9_]+|Q\d_K(?:_[A-Z]+)?|IQ\d_?[A-Z]*|BF16|F16|NVFP4|Q\d))(?=[-_.]|$)")
 SHARD = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$")
 
@@ -396,6 +460,28 @@ def detect_quantization(names: list[str]) -> str | None:
         if match:
             return match.group(1).upper()
     return None
+
+def model(why: Why, *, props: dict, status: dict, files: list[Path], declared: dict, log) -> dict:
+    served = props.get("model_alias") or status.get("model")
+    rows = []
+    for index, path in enumerate(files):
+        log(f"hashing model file {index + 1}/{len(files)}: {path.name}")
+        rows.append({"path": path.name, "sha256": sha256_file(path)})
+    quant = declared.get("quantization") or detect_quantization([p.name for p in files] + [str(served or "")])
+    block = {"id": str(served) if served else None,
+             "revision": declared.get("model_revision"), "source_revision": declared.get("source_revision"),
+             "quantization": quant, "files": rows or None, "tokenizer_revision": declared.get("tokenizer_revision"),
+             "custom_pack": declared.get("custom_pack")}
+    reasons = {"id": "the server reported no model name", "quantization": "no quantization name found in the model file names; pass --quantization",
+               "files": "no local model file could be found to hash (the server reports no model_path or it is not on this host)",
+               "revision": "not given: the quantization repository's immutable revision cannot be read from the engine; pass --model-revision",
+               "source_revision": "not given: pass --source-revision",
+               "tokenizer_revision": "not given: pass --tokenizer-revision",
+               "custom_pack": "no custom pack or expert profile was declared by the operator (--custom-pack)"}
+    for field, reason in reasons.items():
+        if block[field] is None:
+            why.add(f"/model/{field}", reason)
+    return block
 
 GROUPS = (
     ("kv_cache", ("--kv",)),

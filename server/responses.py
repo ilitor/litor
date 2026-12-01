@@ -4,6 +4,7 @@ import base64
 import copy
 import json
 import re
+import time
 import uuid
 
 from server.frontend import Event, _late_system_to_user, _parts_of, cut_arguments, declared_parameters, effort_kwargs
@@ -410,6 +411,28 @@ def _title_text(req: dict) -> str:
         line = line[:-1].rstrip()
     return line[:36].rstrip() or "Untitled"
 
+def thread_title_events(req: dict, model: str):
+    if (_turn_body(req) or {}).get("thread_source") != "thread_title":
+        return None
+    check_request(req)
+    text = json.dumps({"title": _title_text(req)}, ensure_ascii=False)
+    asm = Assembler(req, model, 0, {}, False, json_mode=False)
+    events = asm.start()
+    events += asm._open({"id": new_id("msg"), "type": "message", "status": "in_progress", "role": "assistant",
+                         "content": []})
+    asm.item["content"][0]["text"] = text
+    events.append(asm.event("response.output_text.delta", item_id=asm.item["id"], output_index=asm.index,
+                            content_index=0, delta=text, logprobs=[]))
+    events += asm.close()
+    asm.response["usage"] = {
+        "input_tokens": 0, "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 0}
+    asm.response["status"] = "completed"
+    asm.response["completed_at"] = int(time.time())
+    events.append(asm.event("response.completed", response=asm.snapshot()))
+    return events
+
 _kept_prompt_tools = (None, None)
 
 def _codex_turn(req: dict):
@@ -492,6 +515,228 @@ def template_kwargs(req: dict, shared: dict) -> dict:
         return effort_kwargs(effort)
     except ValueError as e:
         raise ResponsesError(str(e), "reasoning.effort") from None
+
+class Assembler:
+
+    def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool,
+                 json_mode: bool = False):
+        self.names, self.encrypted, self.json_mode = names, encrypted, json_mode
+        self.prompt_tokens = prompt_tokens
+        self.seq = 0
+        self.item = None
+        self.json_text = []
+        self.called = False
+        reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        self.response = {
+            "id": new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
+            "background": False, "error": None, "incomplete_details": None,
+            "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"),
+            "model": model, "output": [], "parallel_tool_calls": req.get("parallel_tool_calls", True),
+            "previous_response_id": None,
+            "reasoning": {"effort": reasoning.get("effort"), "summary": reasoning.get("summary")},
+            "store": False, "temperature": req.get("temperature"),
+            "text": req.get("text") if isinstance(req.get("text"), dict) else {"format": {"type": "text"}},
+            "tool_choice": req.get("tool_choice", "auto"), "tools": req.get("tools") or [],
+            "top_p": req.get("top_p"), "truncation": "disabled", "usage": None, "user": None,
+            "metadata": req.get("metadata") or {}}
+
+    def event(self, kind, **data) -> dict:
+        e = {"type": kind, "sequence_number": self.seq, **data}
+        self.seq += 1
+        return e
+
+    def snapshot(self) -> dict:
+        return copy.deepcopy(self.response)
+
+    def start(self) -> list[dict]:
+        return [self.event("response.created", response=self.snapshot()),
+                self.event("response.in_progress", response=self.snapshot())]
+
+    def in_progress(self) -> dict:
+        return self.event("response.in_progress", response=self.snapshot())
+
+    def _open(self, item) -> list[dict]:
+        self.response["output"].append(item)
+        self.item = item
+        out = [self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item))]
+        if item["type"] == "message":
+            part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
+            item["content"].append(part)
+            out.append(self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
+                                  content_index=0, part=copy.deepcopy(part)))
+        return out
+
+    @property
+    def index(self) -> int:
+        return len(self.response["output"]) - 1
+
+    def close(self, status=None) -> list[dict]:
+        item, self.item = self.item, None
+        if item is None:
+            return []
+        at, out = self.response["output"].index(item), []
+        item["status"] = status or ("incomplete" if item["type"] in CALL_ITEMS else "completed")
+        if item["type"] == "message":
+            part = item["content"][0]
+            out += [self.event("response.output_text.done", item_id=item["id"], output_index=at, content_index=0,
+                               text=part["text"], logprobs=[]),
+                    self.event("response.content_part.done", item_id=item["id"], output_index=at, content_index=0,
+                               part=copy.deepcopy(part))]
+        elif item["type"] == "reasoning":
+            text = item["content"][0]["text"]
+            out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
+                                  content_index=0, text=text))
+            if self.encrypted:
+                item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
+                    json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        elif item["type"] == "function_call":
+            out.append(self.event("response.function_call_arguments.done", item_id=item["id"], output_index=at,
+                                  name=item["name"], arguments=item["arguments"]))
+        elif item["type"] == "custom_tool_call":
+            out.append(self.event("response.custom_tool_call_input.done", item_id=item["id"], output_index=at,
+                                  input=item["input"]))
+        out.append(self.event("response.output_item.done", output_index=at, item=copy.deepcopy(item)))
+        return out
+
+    def feed(self, ev: Event) -> list[dict]:
+        out = []
+        kind = ev.kind
+        if kind == "reasoning":
+            if not ev.text:
+                return out
+            if self.item is None or self.item["type"] != "reasoning":
+                out += self.close()
+                out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
+                                   "content": [{"type": "reasoning_text", "text": ""}]})
+            self.item["content"][0]["text"] += ev.text
+            out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
+                                  content_index=0, delta=ev.text))
+        elif kind == "content":
+            if not ev.text:
+                return out
+            if self.json_mode:
+                out += self.close()
+                self.json_text.append(ev.text)
+                return out
+            if self.item is None or self.item["type"] != "message":
+                out += self.close()
+                out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
+                                   "role": "assistant", "content": []})
+            self.item["content"][0]["text"] += ev.text
+            out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
+                                  content_index=0, delta=ev.text, logprobs=[]))
+        elif kind == "tool_start":
+            out += self.close()
+            out += self._call_started()
+            out += self._open(self._call_item(ev))
+        elif kind == "tool_args":
+            item = self.item
+            if item is None or item.get("call_id") != ev.call.id:
+                return out
+            if item["type"] == "function_call":
+                item["arguments"] += ev.text
+                out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
+                                      output_index=self.index, delta=ev.text))
+        elif kind == "tool_call":
+            item = self.item
+            if item is None or item.get("call_id") != ev.call.id:
+                out += self.close()
+                out += self._call_started()
+                out += self._open(self._call_item(ev))
+                item = self.item
+                if item["type"] == "function_call":
+                    item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
+                    out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
+                                          output_index=self.index, delta=item["arguments"]))
+            if item["type"] == "custom_tool_call":
+                value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
+                item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
+                out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
+                                      output_index=self.index, delta=item["input"]))
+            elif item["type"] == "tool_search_call":
+                item["arguments"] = ev.call.arguments if isinstance(ev.call.arguments, dict) else {}
+            out += self.close("completed")
+        return out
+
+    def _release(self, text: str, status=None) -> list[dict]:
+        if not text.strip():
+            return []
+        out = self._open({"id": new_id("msg"), "type": "message", "status": "in_progress", "role": "assistant",
+                          "content": []})
+        self.item["content"][0]["text"] = text
+        out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
+                              content_index=0, delta=text, logprobs=[]))
+        return out + self.close(status)
+
+    def _call_started(self) -> list[dict]:
+        out = []
+        if self.json_mode and not self.called:
+            out = self._release("".join(self.json_text))
+            self.json_text = []
+        self.called = True
+        return out
+
+    def _call_item(self, ev: Event) -> dict:
+        namespace, name, kind = self.names.get(ev.call.name, (None, ev.call.name, "function"))
+        if kind == "custom":
+            item = {"id": new_id("ctc"), "type": "custom_tool_call", "status": "in_progress", "call_id": ev.call.id,
+                    "name": name, "input": ""}
+        elif kind == "tool_search":
+            item = {"id": new_id("tsc"), "type": "tool_search_call", "status": "in_progress", "call_id": ev.call.id,
+                    "execution": "client", "arguments": {}}
+        else:
+            item = {"id": new_id("fc"), "type": "function_call", "status": "in_progress", "call_id": ev.call.id,
+                    "name": name, "arguments": ""}
+        if namespace:
+            item["namespace"] = namespace
+        return item
+
+    def finish(self, done: dict, validate=None) -> list[dict]:
+        length = done.get("finish") == "length"
+
+        unfinished = self.item is not None and self.item["type"] in CALL_ITEMS
+        out = self.close("incomplete" if length or unfinished else "completed")
+        if self.json_mode:
+            text = "".join(self.json_text)
+            self.json_text = []
+            if self.called:
+                out += self._release(text)
+            elif length:
+                out += self._release(text, "incomplete")
+            else:
+                out += self._release(validate(text, done.get("finish")))
+        n = done.get("completion_tokens", 0)
+        prompt = done.get("prompt_tokens", self.prompt_tokens)
+        self.response["usage"] = {
+            "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
+            "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
+            "total_tokens": prompt + n}
+
+        if done.get("rejected_tool_calls"):
+            self.response["litor_rejected_tool_calls"] = done["rejected_tool_calls"]
+        if done.get("unread_tool_markup"):
+            self.response["litor_unread_tool_markup"] = done["unread_tool_markup"]
+        if length:
+            self.response["status"] = "incomplete"
+            self.response["incomplete_details"] = {"reason": "max_output_tokens"}
+            return out + [self._with_timings(self.event("response.incomplete", response=self.snapshot()), done)]
+        self.response["status"] = "completed"
+        self.response["completed_at"] = int(time.time())
+        return out + [self._with_timings(self.event("response.completed", response=self.snapshot()), done)]
+
+    @staticmethod
+    def _with_timings(event: dict, done: dict) -> dict:
+        if done.get("timings"):
+            event["timings"] = done["timings"]
+        return event
+
+    def failed(self, message: str, code: str = "server_error") -> dict:
+        if self.item is not None:
+            self.item["status"] = "incomplete"
+            self.item = None
+        self.response["status"] = "failed"
+        self.response["error"] = {"code": code, "message": message}
+        return self.event("response.failed", response=self.snapshot())
 
 def collect(events) -> dict:
     last = None

@@ -12,6 +12,19 @@ IM_END = "<|im_end|>"
 
 IMAGE_PAD = "<|image_pad|>"
 
+def rttime_limit_note() -> str:
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_RTTIME)
+    except (ImportError, AttributeError, OSError, ValueError):
+        return ""
+    if hard == resource.RLIM_INFINITY:
+        return ""
+    return (f"This session has a real-time CPU limit (RLIMIT_RTTIME hard limit {hard}; the desktop's audio system sets "
+            "it to 0 when rtkit is not installed). Linux can then end a program with signal 9 for no visible reason. "
+            "Install rtkit, or start Litor outside the desktop session's limits, for example: "
+            "systemd-run --user --collect -p LimitRTTIME=infinity -- litor serve ...")
+
 LEFTOVER_SETTLE_S = 120.0
 
 def listen_problem(host: str, port: int, e: OSError) -> str:
@@ -65,6 +78,8 @@ def fit_floor(ctx: int) -> int:
     return max(1, min(FIT_MIN_ROOM, (ctx - CTX_SLACK) // 4))
 
 REASONING_CLOSE = "\n</think>\n\n"
+
+REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 
 HOLD_KEY = "_litor_hold"
 

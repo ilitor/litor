@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 PAUSE_BUDGET_S = 600.0
@@ -174,12 +175,167 @@ def _mem_free() -> int | None:
         pass
     return None
 
+def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cache_of=None, free_of=None, sizes=None) -> int:
+    environ = os.environ if environ is None else environ
+    debug = environ.get("LITOR_OOMD_DEBUG") == "1"
+
+    def why(text: str) -> int:
+        if debug:
+            print(f"[litor] memory guard (debug): make_room: {text}", flush=True)
+        return 0
+    try:
+        if environ.get("LITOR_OOMD_ROOM") == "0" or _DONTNEED is None:
+            return why("turned off")
+        guard = applicable(environ) if found is None else found
+        boxed = guard is None and found is None and in_container(environ)
+        if guard is None and not boxed:
+            return why("not below a user manager watched by systemd-oomd")
+        if boxed:
+            cache = cache_of or _meminfo_cached
+            fraction = ROOM_FREE_FRACTION_BOXED
+        else:
+            cg = manager_cgroup()
+            if cg is None and found is None:
+                return why("no user manager cgroup")
+            cgroup_dir = CGROUP_ROOT / (cg or "").lstrip("/")
+            cache = (cache_of or (lambda: _stat_value(cgroup_dir, "file")))
+            fraction = ROOM_FREE_FRACTION
+        before = cache()
+        if before is None or before < ROOM_MIN_CACHE:
+            return why(f"file cache of the manager {before} < {ROOM_MIN_CACHE}")
+        files = _arg_files(args)
+        total = 0
+        for p in files:
+            try:
+                total += (sizes or (lambda q: q.stat().st_size))(p)
+            except OSError:
+                continue
+        free = (free_of or _mem_free)()
+        if not files or total <= 0 or free is None or free >= fraction * total:
+            return why(f"enough room: free {free}, files {len(files)}, bytes {total}")
+        kept = ple_table_file(args)
+        for p in files:
+            if kept is not None and _same_file(p, kept):
+                continue
+            drop(p)
+        after = cache()
+        freed = max(0, before - (after if after is not None else before))
+        if freed < ROOM_MIN_FREED and free_of is None:
+            time.sleep(0.3)
+            later = _mem_free()
+            if later is not None:
+                freed = max(freed, later - free)
+        if debug:
+            print(f"[litor] memory guard (debug): make_room: cache {before} -> {after}, {len(files)} files, free {free}", flush=True)
+        if freed >= ROOM_MIN_FREED:
+            (say or (lambda text: print(text, flush=True)))(
+                f"[litor] memory guard: freed {size_words(freed)} of memory that still held copies of this model's files from an earlier start, "
+                + ("so that loading does not run short of memory and a memory guard of this computer (such as systemd-oomd) does not end the container"
+                   if boxed else "so that loading does not run short of memory and this desktop (systemd-oomd) does not end it"))
+        return freed
+    except Exception as exc:
+        return why(f"error {type(exc).__name__}: {exc}")
+
 def process_state(pid: int) -> str | None:
     try:
         text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         return text[text.rindex(")") + 2:].split()[0]
     except (OSError, ValueError, IndexError):
         return None
+
+class Pacer:
+
+    def __init__(self, pid: int, read, limit: float, say, *, alive, kill=os.kill, now=time.monotonic, sleep=time.sleep,
+                 budget: float = PAUSE_BUDGET_S, state=None, trim=None):
+        self.trim, self.last_trim, self.trimmed = trim, -TRIM_EVERY_S, False
+        self.pid, self.read, self.say, self.alive = pid, read, say, alive
+        self.kill, self.now, self.sleep, self.budget = kill, now, sleep, budget
+        self.state = state
+        self.stop_at, self.resume_at = limit * STOP_FRACTION, limit * RESUME_FRACTION
+        self.limit = limit
+        self.pauses = 0
+        self.unstoppable = 0
+        self.paused_s = 0.0
+        self.stopped = False
+
+    def _maybe_trim(self, value) -> None:
+        if self.trim is None or value is None or value < self.limit * TRIM_FRACTION or self.now() - self.last_trim < TRIM_EVERY_S:
+            return
+        self.last_trim = self.now()
+        try:
+            self.trim()
+        except Exception:
+            return
+        if not self.trimmed:
+            self.trimmed = True
+            self.say("[litor] memory guard: memory is tight, so the memory that holds copies of the model's file is given back as it loads "
+                     "(this does not slow the load)")
+
+    def run(self, loading: threading.Event) -> None:
+        last_cont = self.now() - RUN_MIN_S
+        try:
+            while self.alive() and not loading.is_set():
+                value = self.read()
+                self._maybe_trim(value)
+                if value is not None and value >= self.stop_at and self.now() - last_cont >= RUN_MIN_S:
+                    if self.paused_s >= self.budget:
+                        self.say(f"[litor] memory guard: the engine was paused for {self.paused_s:.0f} s in all and is not paused any more; "
+                                 "the load goes on (this desktop may still end it)")
+                        return
+                    self._pause(value, loading)
+                    last_cont = self.now()
+                    continue
+                self.sleep(POLL_S)
+        finally:
+            self._cont()
+            if self.pauses and loading.is_set():
+                self.say(f"[litor] memory guard: the load needed {self.pauses} short pause(s), {self.paused_s:.0f} s in all, so that this desktop did not end it")
+
+    def _took_hold(self) -> bool:
+        if self.state is None:
+            return True
+        end = self.now() + STOP_CONFIRM_S
+        while True:
+            letter = self.state()
+            if letter is None or letter == "T":
+                return True
+            if not self.alive():
+                return True
+            if self.now() >= end:
+                return False
+            self.sleep(STOP_CONFIRM_POLL_S)
+
+    def _pause(self, value: float, loading: threading.Event) -> None:
+        start = self.now()
+        try:
+            self.kill(self.pid, SIGSTOP)
+        except OSError:
+            return
+        self.stopped = True
+        if not self._took_hold():
+            self._cont()
+            self.unstoppable += 1
+            return
+        self.pauses += 1
+        self.say(f"[litor] memory guard: this desktop (systemd-oomd) ends a program when memory has been under strain for 20 s "
+                 f"(now {value:.0f} %, its limit {self.limit:.0f} %). The engine waits a few seconds while memory settles (pause {self.pauses}).")
+        try:
+            while self.alive() and not loading.is_set() and self.now() - start < PAUSE_MAX_S and self.paused_s + (self.now() - start) < self.budget:
+                v = self.read()
+                if v is not None and v <= self.resume_at:
+                    break
+                self.sleep(POLL_S)
+        finally:
+            self._cont()
+            self.paused_s += self.now() - start
+
+    def _cont(self) -> None:
+        if self.stopped:
+            self.stopped = False
+            try:
+                self.kill(self.pid, SIGCONT)
+            except OSError:
+                pass
 
 def killed_words(rc, environ=None) -> str:
     try:

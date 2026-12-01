@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from rich import box
@@ -68,6 +69,106 @@ def _total(values: list) -> float | None:
 def _most(values: list) -> float | None:
     present = [v for v in values if v is not None]
     return max(present) if present else None
+
+def build(metrics: dict | None) -> dict | None:
+    if not isinstance(metrics, dict) or not isinstance(metrics.get("live"), dict):
+        return None
+    live, engine = metrics["live"], metrics.get("engine") if isinstance(metrics.get("engine"), dict) else {}
+    hw = metrics.get("hardware") if isinstance(metrics.get("hardware"), dict) else {}
+    static = metrics.get("hardware_static") if isinstance(metrics.get("hardware_static"), dict) else {}
+    history = metrics.get("history") if isinstance(metrics.get("history"), dict) else {}
+    recent = [r for r in (metrics.get("requests") or []) if isinstance(r, dict)]
+    state_raw = str(live.get("state") or "idle")
+    queued = _num(live.get("queued")) or 0
+    err = bool(engine.get("error")) or state_raw == "error"
+    if err:
+        state = "Error"
+    elif state_raw == "reading":
+        state = "Reading"
+    elif state_raw == "generating":
+        state = "Generating"
+    elif queued > 0 and state_raw not in ("reading", "generating"):
+        state = "Queued"
+    else:
+        state = "Idle"
+    active = state in ("Reading", "Generating")
+    prompt_read, prompt_total = _num(live.get("prompt_read")), _num(live.get("prompt_total"))
+    generated, max_tokens = _num(live.get("generated")), _num(live.get("max_tokens"))
+    if state == "Reading" and prompt_total:
+        done, total = prompt_read or 0.0, prompt_total
+    elif state == "Generating" and max_tokens:
+        done, total = generated or 0.0, max_tokens
+    else:
+        done, total = None, None
+    last = recent[0] if recent else None
+    max_ctx = _num(engine.get("max_context"))
+    if active and _num(live.get("prompt_tokens")) is not None and generated is not None:
+        used = _num(live.get("prompt_tokens")) + generated
+    elif last and _num(last.get("prompt_tokens")) is not None and _num(last.get("output_tokens")) is not None:
+        used = _num(last["prompt_tokens"]) + _num(last["output_tokens"])
+    else:
+        used = None
+    if state == "Generating" and _num(live.get("tok_s")) is not None:
+        speed, speed_note = _num(live.get("tok_s")), "now"
+    elif state == "Reading" and _num(live.get("prefill_tok_s_mean")) is not None:
+        speed, speed_note = _num(live.get("prefill_tok_s_mean")), "reading the prompt"
+    else:
+
+        speed, speed_note = run_average_speed(metrics), "average of the run"
+        if speed is None:
+            speed, speed_note = (request_speed(last) if last else None), "last request"
+    slots, total_slots = _num(engine.get("expert_slots")), _num(engine.get("experts"))
+    cache_mib = _num(engine.get("expert_cache_mib"))
+    gen, genmax, width = _num(hw.get("gpu_pcie_gen")), _num(hw.get("gpu_pcie_gen_max")), _num(hw.get("gpu_pcie_width"))
+    width_cap = _num(hw.get("gpu_pcie_width_max"))
+    model = {
+        "model": engine.get("model"), "max_context": max_ctx, "state": state, "state_raw": state_raw, "queued": int(queued),
+        "progress": (done, total), "phase_text": {"Idle": "Waiting for a request", "Reading": "Reading prompt", "Generating": "Generating a reply",
+                                                 "Queued": "Requests are queued", "Error": "Model unavailable"}[state],
+        "context": (used, max_ctx),
+        "speed": (speed, speed_note, _series(history, "tok_s") if speed_note == "now" or not _series(history, "prefill_tok_s_mean") else
+                  _series(history, "tok_s")),
+        "gpu": {"cards": _cards(hw, static),
+                "name": static.get("gpu_name"), "util": _num(hw.get("gpu_util")), "util_hist": _series(history, "gpu_util"),
+                "vram_used": _gib(hw.get("gpu_mem_used")), "vram_total": _gib(hw.get("gpu_mem_total")) or
+                (_num(static.get("gpu_vram_total_mib")) / 1024.0 if _num(static.get("gpu_vram_total_mib")) else None),
+                "vram_hist": _series(history, "gpu_mem_used", GIB), "temp": _num(hw.get("gpu_temp")), "temp_hist": _series(history, "gpu_temp"),
+                "power": _num(hw.get("gpu_power")), "power_limit": _num(hw.get("gpu_power_limit")), "power_hist": _series(history, "gpu_power"),
+                "pcie_rx": _num(hw.get("gpu_pcie_rx_mb")), "pcie_hist": _series(history, "gpu_pcie_rx_mb"),
+                "pcie_gen": gen if gen is not None else genmax, "pcie_gen_max": genmax, "pcie_width": width, "pcie_width_max": width_cap,
+                "count": _num(static.get("gpu_count"))},
+        "cpu": {"load": _num(hw.get("cpu_pct") if hw.get("cpu_pct") is not None else hw.get("cpu")), "hist": _series(history, "cpu"),
+                "cores": _num(static.get("cores")), "threads": _num(static.get("threads")), "sockets": _num(static.get("sockets")),
+                "numa": _num(static.get("numa_nodes"))},
+        "disk": {"read": _num(hw.get("disk_read_mb")), "write": _num(hw.get("disk_write_mb")), "hist": _series(history, "disk_read_mb")},
+        "ram": (_gib(hw.get("ram_used")), _gib(hw.get("ram_total"))),
+        "experts": {"slots": slots, "total": total_slots, "gb": (cache_mib / 1024.0 if cache_mib is not None else None)},
+        "recent": [{"time": _num(r.get("time")), "state": ("Error" if r.get("error") else
+                                                           {"stop": "Done", "length": "Done", "tool_calls": "Done"}.get(r.get("finish_reason") or r.get("finish"), "Done")
+                                                           if (r.get("finish_reason") or r.get("finish")) not in ("cancelled", "error", "abort") else "Stopped"),
+                    "prompt": _num(r.get("prompt_tokens")), "reused": _num(r.get("reused")), "output": _num(r.get("output_tokens")),
+                    "tps": request_speed(r), "duration": _num(r.get("duration_s"))} for r in recent[:6]],
+        "sampled_at": _num(metrics.get("time")),
+    }
+    cards = model["gpu"]["cards"]
+    if cards:
+        g = model["gpu"]
+        g["util"] = _most([c["util"] for c in cards])
+        g["vram_used"] = _total([c["mem_used"] for c in cards])
+        g["vram_total"] = _total([c["mem_total"] for c in cards])
+        g["vram_hist"] = [g["vram_used"]] * 60 if g["vram_used"] is not None else []
+        g["temp"] = _most([c["temp"] for c in cards])
+        g["power"] = _total([c["power"] for c in cards])
+        g["power_limit"] = _total([c["power_limit"] for c in cards])
+        g["count"] = float(len(cards))
+
+        from server.telemetry import pcie_bottleneck
+        slow = pcie_bottleneck([(c["index"], c) for c in cards])
+        if slow is not None:
+            g["pcie_gen"] = slow["gen"] if slow["gen"] is not None else slow["gen_max"]
+            g["pcie_gen_max"] = slow["gen_max"]
+            g["pcie_width"], g["pcie_width_max"] = slow["width"], slow["width_max"]
+    return model
 
 def solid_spark(values: list, width: int, lo: float | None, hi: float | None) -> Text:
     vals = values[-width:]
@@ -188,3 +289,195 @@ def _cards_strip(cards: list[dict], glyphs: str, accent: str, ascii_mode: bool, 
         t.append(f"+ {len(cards) - 4} more cards: press 5" + chr(10), style="dim")
     return t
 
+def render(model: dict, *, width: int, height: int, connection: str, connection_state: str = "connected", frozen: bool = False,
+           glyphs: str = "unicode", color: bool = True, theme: str = "dark", connect: bool = False, view_label: str = "Overview",
+           now: float | None = None, bullet: str = "●") -> Group:
+    now = time.time() if now is None else now
+    ascii_mode = glyphs == "ascii"
+    dot = "-" if ascii_mode else "·"
+    solid = glyphs == "solid"
+    box_style = box.SQUARE if (ascii_mode or solid) else box.ROUNDED
+    accent = ("#0c8a60" if theme == "light" else ACCENT) if color else "default"
+    blue, amber, red = BLUE, AMBER, RED
+    if solid and color:
+        accent, blue, amber, red = SOLID_ACCENT, SOLID_BLUE, SOLID_AMBER, SOLID_RED
+    plain = (lambda s: "default") if not color else (lambda s: {BLUE: blue, AMBER: amber, RED: red}.get(s, s))
+    state = model["state"]
+    state_color = plain({"Idle": "default", "Reading": BLUE, "Generating": accent, "Queued": AMBER, "Error": RED}[state])
+    age = None if model.get("sampled_at") is None else now - model["sampled_at"]
+    marker = ("FROZEN" if frozen else {"connected": "LIVE", "stale": "STALE", "connecting": "CONNECTING", "disconnected": "DISCONNECTED",
+                                       "auth_required": "AUTH REQUIRED", "incompatible": "INCOMPATIBLE",
+                                       "telemetry_unavailable": "LIVE"}.get(connection_state, "STALE"))
+    if marker == "LIVE" and age is not None and age > 6:
+        marker = "STALE"
+    ctx_used, ctx_max = model["context"]
+    done, total = model["progress"]
+    pct = int(round(100 * done / total)) if done is not None and total else None
+
+    head = Text(no_wrap=True, overflow="crop")
+    right = Text()
+    right.append((bullet + " " if not ascii_mode else "* ") + model["phase_text"] + (f" {dot} {pct}%" if pct is not None and state in ("Reading", "Generating") else ""),
+                 style=state_color if state != "Idle" else "dim")
+    right.append("   ")
+    right.append(f"[{marker}]", style=f"bold {accent}" if marker == "LIVE" else "bold yellow")
+    label = f"{model.get('model') or ''} {k(ctx_max) if ctx_max else ''}".strip()
+
+    prefix = f"LITOR  {view_label}   "
+    room = width - len(right.plain) - 2 - len(prefix)
+    ellipsis = "." if ascii_mode else "…"
+    if len(connection) + 3 + len(label) > room:
+        right = Text()
+        right.append((bullet + " " if not ascii_mode else "* ") + state + (f" {dot} {pct}%" if pct is not None and state in ("Reading", "Generating") else ""),
+                     style=state_color if state != "Idle" else "dim")
+        right.append("   ")
+        right.append(f"[{marker}]", style=f"bold {accent}" if marker == "LIVE" else "bold yellow")
+        room = width - len(right.plain) - 2 - len(prefix)
+    if len(connection) + 3 + len(label) > room:
+        ctx_tail = k(ctx_max) if ctx_max else ""
+        name = str(model.get("model") or "")
+        keep = room - len(connection) - 3 - len(ctx_tail) - 2
+        if name and keep >= 6:
+            label = name[:keep] + ellipsis + (" " + ctx_tail if ctx_tail else "")
+        else:
+            label = ""
+            if len(connection) > room:
+                connection = connection[:max(8, room - 1)] + ellipsis
+    head.append(prefix, style=f"bold {accent}")
+    head.append(connection + ("   " if label else ""), style=f"bold {accent}")
+    head.append(label, style="bold")
+    pad = max(2, width - len(head.plain) - len(right.plain))
+    head.append(" " * pad)
+    head.append_text(right)
+    tabs = nav.styled(0, min(width, 110), connect, accent=accent, color=color)
+    rule = Text(("-" if ascii_mode else "─") * min(width, 110), style="dim")
+
+    bar_w = max(20, min(width, 110) - 2)
+    st = Text(no_wrap=True, overflow="crop")
+    st.append("Model state  ", style=f"bold {accent}")
+    for n in STATES:
+        txt = f"[{n}]" if n == state else n
+        st.append(txt + "  ", style=(state_color if n == state and state != "Idle" else "bold" if n == state else "dim"))
+    if done is not None and total:
+        right_txt = f"{tokens(done)} / {tokens(total)} tokens {dot} {pct}%"
+    elif model["queued"]:
+        right_txt = f"{model['queued']} queued"
+    else:
+        right_txt = ""
+    if done is not None and total and len(st.plain) + 2 + len(right_txt) > min(width, 110):
+        right_txt = f"{tokens(done)} / {tokens(total)} {dot} {pct}%"
+        if len(st.plain) + 2 + len(right_txt) > min(width, 110):
+            right_txt = f"{pct}%"
+    st.append(" " * max(2, min(width, 110) - len(st.plain) - len(right_txt)) + right_txt, style="dim")
+    state_bar = bar((done / total) if done is not None and total else None, bar_w, glyphs, state_color if state != "Idle" else accent)
+
+    g = model["gpu"]
+    cards = g.get("cards") or []
+    ncards = len(cards)
+    tile_w = max(18, (min(width, 110) - 3) // 4)
+    inner = tile_w - 4
+    unified = shares_memory(g.get("name"))
+    spd, spd_note, spd_hist = model["speed"]
+    util_scale = dict(lo=0, hi=100)
+    tiles1 = [
+        _tile("Speed", f"{fmt(spd, 1)} tok/s" if spd is not None else "-- tok/s", spd_note, spark(spd_hist, inner, glyphs), tile_w, accent=accent, box_style=box_style),
+        _tile("GPU load", f"{fmt(g['util'])} %", (f"busiest of {ncards} cards", "busiest card") if ncards else
+              short_gpu(g["name"]) if g["count"] in (None, 1) else f"{short_gpu(g['name'])} +{int(g['count']) - 1}",
+              spark(g["util_hist"], inner, glyphs, **util_scale), tile_w, accent=accent, box_style=box_style),
+        (_tile("Memory", f"{fmt(model['ram'][0], 1)} / {fmt(model['ram'][1], 0)} GB", ("shared with graphics", "shared memory"), spark([], inner, glyphs, lo=0),
+               tile_w, accent=accent, box_style=box_style) if unified and g["vram_total"] is None else
+         _tile("VRAM", f"{fmt(g['vram_used'], 1)} / {fmt(g['vram_total'], 0)} GB",
+               (f"all {ncards} cards" if ncards else
+                (f"{int(model['experts']['slots']):,} experts cached", f"{int(model['experts']['slots']):,} experts") if model["experts"]["slots"] is not None else "graphics memory"),
+               spark(g["vram_hist"], inner, glyphs, lo=0, hi=g["vram_total"]), tile_w, accent=accent, box_style=box_style)),
+        _tile("GPU temp", f"{fmt(g['temp'])} °C" if not ascii_mode else f"{fmt(g['temp'])} C", "hottest card" if ncards else "",
+              spark(g["temp_hist"], inner, glyphs, lo=20, hi=100), tile_w, accent=plain(AMBER) if color else "default", box_style=box_style),
+    ]
+    c, d = model["cpu"], model["disk"]
+    gen = f"Gen{int(g['pcie_gen'])}" if g["pcie_gen"] else "PCIe"
+    link = f"{gen} x{int(g['pcie_width'])}" if g["pcie_width"] else gen
+
+    if g["pcie_width"] and g.get("pcie_width_max") and g["pcie_width_max"] > g["pcie_width"]:
+        link += f" of x{int(g['pcie_width_max'])}"
+
+    gmax = g.get("pcie_gen_max")
+    link_note = f"idle, max Gen{int(gmax)}" if g["pcie_gen"] and gmax and g["pcie_gen"] < gmax else ""
+    cpu_sub = ((f"{int(c['sockets'])} CPUs {dot} {int(c['cores'])} cores", f"{int(c['sockets'])} CPUs") if c.get("sockets") and c["sockets"] > 1 and c["cores"] else
+               (f"{int(c['cores'])} cores {dot} {int(c['threads'])} threads", f"{int(c['cores'])} cores", f"{int(c['threads'])} threads") if c["cores"] and c["threads"] else
+               f"{int(c['threads'])} threads" if c["threads"] else "")
+
+    alone = f"of {fmt(g['power_limit'])} W limit" if g["power_limit"] else ""
+    together = f"{ncards} cards {dot} limit {fmt(g['power_limit'])} W" if g["power_limit"] else f"{ncards} cards"
+    power_sub = alone if not ncards else (together if len(together) <= inner else f"{ncards} cards")
+    tiles2 = [
+        _tile("Power", f"{fmt(g['power'])} W", power_sub, spark(g["power_hist"], inner, glyphs, lo=0),
+              tile_w, accent=accent, box_style=box_style),
+        (_tile("PCIe", "not used", ("memory is shared", "memory shared"), spark([], inner, glyphs, lo=0), tile_w, accent=accent, box_style=box_style)
+         if unified else
+         _tile("PCIe", link, link_note if link_note else (f"slowest of {ncards} cards", "slowest card") if ncards else
+               ((f"to GPU {fmt(g['pcie_rx'])} MB/s", f"{fmt(g['pcie_rx'])} MB/s") if g["pcie_rx"] is not None else "to GPU --"),
+               spark(g["pcie_hist"], inner, glyphs, lo=0), tile_w, accent=accent, box_style=box_style)),
+        _tile("CPU", f"{fmt(c['load'])} %", cpu_sub, spark(c["hist"], inner, glyphs, lo=0, hi=100), tile_w, accent=accent, box_style=box_style),
+        _tile("Disk read", f"{fmt(d['read'], 1)} MB/s", f"write {fmt(d['write'], 1)} MB/s" if d["write"] is not None else "write --",
+              spark(d["hist"], inner, glyphs, lo=0), tile_w, accent=accent, box_style=box_style),
+    ]
+
+    def row(tiles: list[Panel]) -> Table:
+        t = Table.grid(padding=(0, 1))
+        for _ in tiles:
+            t.add_column(width=tile_w)
+        t.add_row(*tiles)
+        return t
+
+    left_w = max(32, min(width, 110) * 2 // 5)
+    used_ctx = (ctx_used / ctx_max) if ctx_used is not None and ctx_max else None
+    e = model["experts"]
+    e_frac = (e["slots"] / e["total"]) if e["slots"] is not None and e["total"] else None
+    ram_used, ram_total = model["ram"]
+    ram_frac = (ram_used / ram_total) if ram_used is not None and ram_total else None
+    lines: list[Text] = []
+    t = Text(no_wrap=True, overflow="crop")
+    t.append("Context fill  ", style=f"bold {accent}")
+    t.append(f"{k(ctx_used)} / {k(ctx_max)}" + (f"  {used_ctx * 100:.0f}%" if used_ctx is not None else ""))
+    lines += [t, bar(used_ctx, left_w, glyphs, accent)]
+    t = Text(no_wrap=True, overflow="crop")
+    t.append("Experts in VRAM   ")
+    t.append(f"{fmt(e['slots'])}" + (f" {dot} {e['gb']:.1f} GB" if e["gb"] is not None else ""), style="dim")
+    lines += [t, bar(e_frac, left_w, glyphs, accent)]
+    t = Text(no_wrap=True, overflow="crop")
+    t.append("System RAM        ")
+    t.append(f"{fmt(ram_used, 1)} / {fmt(ram_total, 0)} GB", style="dim")
+    lines += [t, bar(ram_frac, left_w, glyphs, plain(RED) if ram_frac is not None and ram_frac > 0.9 else accent)]
+
+    narrow = min(width, 110) - left_w - 3 < 52
+    req = Table(box=None, padding=(0, 1), show_header=True, header_style="dim", pad_edge=False, collapse_padding=narrow)
+    cols = ((("TIME", "left"), ("STATE", "left"), ("IN", "right"), ("OUT", "right"), ("TOK/S", "right"), ("TOOK", "right")) if narrow else
+            (("TIME", "left"), ("STATUS", "left"), ("PROMPT", "right"), ("REUSED", "right"), ("OUTPUT", "right"), ("TOK/S", "right"), ("DURATION", "right")))
+    for col, just in cols:
+        req.add_column(col, justify=just, no_wrap=True)
+    strip_rows = (1 + min(ncards, 4) + (1 if ncards > 4 else 0) + 1) if ncards else 0
+    show = max(2, min(6, height - 20 - strip_rows))
+    for r in model["recent"][:show]:
+        stamp = time.strftime("%H:%M:%S", time.localtime(r["time"])) if r["time"] else "--"
+        cells = [stamp, Text(r["state"], style=plain(accent) if r["state"] == "Done" else plain(RED if r["state"] == "Error" else AMBER)),
+                 tokens(r["prompt"]), tokens(r["reused"]), tokens(r["output"]), fmt(r["tps"], 1), fmt(r["duration"], 1, " s")]
+        if narrow:
+            del cells[3]
+        req.add_row(*cells)
+    if not model["recent"]:
+        req.add_row("No requests yet", *([""] * (len(cols) - 1)))
+    bottom = Table.grid(padding=(0, 3))
+    bottom.add_column(width=left_w)
+    bottom.add_column()
+    right = Group(Text("Recent requests", style=f"bold {accent}"), req)
+    bottom.add_row(Group(*lines), right)
+
+    tight = height < 24
+    keys = (f"{nav.keys(connect)} views" + "   / filter   Space freeze   r refresh   t theme   ? help   q quit") if width < 100 else \
+        (f"{nav.keys(connect)} views" + "   / filter   Space freeze   r refresh   t theme   b open in browser   ? help   q quit")
+    hint = Text(keys, style="dim")
+    gap = [] if tight else [Text("")]
+    parts: list[Any] = [head, tabs, rule, st, state_bar, *gap, row(tiles1), row(tiles2)]
+    if ncards and not tight:
+        parts += [Text(""), _cards_strip(cards, glyphs, accent, ascii_mode, width)]
+    parts += [bottom, *gap, hint]
+    return Group(*parts)

@@ -105,6 +105,8 @@ namespace
 
         const void *embd = nullptr;
 
+        u8 *embd_host = nullptr;
+
         mutable std::vector<std::pair<i32, std::vector<u8>>> embd_orig;
         size_t vram_bytes = 0;
 
@@ -336,6 +338,31 @@ namespace
                 return out;
             }
             const bool dq_ok = type == 2 || type == 6 || type == 7 || type == 11 || type == 12 || type == 13 || type == 14 || type == 20 || type == 23 || type == 42;
+            if (dq_ok && !t.shape.empty())
+            {
+                const int cols = (int)t.shape[0];
+                const int rows = (int)(elements / (u64)cols);
+                const size_t rb = iq_row_bytes(type, cols);
+                if (rb > 0)
+                {
+                    const size_t raw_b = (size_t)rows * rb;
+                    void *d_raw = nullptr, *d_f32 = nullptr;
+                    cuda_ok(cudaMalloc(&d_raw, raw_b), "cudaMalloc " + name);
+                    cuda_ok(cudaMalloc(&d_f32, elements * sizeof(float)),
+                            "cudaMalloc " + name);
+                    cuda_ok(cudaMemcpy(d_raw, bytes_of(t, raw_b), raw_b,
+                                       cudaMemcpyHostToDevice),
+                            "upload " + name);
+                    dequant_f32(type, d_raw, 0, rows, cols,
+                                static_cast<float *>(d_f32), nullptr);
+                    cuda_ok(cudaMemcpy(out.data(), d_f32, elements * sizeof(float),
+                                       cudaMemcpyDeviceToHost),
+                            "download " + name);
+                    cuda_ok(cudaFree(d_raw), "cudaFree " + name);
+                    cuda_ok(cudaFree(d_f32), "cudaFree " + name);
+                    return out;
+                }
+            }
             throw std::runtime_error(
                 name + ": expected " + std::to_string(elements) + " F32 / F16 / BF16 / Q8_0 values, got " + std::to_string(t.elements()) + " of " + t.type_name());
         }
@@ -450,6 +477,8 @@ namespace
     fn embed_swap(const model_t &m, const std::string &file) -> int
     {
         const size_t rb = m.embd_row_bytes;
+        for (const auto &[id, row] : m.embd_orig)
+            std::memcpy(m.embd_host + (size_t)id * rb, row.data(), rb);
         m.embd_orig.clear();
         if (file.empty())
             return 0;
@@ -460,7 +489,24 @@ namespace
         std::vector<std::pair<i32, std::vector<u8>>> want;
         long a = 0, b = 0;
         char line[256];
+        while (std::fgets(line, sizeof line, f))
+        {
+            if (line[0] == '#' || std::sscanf(line, "%ld %ld", &a, &b) != 2 || a == b || a < 0 || b < 0 || a >= m.hp.n_vocab || b >= m.hp.n_vocab)
+                continue;
+            const u8 *row = m.embd_host + (size_t)b * rb;
+
+            want.push_back({(i32)a, std::vector<u8>(row, row + rb)});
+        }
         std::fclose(f);
+        for (const auto &[id, row] : want)
+        {
+            u8 *dst = m.embd_host + (size_t)id * rb;
+            if (std::none_of(m.embd_orig.begin(), m.embd_orig.end(),
+                             [&](const auto &o)
+                             { return o.first == id; }))
+                m.embd_orig.push_back({id, std::vector<u8>(dst, dst + rb)});
+            std::memcpy(dst, row.data(), rb);
+        }
 
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return (int)m.embd_orig.size();
@@ -512,6 +558,9 @@ namespace
         hp.n_visit = loop_fmt ? blocks + (hp.n_pass - 1) * hp.n_core() : blocks;
         if (const MetaValue *eos = file.get("tokenizer.ggml.eos_token_id"))
             hp.eos = (int)eos->num();
+        if (hp.n_conv != 4 || hp.n_layer <= 0 || hp.block <= 0 || hp.n_embd % 256 != 0 || (hp.n_pass > 1 && (hp.core_start % hp.block != 0 || hp.n_core() % hp.block != 0 || hp.core_start == 0)))
+            throw std::runtime_error("unsupported geometry: conv 4, embedding a "
+                                     "multiple of 256, a core of whole blocks");
 
         loader load(file, m);
         const int n = hp.n_embd;
@@ -600,7 +649,12 @@ namespace
         m.embd_row_bytes = iq_row_bytes(m.embd_type, n);
         const size_t embd_bytes = m.embd_row_bytes * embd.shape[1];
         void *embd_dev = nullptr;
+        void *embd_host =
+            mapped<u8>(embd_bytes, reinterpret_cast<u8 **>(&embd_dev),
+                       cudaHostAllocMapped | cudaHostAllocWriteCombined);
+        std::memcpy(embd_host, load.bytes_of(embd, embd_bytes), embd_bytes);
         m.embd = embd_dev;
+        m.embd_host = static_cast<u8 *>(embd_host);
 
         static const char *const module_names_v1[modules] = {"attn", "k", "v", "mlp"};
         static const char *const module_names_v2[modules] = {"q_ctrl", "k_ctrl",

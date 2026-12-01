@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +15,8 @@ from litor_ctl import atomic as _atomic_mod
 
 WINDOWS = os.name == "nt"
 SCHEMA = 1
+INIT_NAMES = {"systemd", "init", "launchd", "upstart"}
+
 try:
     import psutil
 except ImportError:
@@ -155,6 +158,26 @@ def procs_dir(create: bool = True) -> Path:
             private_files.restrict_to_current_user(base, directory=True)
     return base
 
+def write_record(pid: int, role: str, *, profile: str | None = None, cmd: list[str] | None = None,
+                 parent_pid: int | None = None) -> str | None:
+    try:
+        token = start_token(pid)
+        command = list(cmd) if cmd else command_line(pid)
+        parent_pid = os.getpid() if parent_pid is None else parent_pid
+        parent_token = start_token(parent_pid)
+        if token is None or not command or parent_token is None:
+            return None
+        record = {"schema": SCHEMA, "pid": pid, "token": token, "cmd": command, "role": role,
+                  "profile": profile, "parent": {"pid": parent_pid, "token": parent_token},
+                  "written_at": time.time()}
+        path = procs_dir() / f"{pid}.json"
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(record), encoding="utf-8")
+        _atomic_mod.replace(tmp, path)
+        return token
+    except (OSError, ValueError):
+        return None
+
 def drop_record(pid: int, token: str | None = None) -> None:
     path = procs_dir(create=False) / f"{pid}.json"
     try:
@@ -220,6 +243,38 @@ def _signal_verified(record: dict, sig: int) -> bool:
     except (ProcessLookupError, PermissionError):
         return False
     return True
+
+def end_one(record: dict, *, grace: float = 8.0, settle: float = 10.0, say=None) -> str:
+    pid = record["pid"]
+    if not is_same(pid, record["token"], record["cmd"]):
+        drop_record(pid)
+        return "gone"
+
+    def running():
+        return start_token(pid) == record["token"]
+    if not WINDOWS:
+        _signal_verified(record, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and running():
+            time.sleep(0.1)
+        if is_same(pid, record["token"], record["cmd"]):
+            _signal_verified(record, signal.SIGKILL)
+    else:
+        if is_same(pid, record["token"], record["cmd"]):
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    started = time.monotonic()
+    deadline = started + settle
+    told = 0
+    while time.monotonic() < deadline and running():
+        time.sleep(0.1)
+        waited = int((time.monotonic() - started) // 10)
+        if say is not None and waited > told:
+            told = waited
+            say(f"[litor] still waiting for process {pid} to give its memory back ({told * 10} s)")
+    if running():
+        return "stuck"
+    drop_record(pid)
+    return "ended"
 
 def end_leftovers(profile: str | None = None, *, grace: float = 8.0, settle: float = 10.0, say=None) -> dict:
     to_end, unverifiable = leftovers(profile)

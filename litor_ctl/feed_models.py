@@ -29,6 +29,40 @@ def cache_file(root: str | os.PathLike | None = None) -> Path:
     from litor_ctl import engine_component, updater
     return updater.updates_dir(Path(root) if root else engine_component.components_dir()) / CACHE_NAME
 
+def remember(feed: feedmod.Feed, root: str | os.PathLike | None = None) -> None:
+    try:
+        path = cache_file(root)
+        if not feed.models:
+            if path.is_file():
+                path.unlink()
+            return
+        if not feed.signature:
+            return
+        doc = {"schema_version": 1, "sequence": feed.sequence, "channel": feed.channel, "source": feed.source,
+               "payload": base64.b64encode(feed.raw).decode("ascii"), "signature": base64.b64encode(feed.signature).decode("ascii")}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temp = tempfile.mkstemp(prefix=".feed-models-", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump(doc, stream)
+            os.replace(temp, path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+    except OSError as exc:
+        _log.warning("the model list of the update feed could not be kept for offline use: %s", exc)
+
+def _read_cache(root, trusted: dict) -> feedmod.Feed | None:
+    from litor_ctl import signing
+    try:
+        doc = json.loads(cache_file(root).read_text(encoding="utf-8"))
+        payload = base64.b64decode(doc["payload"], validate=True)
+        signature = base64.b64decode(doc["signature"], validate=True)
+        key_id = signing.verify_bytes(trusted, payload, json.loads(signature.decode("utf-8-sig")))
+        return feedmod.parse(payload, source="cache", key_id=key_id)
+    except (OSError, ValueError, KeyError, TypeError, signing.SignatureError, feedmod.FeedError):
+        return None
+
 @dataclass
 class Loaded:
     models: tuple = ()
@@ -36,6 +70,33 @@ class Loaded:
     via: str = "none"
     sequence: int | None = None
     notes: list = field(default_factory=list)
+
+def load(source: str | None = None, *, fetch: bool = True, root=None, trusted: dict | None = None, timeout: float = FETCH_TIMEOUT,
+         say=None) -> Loaded:
+    if os.environ.get(ENV_OFF, "").strip() == "0":
+        return Loaded()
+    from litor_ctl import signing
+    try:
+        trusted = trusted if trusted is not None else signing.load_trusted_keys()
+    except Exception:
+        return Loaded()
+    if not trusted:
+        return Loaded()
+    cached = _read_cache(root, trusted)
+    if fetch and source:
+        try:
+            got = feedmod.fetch(source, trusted, timeout=timeout, channel="stable", last_sequence=cached.sequence if cached else None,
+                                say=say)
+        except feedmod.FeedError as exc:
+            _log.info("the update feed's model list could not be refreshed: %s", exc)
+        except Exception as exc:
+            _log.info("the update feed's model list could not be refreshed: %s", exc)
+        else:
+            remember(got, root)
+            return Loaded(models=got.models, dropped=got.models_dropped, via="feed", sequence=got.sequence)
+    if cached is not None and cached.models:
+        return Loaded(models=cached.models, dropped=cached.models_dropped, via="cache", sequence=cached.sequence)
+    return Loaded()
 
 class _ByQuant(str):
 
@@ -86,6 +147,49 @@ def _taken_tags(setup) -> list[str]:
     tags = [d.get("tag", "") for d in (*setup.FAMILIES.values(), *setup.OWN_PATH_FAMILIES.values())]
     return [t for t in tags if t]
 
+def apply(setup, models, engine_families=None) -> Applied:
+    result = Applied()
+    if not models:
+        return result
+    done_before = getattr(setup, "FEED_MODELS", None)
+    if done_before is None:
+        done_before = setup.FEED_MODELS = {}
+        setup.FEED_UNAVAILABLE = {}
+    for model in models:
+        if model.id in done_before:
+            if model.id not in setup.FEED_UNAVAILABLE:
+                result.registered.append(model.id)
+            continue
+        if model.id in setup.FAMILIES or model.id in setup.OWN_PATH_FAMILIES:
+            _skip(result, model, "its id is the name of a built-in model")
+            continue
+        tag = model.id + "-"
+        if any(t.startswith(tag) or tag.startswith(t) for t in _taken_tags(setup)):
+            _skip(result, model, "its name would be mistaken for a built-in model's files")
+            continue
+        shape = model.shape
+        known = model.family in feedmod.MODEL_FAMILIES_INSTALLABLE or shape is not None
+
+        runs = known and (shape is not None or engine_families is None or model.family in engine_families)
+        if not runs:
+            allowed = known and UNAVAILABLE_POLICY == "warn_allow"
+            reason = unavailable_reason(model.family)
+            _log.info("feed model %s: family %s is not run by the installed engine (%s); policy %s", model.id, model.family,
+                      "unknown to this Control" if not known else "engine families " + ",".join(sorted(engine_families or ())), UNAVAILABLE_POLICY)
+            setup.FEED_UNAVAILABLE[model.id] = {"title": model.title, "by": model.by, "family": model.family, "reason": reason, "allowed": allowed}
+            result.unavailable[model.id] = setup.FEED_UNAVAILABLE[model.id]
+            if not allowed:
+                done_before[model.id] = model
+                continue
+        try:
+            (_own_path if model.family == "qwen35moe" else _flash_next)(setup, model)
+        except _Unsupported as exc:
+            _skip(result, model, str(exc))
+            continue
+        done_before[model.id] = model
+        result.registered.append(model.id)
+    return result
+
 class _Unsupported(Exception):
     pass
 
@@ -127,3 +231,21 @@ def _mac_entries(model, keys: dict) -> None:
     if model.id not in mac_fit.FEED_FAMILIES:
         mac_fit.FEED_FAMILIES.append(model.id)
 
+def _own_path(setup, model) -> None:
+    if any(len(q.files) != 1 for q in model.quants):
+        raise _Unsupported("this install path takes one file for each size")
+    if len(_dirs(model)) != 1:
+        raise _Unsupported("this install path takes all sizes from one folder of the repository")
+    if model.mmproj is not None and model.mmproj.repo_path.rpartition("/")[0] != next(iter(_dirs(model))):
+        raise _Unsupported("the picture reader is not in the folder of the model files")
+    names = {q.name: q.files[0].name for q in model.quants}
+    pins = _check_pins(setup, model)
+    base = _pin_repo(setup, model, pins)
+    folder = next(iter(_dirs(model)))
+    base = base + (folder + "/" if folder else "")
+    fam = {"title": model.title, "by": model.by, "arch": "qwen35moe", "about": model.about, "hf": base, "file": _ByQuant(names), "tag": model.id + "-",
+           "mmproj_hf": base, "mmproj": model.mmproj.name if model.mmproj else "", "name": model.id, "license": _licence(model),
+           "models": {q.name: {"about": q.about or f"{q.name} quantization", "ram_gb": q.ram_gb} for q in model.quants},
+           "sha256": dict(pins), "kv_bytes_per_token": model.kv_bytes_per_token, "mtp": model.mtp_drafts,
+           "vision": bool(model.pictures), "state_gb": model.state_gb, "feed": True}
+    setup.OWN_PATH_FAMILIES[model.id] = fam

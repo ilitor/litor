@@ -27,6 +27,75 @@ class _GenerationTag(jinja2.ext.Extension):
         next(parser.stream)
         return parser.parse_statements(["name:endgeneration"], drop_needle=True)
 
+class ChatTemplate:
+
+    def __init__(self, path: str | Path):
+        def raise_exception(message):
+            raise TemplateRequestError(message)
+
+        def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
+            return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
+
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _GenerationTag])
+        env.filters["tojson"] = tojson
+        env.globals["raise_exception"] = raise_exception
+        self.source = Path(path).read_text(encoding="utf-8")
+        self.template = env.from_string(self.source)
+        self.caps = self._detect_caps()
+
+    def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
+               **kwargs) -> str:
+
+        messages = [m for i, m in enumerate(messages)
+                    if i == len(messages) - 1 or os.environ.get("LITOR_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
+                                                      and not _text_of(m.get("content")).strip()
+                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                    **kwargs)
+
+    def _detect_caps(self) -> dict[str, bool]:
+        def render(messages, tools=None):
+            try:
+                return self.render(messages, tools=tools)
+            except Exception as exc:
+
+                LOGGER.debug("chat template capability probe failed: %s", exc, exc_info=True)
+                return ""
+
+        user = {"role": "user", "content": "litor_caps_user"}
+        tools = [{"name": f"litor_caps_call_{i}", "description": "litor_caps_description",
+                  "parameters": {"type": "object", "properties": {"arg": {"type": "string"}}}}
+                 for i in range(2)]
+        tool_prompt = render([user], tools)
+
+        def calls_supported(count):
+            calls = [{"name": f"litor_caps_call_{i}", "arguments": {"arg": f"litor_caps_arg_{i}"}}
+                     for i in range(count)]
+            messages = [user, {"role": "assistant", "content": "",
+                               "tool_calls": [{"function": call} for call in calls]}]
+            replies = [f"litor_caps_result_{i}" for i in range(count)]
+            messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
+            prompt = render(messages, tools)
+
+            bodies = re.findall(r"<tool_call>\s*(<function=litor_caps_call_\d+>.*?</function>)\s*</tool_call>",
+                                prompt, re.S)
+            try:
+                parsed = [parse_tool_call(body) for body in bodies]
+            except ValueError:
+                return False
+            return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
+                and all(reply in prompt for reply in replies)
+
+        history = [user, {"role": "assistant", "content": "litor_caps_answer",
+                          "reasoning_content": "litor_caps_reasoning"}, user]
+        return {"supports_tools": all(s in tool_prompt for s in
+                                      ("litor_caps_call_0", "litor_caps_description", "<tool_call>", "<function=")),
+                "supports_tool_calls": calls_supported(1),
+                "supports_system_role": "litor_caps_system" in render(
+                    [{"role": "system", "content": "litor_caps_system"}, user]),
+                "supports_parallel_tool_calls": calls_supported(2),
+                "supports_preserve_reasoning": "litor_caps_reasoning" in render(history)}
+
 TEXT_PARTS = ("text", "input_text", None)
 
 def _text_of(content) -> str:
@@ -69,6 +138,30 @@ def budget_effort(tokens) -> dict:
 def _has_image(content) -> bool:
     return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS for p in content)
 
+def _image_source(part: dict) -> str:
+    if part.get("type") == "image":
+        src = part.get("source") or {}
+        if src.get("type") == "base64":
+            return f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"
+        return src.get("url") or src.get("path") or ""
+    url = part.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    return url or ""
+
+def _parts_of(content):
+    if not _has_image(content):
+        return _text_of(content)
+    items = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") in IMAGE_PARTS:
+            items.append({"type": "image", "source": _image_source(part)})
+        elif part.get("type") in TEXT_PARTS and "text" in part:
+            items.append({"type": "text", "text": part.get("text", "")})
+    return items
+
 ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking",
                                                "tool_addition")
 
@@ -95,6 +188,10 @@ def _check_parts(content, path: str, kinds):
             LOGGER.debug("%s[%d].type: content part of type %r is not read by this server; left out of the prompt",
                          path, j, kind)
     return out
+
+def images_of(messages: list[dict]) -> list[str]:
+    return [item["source"] for m in messages if isinstance(m.get("content"), list)
+            for item in m["content"] if item.get("type") == "image"]
 
 THINK_TAGS = {"<think>": "\U000F0E01", "</think>": "\U000F0E02"}
 
@@ -2375,3 +2472,6 @@ class JsonOutputParser(OutputParser):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
 
+def parser_for_template(source: str | None):
+    from server import toolformat
+    return JsonOutputParser if toolformat.tool_format(source or "") == "json" else OutputParser

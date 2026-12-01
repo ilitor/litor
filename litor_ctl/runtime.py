@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -37,6 +38,21 @@ WINDOWS = os.name == "nt"
 _STARTED_HOSTS: dict[str, subprocess.Popen] = {}
 
 HELPER_GONE = "The helper program that runs this model stopped by itself, or does not answer."
+
+def _note_host_gone(name: str, exc: ProfileError) -> None:
+    if HELPER_GONE not in str(exc):
+        return
+    try:
+        proc = _STARTED_HOSTS.get(name)
+        code = proc.poll() if proc is not None else None
+        seen = (f"the host process {proc.pid} ended with exit code {code}" if code is not None else
+                f"the host process {proc.pid} was still running" if proc is not None else "the host process is not one this launcher started")
+        _, _, log_path = _paths(name)
+        with open(log_path, "a", encoding="utf-8") as stream:
+            stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} [litor runtime] profile {name}: the launcher lost the host while the model started "
+                         f"({seen}; its address did not answer). No other line before this one means the host ended without writing one.\n")
+    except Exception:
+        pass
 
 def _is_private(details: os.stat_result, path: Path) -> bool:
     if WINDOWS:
@@ -241,6 +257,97 @@ def _host_lease_active(name: str) -> bool:
     finally:
         os.close(descriptor)
 
+def _recover_stale(name: str, *, wait: float) -> bool:
+    state = _read_state(name)
+    if state is None:
+        return False
+    state_path, socket_path, _ = _paths(name)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(state_path, flags)
+    try:
+        if os.fstat(descriptor).st_ino != state_path.lstat().st_ino:
+            raise ProfileError("runtime state changed during recovery", 6)
+        if not _lock_file(descriptor, exclusive=True):
+            raise ProfileError("this profile already has a live managed runtime", 6)
+        marker = _child_marker(name, state["token"])
+        try:
+            details = marker.lstat()
+            if not stat.S_ISREG(details.st_mode) or not _is_private(details, marker) or details.st_size > 4096:
+                raise ValueError("invalid owner marker")
+            child = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise ProfileError("lost host has no valid child ownership record; inspect before recovery", 6) from None
+        if not isinstance(child, dict) or child.get("host_token") != state["token"]:
+            raise ProfileError("lost host child launch is unverified; inspect before recovery", 6)
+
+        prelaunch = child.get("phase") == "no_child"
+        if prelaunch:
+            if set(child) != {"host_token", "phase"}:
+                raise ProfileError("lost host child launch is unverified; inspect before recovery", 6)
+        else:
+            if child.get("phase") != "owned" or type(child.get("pid")) is not int or child["pid"] <= 0:
+                raise ProfileError("lost host child launch is unverified; inspect before recovery", 6)
+            deadline = time.monotonic() + min(45.0, max(5.0, wait))
+            written = details.st_mtime
+            while _child_present(child, written) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if _child_present(child, written):
+                raise ProfileError("lost host child is still present; retry after it exits", 6)
+            if not isinstance(child.get("ready"), str):
+                raise ProfileError("lost host ready path is invalid; inspect before recovery", 6)
+            ready = Path(child["ready"])
+            if ready.parent != runtime_dir() or not ready.name.startswith(name + "-") or \
+                    not ready.name.endswith(".ready.json"):
+                raise ProfileError("lost host ready path is invalid; inspect before recovery", 6)
+            try:
+                details = ready.lstat()
+                if not stat.S_ISREG(details.st_mode) or not _is_private(details, ready):
+                    raise ProfileError("lost host ready file is invalid; inspect before recovery", 6)
+                ready.unlink()
+            except FileNotFoundError:
+                pass
+        if not owner_transport.WINDOWS:
+
+            try:
+                details = Path(socket_path).lstat()
+                if not stat.S_ISSOCK(details.st_mode) or details.st_uid != os.getuid():
+                    raise ProfileError("lost host socket is invalid; inspect before recovery", 6)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(0.2)
+                    try:
+                        probe.connect(str(socket_path))
+                    except OSError as exc:
+                        if exc.errno not in (errno.ECONNREFUSED, errno.ENOENT):
+                            raise ProfileError(
+                                "lost host socket cannot be verified; inspect before recovery", 6) from None
+                    else:
+                        raise ProfileError(
+                            "a control listener still owns this socket; inspect before recovery", 6)
+                Path(socket_path).unlink()
+            except FileNotFoundError:
+                pass
+
+        snapshots = list(runtime_dir().glob(f"{name}-{state['token']}-*.rollback.json"))
+        if prelaunch and snapshots:
+            raise ProfileError("lost host prelaunch state has config snapshots; inspect before recovery", 6)
+        if len(snapshots) > 64:
+            raise ProfileError("too many lost-host config snapshots; inspect before recovery", 6)
+        for snapshot in snapshots:
+            details = snapshot.lstat()
+            if not stat.S_ISREG(details.st_mode) or not _is_private(details, snapshot):
+                raise ProfileError("lost-host config snapshot is not private; inspect before recovery", 6)
+            snapshot.unlink()
+        marker.unlink()
+        if WINDOWS:
+            _unlock_file(descriptor)
+            os.close(descriptor)
+            descriptor = -1
+        state_path.unlink()
+        return True
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
 def _write_new(path: Path, data: bytes) -> int:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -357,6 +464,41 @@ def _check_start_candidate(name: str, expected_profile_revision: str | None,
         raise ProfileError("source_changed_after_start_plan", 6)
     return plan, digest
 
+def _repair_config_paths(name: str) -> tuple[str | None, str | None]:
+    try:
+        from litor_ctl import cfg_paths
+        profile, _ = profiles.load(name)
+        own = Path(profile["source_config"])
+        before = hashlib.sha256(own.read_bytes()).hexdigest()
+        configs = [own, *[c for c in cfg_paths.saved_configs() if c != own]]
+        notes, problems = cfg_paths.repair(configs)
+        if notes:
+            _, _, log_path = _paths(name)
+            if log_path.parent.is_dir():
+                with open(log_path, "ab") as stream:
+                    for note in notes:
+                        stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} config: {note}\n".encode("utf-8"))
+        mine = [p for p in problems if p.startswith(own.name + ":")]
+        after = hashlib.sha256(own.read_bytes()).hexdigest()
+        if mine:
+            raise ProfileError(mine[0], 6)
+        return (before, after) if after != before else (None, None)
+    except ProfileError:
+        raise
+    except Exception:
+        return None, None
+
+def _refuse_deepseek(name: str) -> None:
+    from litor_ctl import retired
+    try:
+        profile, _ = profiles.load(name)
+        source = profile.get("source_config")
+    except Exception:
+        return
+    cfg = retired.read_config(source)
+    if retired.config_reason(cfg) or retired.config_file_reason(source):
+        raise ProfileError(retired.refusal(cfg, retired.title(cfg, source)), 6)
+
 CHILD_EXIT_GRACE = 10.0
 DIE_WITH_MISSES = 3
 STATUS_RPC_TIMEOUT = 10.0
@@ -367,6 +509,134 @@ MAX_START_WAIT = 1800
 
 _NO_ROOM = re.compile(r"out of memory|not enough (?:free |graphics |gpu |video )?memory|cudaErrorMemoryAllocation|CUDA_ERROR_OUT_OF_MEMORY|"
                       r"hipErrorOutOfMemory|cannot allocate memory|MemoryError|address already in use|port .* (?:in use|busy)", re.I)
+
+def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
+          expected_profile_revision: str | None = None,
+          expected_source_sha256: str | None = None,
+          die_with_pid: int | None = None, on_status=None) -> dict:
+    began = time.monotonic()
+    kw = dict(shutdown_timeout=shutdown_timeout, expected_profile_revision=expected_profile_revision,
+              expected_source_sha256=expected_source_sha256, die_with_pid=die_with_pid, on_status=on_status)
+    result = _start_once(name, wait=wait, **kw)
+    try:
+        from litor_ctl import updater
+    except Exception:
+        return result
+    if result.get("state") == "ready":
+        updater.mark_proven()
+        return result
+    if result.get("state") != "failed" or wait == 0 or _NO_ROOM.search(f"{result.get('error', '')}\n{result.get('log_tail', '')}"):
+        return result
+    if updater.unproven_in_use() is None:
+        return result
+    try:
+        stop(name, timeout=60)
+    except Exception:
+        pass
+    back = updater.fall_back_from_unproven()
+    if back is None:
+        return result
+    left = max(30.0, wait - (time.monotonic() - began))
+    again = _start_once(name, wait=min(left, MAX_START_WAIT), **kw)
+    again["engine_fallback"] = back
+    again["note"] = back["message"]
+    return again
+
+def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
+                expected_profile_revision: str | None = None,
+                expected_source_sha256: str | None = None,
+                die_with_pid: int | None = None, on_status=None) -> dict:
+    name = _name(name)
+    die_with = None
+    if die_with_pid is not None:
+        token = procs.start_token(die_with_pid) if type(die_with_pid) is int else None
+        if token is None:
+            raise ProfileError("the process to follow with --die-with-pid is not running")
+        die_with = (die_with_pid, token)
+    if not 0 <= wait <= MAX_START_WAIT or not 0 <= shutdown_timeout <= 300:
+        raise ProfileError(f"start wait must be 0..{MAX_START_WAIT} and shutdown timeout 0..300 seconds")
+    if expected_profile_revision is not None and (not isinstance(expected_profile_revision, str) or
+            not re.fullmatch(r"[0-9a-f]{16}", expected_profile_revision)):
+        raise ProfileError("expected profile revision must be 16 lowercase hex characters")
+    if expected_source_sha256 is not None and (not isinstance(expected_source_sha256, str) or
+            not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
+        raise ProfileError("expected source digest must be 64 lowercase hex characters")
+    _refuse_deepseek(name)
+    changed_from, changed_to = _repair_config_paths(name)
+    if changed_from is not None and expected_source_sha256 == changed_from:
+        expected_source_sha256 = changed_to
+    plan, _ = _check_start_candidate(name, expected_profile_revision, expected_source_sha256)
+    on_status = _progress(on_status, {"ok": True, "profile": name, "state": "starting", "phase": "checking_engine"})
+    _engine_preflight(plan)
+    _, _, log_path = _paths(name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    lock_name = "rt" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:24]
+    with profiles._lock(lock_name):
+        if expected_profile_revision is not None or expected_source_sha256 is not None:
+            _check_start_candidate(name, expected_profile_revision, expected_source_sha256)
+        procs.end_leftovers(profile=name)
+        if _read_state(name) is not None:
+            _recover_stale(name, wait=wait)
+        descriptor = os.open(log_path, flags, 0o600)
+        with os.fdopen(descriptor, "ab") as stream:
+            command = [sys.executable, "-m", "litor_ctl.runtime", "--host", name,
+                       "--shutdown-timeout", str(shutdown_timeout),
+                       "--startup-wait", str(wait if wait else 300)]
+            if expected_profile_revision is not None:
+                command += ["--expected-profile-revision", expected_profile_revision]
+            if expected_source_sha256 is not None:
+                command += ["--expected-source-sha256", expected_source_sha256]
+            if die_with is not None:
+                command += ["--die-with-pid", str(die_with[0]), "--die-with-token", die_with[1]]
+            detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+                      if WINDOWS else {"start_new_session": True})
+            proc = subprocess.Popen(command,
+                                    cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
+                                    stderr=subprocess.STDOUT, close_fds=True, env=arena_env(os.environ.copy()), **detach)
+        _STARTED_HOSTS[name] = proc
+        deadline = time.monotonic() + max(5.0, wait)
+        while _read_state(name, pending_ok=True) is None and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if _read_state(name, pending_ok=True) is None:
+            if proc.poll() is not None:
+                _STARTED_HOSTS.pop(name, None)
+            raise ProfileError("runtime host failed to start; inspect " + str(log_path), 6)
+    if wait == 0:
+        return {"ok": True, "profile": name, "state": "starting", "plan": plan}
+    return _await_start(name, wait, on_status)
+
+def _await_start(name: str, wait: float, on_status=None) -> dict:
+    deadline = time.monotonic() + wait
+    result: dict = {}
+    while True:
+        now = time.monotonic()
+
+        limit = deadline + VERIFY_BUDGET if result.get("phase") == "verifying_generation" else deadline
+        if now >= limit:
+            break
+        try:
+            result = _rpc(name, "status", timeout=min(STATUS_RPC_TIMEOUT, max(1.0, limit - now)))
+        except ProfileError as exc:
+
+            if exc.exit_code not in (3, 8) or not _owner_alive(name):
+                _note_host_gone(name, exc)
+                raise
+            result = {**result, "state": "starting", "phase": result.get("phase") or "owner_not_answering"}
+            time.sleep(0.2)
+            continue
+        if on_status is not None:
+            try:
+                on_status(result)
+            except Exception:
+                on_status = None
+        if result.get("state") in ("ready", "failed"):
+            return {**result, "ok": result["state"] == "ready",
+                    "exit_code": 6 if result["state"] == "failed" else 0}
+        time.sleep(0.2)
+    return {"ok": False, "profile": name, "state": "starting", "error": "startup_wait_expired",
+            "phase": result.get("phase"), "exit_code": 8}
 
 def _progress(on_status, first: dict):
     if on_status is not None:
@@ -476,6 +746,761 @@ def verify(name: str, *, timeout: float = 300, load: bool = False,
                 params={"wait": timeout, "load": load,
                         "expected_owner_id": expected_owner_id,
                         "expected_instance_id": expected_instance_id})
+
+def restart(name: str, *, timeout: float = 1000, startup_wait: float = 300,
+            expected_profile_revision: str | None = None,
+            expected_owner_id: str | None = None,
+            expected_instance_id: str | None = None,
+            allow_source_switch: bool = False,
+            allow_source_migration: bool = False,
+            expected_source_sha256: str | None = None) -> dict:
+    if (not 1 <= timeout <= 1800 or not 1 <= startup_wait <= MAX_START_WAIT or
+            type(allow_source_switch) is not bool or type(allow_source_migration) is not bool):
+        raise ProfileError(f"restart wait must be 1..1800 and startup wait 1..{MAX_START_WAIT} seconds")
+    if expected_source_sha256 is not None and (not isinstance(expected_source_sha256, str) or
+                                               not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
+        raise ProfileError("expected source SHA-256 must be 64 lowercase hex characters")
+    for label, identity in (("owner", expected_owner_id), ("instance", expected_instance_id)):
+        if identity is not None and (not isinstance(identity, str) or
+                                     not re.fullmatch(r"[0-9a-f]{32}", identity)):
+            raise ProfileError(f"expected {label} ID must be 32 lowercase hex characters")
+    if (allow_source_switch or allow_source_migration) and expected_source_sha256 is None:
+        raise ProfileError("source change needs the candidate SHA-256 from runtime restart --plan")
+    params = {"startup_wait": startup_wait, "allow_source_switch": allow_source_switch,
+              "allow_source_migration": allow_source_migration}
+    if expected_source_sha256 is not None:
+        params["expected_source_sha256"] = expected_source_sha256
+    if expected_profile_revision is not None:
+        params["expected_profile_revision"] = expected_profile_revision
+    if expected_owner_id is not None:
+        params["expected_owner_id"] = expected_owner_id
+    if expected_instance_id is not None:
+        params["expected_instance_id"] = expected_instance_id
+    return _rpc(_name(name), "restart", timeout=timeout, params=params)
+
+def plan_restart(name: str, *, allow_source_switch: bool = False,
+                 allow_source_migration: bool = False) -> dict:
+    if type(allow_source_switch) is not bool or type(allow_source_migration) is not bool:
+        raise ProfileError("source change options must be true or false")
+    return _rpc(_name(name), "plan_restart", timeout=10,
+                params={"allow_source_switch": allow_source_switch,
+                        "allow_source_migration": allow_source_migration})
+
+class Host:
+    def __init__(self, name: str, shutdown_timeout: float, startup_wait: float = 300,
+                 expected_profile_revision: str | None = None,
+                 expected_source_sha256: str | None = None,
+                 die_with: tuple[int, str] | None = None):
+        self.name = _name(name)
+        self.die_with = die_with
+        self.shutdown_timeout = shutdown_timeout
+        self.expected_profile_revision = expected_profile_revision
+        self.expected_source_sha256 = expected_source_sha256
+        self.state_path, self.socket_path, self.log_path = _paths(name)
+        self.token = secrets.token_hex(32)
+        self.owner_id = uuid.uuid4().hex
+        self.child: subprocess.Popen | None = None
+        self.ready_path: Path | None = None
+        self.args: list[str] | None = None
+        self.source: Path | None = None
+        self.source_bytes: bytes | None = None
+        self.expected_attestation: str | None = None
+        self.revision: str | None = None
+        self.last_error: str | None = None
+        self.running = True
+        self.state_fd: int | None = None
+        self.owner_write_fd: int | None = None
+        self.owner_write = None
+        self.probe_timeout = startup_wait
+        self.gone_at: float | None = None
+        self.exit_status = 0
+        self.die_misses = 0
+        self.starting = False
+        self.phase: str | None = None
+        self._launch_lock = threading.Lock()
+        self.probe_deadline = 0.0
+        self.probe_key: tuple[int, str] | None = None
+        self.probe_result: dict | None = None
+        self.rollback_snapshots: set[Path] = set()
+        self.last_teardown_s: float | None = None
+
+    def _mark_child(self, phase: str, *, pid: int | None = None, ready: Path | None = None) -> None:
+        payload = {"host_token": self.token, "phase": phase}
+        if pid is not None and ready is not None:
+            payload.update(pid=pid, ready=str(ready))
+            if WINDOWS:
+                started = winproc.process_started(pid)
+                if started is None:
+                    time.sleep(0.05)
+                    started = winproc.process_started(pid)
+                if started is not None:
+                    payload["started"] = started
+        profiles._atomic(_child_marker(self.name, self.token), (json.dumps(payload) + "\n").encode())
+
+    def _plan(self) -> tuple[dict, list[str], Path, bytes]:
+        from litor_cli.cli import _launch_plan
+        plan, args = _launch_plan(self.name)
+        source = Path(plan["source_config"])
+        return plan, args, source, source.read_bytes()
+
+    def _source_change_check(self, source: Path, source_bytes: bytes,
+                             allow_source_switch: bool,
+                             allow_source_migration: bool) -> tuple[bool, bool, str | None]:
+        if source == self.source:
+            migrated = source_bytes != self.source_bytes
+            return False, migrated, ("source_config_changed_restart_requires_migration"
+                                     if migrated and not allow_source_migration else None)
+        if not allow_source_switch:
+            return True, False, "source_switch_requires_opt_in"
+        try:
+            old_stat, new_stat = self.source.lstat(), source.lstat()
+            if (not stat.S_ISREG(old_stat.st_mode) or not stat.S_ISREG(new_stat.st_mode) or
+                    (old_stat.st_dev, old_stat.st_ino) == (new_stat.st_dev, new_stat.st_ino)):
+                return True, False, "source_switch_requires_distinct_regular_files"
+            migrated = self.source.read_bytes() != self.source_bytes
+        except OSError:
+            return True, False, "rollback_source_unavailable"
+        return True, migrated, ("rollback_source_changed" if migrated and not allow_source_migration else None)
+
+    def _snapshot_running_config(self) -> Path:
+        path = self.state_path.parent / f"{self.name}-{self.token}-{uuid.uuid4().hex}.rollback.json"
+        descriptor = _write_new(path, self.source_bytes)
+        os.close(descriptor)
+        self.rollback_snapshots.add(path)
+        return path
+
+    def _retire_snapshot(self, path: Path) -> bool:
+        if path in self.rollback_snapshots:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                return False
+            self.rollback_snapshots.discard(path)
+        return True
+
+    @staticmethod
+    def _config_args(args: list[str], source: Path) -> list[str]:
+        result = list(args)
+        try:
+            index = result.index("--config")
+            result[index + 1] = str(source)
+        except (ValueError, IndexError):
+            raise ProfileError("owned launch has no run config argument", 6) from None
+        return result
+
+    def _launch(self, args: list[str], source: Path, source_bytes: bytes,
+                revision: str | None) -> None:
+        ready = self.state_path.parent / f"{self.name}-{uuid.uuid4().hex}.ready.json"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        log = self.state_path.parent / f"{self.name}.server.log"
+        self._mark_child("launching")
+        descriptor = os.open(log, flags, 0o600)
+
+        reader, writer = (None, None) if WINDOWS else os.pipe()
+        server_args = [*args, "--ready-file", str(ready),
+                       "--shutdown-timeout", str(self.shutdown_timeout),
+                       "--owner-fd", "0" if WINDOWS else str(reader)]
+        attestation_key = secrets.token_bytes(32)
+        expected_attestation = launch_identity.attestation(attestation_key, source_bytes, server_args)
+        child_env = arena_env(quiet_crash_env(os.environ.copy()))
+        child_env["LITOR_OWNER_ATTEST_KEY"] = attestation_key.hex()
+        child_env["LITOR_NO_ACQUIRE"] = "1"
+        child_env["LITOR_RUNTIME_PROFILE"] = self.name
+        try:
+            with os.fdopen(descriptor, "ab") as stream:
+                if WINDOWS:
+                    self.child = subprocess.Popen([sys.executable, "-m", "serve.server", *server_args],
+                                                  cwd=ROOT, stdin=subprocess.PIPE, stdout=stream,
+                                                  stderr=subprocess.STDOUT, close_fds=True, env=child_env,
+                                                  creationflags=subprocess.CREATE_NO_WINDOW)
+
+                    from server import winjob
+                    winjob.contain(self.child)
+                else:
+                    self.child = subprocess.Popen([sys.executable, "-m", "serve.server", *server_args],
+                                                  cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
+                                                  stderr=subprocess.STDOUT, close_fds=True,
+                                                  pass_fds=(reader,), start_new_session=True, env=child_env)
+        except BaseException:
+            if writer is not None:
+                os.close(writer)
+            raise
+        finally:
+            if reader is not None:
+                os.close(reader)
+        if WINDOWS:
+            self.owner_write = self.child.stdin
+        else:
+            self.owner_write_fd = writer
+        procs.write_record(self.child.pid, "server", profile=self.name)
+        try:
+            self._mark_child("owned", pid=self.child.pid, ready=ready)
+        except BaseException:
+
+            self._kill_child_tree()
+            self.child.wait(timeout=10)
+            self._close_owner_pipe()
+            raise
+
+        self.args, self.source, self.source_bytes, self.revision = list(args), source, source_bytes, revision
+        self.expected_attestation = expected_attestation
+        self.last_error = None
+        self.probe_deadline = time.monotonic() + self.probe_timeout
+        self.probe_key = None
+        self.probe_result = None
+        self.ready_path = ready
+
+    def _verify_ready(self, ready: dict, key: tuple[int, str], host: str, source_bytes: bytes,
+                      expected_attestation: str, timeout: float) -> None:
+        try:
+            result = readiness.verify(ready, source_bytes, expected_host=host,
+                                      expected_instance=key[1],
+                                      expected_attestation=expected_attestation, timeout=timeout)
+        except readiness.ReadinessError as exc:
+            result = {"error": str(exc)}
+        except Exception:
+            result = {"error": "probe_internal_error"}
+        if self.probe_key == key:
+            self.probe_result = result
+            if "error" in result:
+                self.last_error = result["error"]
+
+    def _log_tail(self, limit: int = 4096) -> str | None:
+        try:
+            with open(self.state_path.parent / f"{self.name}.server.log", "rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, stream.tell() - limit))
+                lines = [x.rstrip() for x in stream.read().decode("utf-8", "replace").splitlines() if x.strip()]
+        except OSError:
+            return None
+
+        plain = [x for x in lines if not x[0].isspace() and not x.startswith("Traceback")]
+        chosen = plain[-3:] or lines[-1:]
+        return " | ".join(x[:200] for x in chosen) if chosen else None
+
+    def _status(self) -> dict:
+        child = self.child
+        base = {"ok": True, "profile": self.name, "host_pid": os.getpid(),
+                "owner_id": self.owner_id,
+                "child_pid": child.pid if child else None, "profile_revision": self.revision,
+                "shutdown_timeout": self.shutdown_timeout}
+        if child is None:
+            if self.starting:
+                return {**base, "state": "starting", "phase": self.phase or "preparing"}
+            if self.last_error is not None:
+                return {**base, "ok": False, "state": "failed", "error": self.last_error, "exit_code": 6}
+            return {**base, "state": "stopped"}
+        if child.poll() is not None:
+
+            return {**base, "ok": False, "state": "failed", "exit_code": child.returncode, "engine_exit_code": child.returncode,
+                    "error": self.last_error or "server_exited", "log_tail": self._log_tail()}
+        if self.ready_path is not None:
+            try:
+                ready = json.loads(self.ready_path.read_text(encoding="utf-8"))
+                if _ready_pid_is_child(ready.get("pid"), child.pid) and isinstance(ready.get("instance_id"), str):
+                    key = (child.pid, ready["instance_id"])
+                    if self.probe_key != key:
+                        self.probe_key, self.probe_result = key, None
+                        host = self.args[self.args.index("--host") + 1]
+                        threading.Thread(target=self._verify_ready,
+                                         args=(ready, key, host, self.source_bytes,
+                                               self.expected_attestation,
+                                               max(VERIFY_BUDGET, self.probe_deadline - time.monotonic())),
+                                         name="litor-generation-probe", daemon=True).start()
+                    if self.probe_result is None:
+                        return {**base, "state": "starting", "phase": "verifying_generation",
+                                "instance_id": ready["instance_id"]}
+                    if "error" in self.probe_result:
+                        return {**base, "ok": False, "state": "failed", "error": self.probe_result["error"],
+                                "exit_code": 6, "instance_id": ready["instance_id"]}
+                    return {**base, "state": "ready", "instance_id": ready["instance_id"],
+                            "model_state": ready.get("model_state"),
+                            **self.probe_result}
+                if isinstance(ready, dict):
+
+                    return {**base, "state": "starting", "phase": "ready_file_not_matched"}
+            except (OSError, ValueError):
+                pass
+        return {**base, "state": "starting", "phase": "loading"}
+
+    def _wait_ready(self, timeout: float) -> dict:
+        deadline = time.monotonic() + timeout
+        while True:
+            current = self._status()
+            if current["state"] in ("ready", "failed"):
+                return current
+
+            limit = deadline + VERIFY_BUDGET if current.get("phase") == "verifying_generation" else deadline
+            if time.monotonic() >= limit:
+                break
+            time.sleep(0.15)
+        current = self._status()
+        if current["state"] in ("ready", "failed"):
+            return current
+        return {**current, "ok": False, "error": "startup_wait_expired", "exit_code": 8}
+
+    def _stop_child(self) -> dict:
+        child = self.child
+        if child is None or child.poll() is not None:
+            self._close_owner_pipe()
+            if self.ready_path is not None:
+                self.ready_path.unlink(missing_ok=True)
+            return {"ok": True, "state": "stopped", "exit_code": child.returncode if child else 0}
+        began = time.monotonic()
+        if WINDOWS:
+            self._close_owner_pipe()
+        else:
+            child.send_signal(signal.SIGTERM)
+        try:
+            code = child.wait(timeout=self.shutdown_timeout + STOP_KILL_GRACE)
+        except subprocess.TimeoutExpired:
+            self._kill_child_tree()
+            try:
+                child.wait(timeout=STOP_REAP_WAIT)
+            finally:
+                self.last_teardown_s = round(time.monotonic() - began, 1)
+            self._close_owner_pipe()
+            return {"ok": False, "state": "failed", "error": "server_stop_deadline_expired", "exit_code": 8}
+        self.last_teardown_s = round(time.monotonic() - began, 1)
+        self._close_owner_pipe()
+        if self.ready_path is not None:
+            self.ready_path.unlink(missing_ok=True)
+        return {"ok": code == 0, "state": "stopped" if code == 0 else "failed",
+                "exit_code": code, "error": None if code == 0 else "server_stop_failed"}
+
+    def _close_owner_pipe(self) -> None:
+        if self.owner_write_fd is not None:
+            os.close(self.owner_write_fd)
+            self.owner_write_fd = None
+        if self.owner_write is not None:
+            try:
+                self.owner_write.close()
+            except OSError:
+                pass
+            self.owner_write = None
+
+    def _kill_child_tree(self) -> None:
+        child = self.child
+        if child is None:
+            return
+        if WINDOWS:
+            from server import winjob
+            if not winjob.terminate():
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True)
+            try:
+                child.kill()
+            except OSError:
+                pass
+        else:
+            os.killpg(child.pid, signal.SIGKILL)
+
+    def _restart(self, startup_wait: float, expected_profile_revision: str | None = None,
+                 allow_source_switch: bool = False,
+                 allow_source_migration: bool = False,
+                 expected_source_sha256: str | None = None,
+                 expected_owner_id: str | None = None,
+                 expected_instance_id: str | None = None) -> dict:
+        old = self._status()
+        if expected_owner_id is not None and old.get("owner_id") != expected_owner_id:
+            return {"ok": False, "error": "owner_changed_after_restart_plan", "exit_code": 6}
+        if expected_instance_id is not None and old.get("instance_id") != expected_instance_id:
+            return {"ok": False, "error": "instance_changed_after_restart_plan", "exit_code": 6}
+        if old["state"] != "ready":
+            return {"ok": False, "state": old["state"], "error": "runtime_not_ready", "exit_code": 6}
+        try:
+            plan, new_args, source, source_bytes = self._plan()
+        except (ProfileError, OSError):
+            return {"ok": False, "state": "ready", "error": "new_profile_preflight_failed", "exit_code": 5}
+        switched, migrated, source_error = self._source_change_check(
+            source, source_bytes, allow_source_switch, allow_source_migration)
+        if source_error:
+            return {"ok": False, "state": "ready", "error": source_error, "exit_code": 6}
+        if expected_source_sha256 is not None and \
+                hashlib.sha256(source_bytes).hexdigest() != expected_source_sha256:
+            return {"ok": False, "state": "ready", "error": "source_changed_after_preview", "exit_code": 6}
+        if expected_profile_revision is not None and plan["profile_revision"] != expected_profile_revision:
+            return {"ok": False, "state": "ready", "error": "profile_changed_after_preview", "exit_code": 6}
+        current = self._status()
+        if expected_instance_id is not None and current.get("instance_id") != expected_instance_id:
+            return {"ok": False, "error": "instance_changed_after_restart_plan", "exit_code": 6}
+        if current["state"] != "ready":
+            return {"ok": False, "state": current["state"], "error": "runtime_not_ready", "exit_code": 6}
+        old_args, old_source, old_bytes, old_revision = self.args, self.source, self.source_bytes, self.revision
+        rollback_source = old_source
+        rollback_args = old_args
+        if migrated:
+            try:
+                rollback_source = self._snapshot_running_config()
+                rollback_args = self._config_args(old_args, rollback_source)
+            except (OSError, ProfileError):
+                if rollback_source != old_source:
+                    self._retire_snapshot(rollback_source)
+                return {"ok": False, "state": "ready", "error": "rollback_snapshot_failed", "exit_code": 6}
+        self.probe_timeout = startup_wait
+        stopped = self._stop_child()
+        if not stopped["ok"]:
+            return {**stopped, "profile": self.name, "previous_instance_id": old.get("instance_id")}
+        try:
+            if source.read_bytes() != source_bytes:
+                raise ProfileError("source changed during drain", 6)
+            self._launch(new_args, source, source_bytes, plan["profile_revision"])
+            result = self._wait_ready(startup_wait)
+            if result.get("ok") and result["state"] == "ready":
+                cleanup_ok = True
+                if rollback_source != source:
+                    cleanup_ok = self._retire_snapshot(rollback_source) and cleanup_ok
+                if old_source != source:
+                    cleanup_ok = self._retire_snapshot(old_source) and cleanup_ok
+                return {**result, "previous_instance_id": old.get("instance_id"), "restarted": True,
+                        "source_switched": switched, "source_migrated": migrated,
+                        "rollback_snapshot_cleanup_pending": not cleanup_ok}
+            if self.child is not None and self.child.poll() is None:
+                self._stop_child()
+        except (ProfileError, OSError):
+            result = {"state": "failed", "error": "new_instance_launch_failed", "exit_code": 6}
+
+        try:
+            old_source_unchanged = rollback_source.read_bytes() == old_bytes
+        except OSError:
+            old_source_unchanged = False
+        if old_source_unchanged:
+            try:
+                self._launch(rollback_args, rollback_source, old_bytes, old_revision)
+                rollback = self._wait_ready(startup_wait)
+            except (OSError, ProfileError):
+                rollback = {"state": "failed"}
+            if rollback.get("ok") and rollback.get("state") == "ready":
+                cleanup_ok = True
+                if old_source != rollback_source:
+                    cleanup_ok = self._retire_snapshot(old_source)
+                return {"ok": False, "state": "ready", "error": result.get("error", "new_instance_failed"),
+                        "exit_code": 6, "rolled_back": True,
+                        "rollback_snapshot_cleanup_pending": not cleanup_ok,
+                        "rollback_source_config": str(rollback_source),
+                        "instance_id": rollback.get("instance_id"),
+                        "previous_instance_id": old.get("instance_id")}
+        return {"ok": False, "state": "failed", "error": result.get("error", "restart_failed"),
+                "exit_code": 6, "rolled_back": False}
+
+    def _plan_restart(self, allow_source_switch: bool = False,
+                      allow_source_migration: bool = False) -> dict:
+        current = self._status()
+        if current["state"] != "ready":
+            return {"ok": False, "state": current["state"], "error": "runtime_not_ready", "exit_code": 6}
+        try:
+            plan, candidate_args, source, source_bytes = self._plan()
+        except (ProfileError, OSError):
+            return {"ok": False, "state": "ready", "error": "new_profile_preflight_failed", "exit_code": 5}
+        switched, migrated, source_error = self._source_change_check(
+            source, source_bytes, allow_source_switch, allow_source_migration)
+        if source_error:
+            return {"ok": False, "state": "ready", "error": source_error, "exit_code": 6,
+                    "source_switch": switched, "source_migration": migrated,
+                    "requires_allow_source_switch": switched and not allow_source_switch,
+                    "requires_allow_source_migration": migrated and not allow_source_migration}
+        from litor_cli.cli import _redact_argv
+        return {"ok": True, "state": "ready", "profile": self.name,
+                "current_owner_id": current["owner_id"],
+                "current_instance_id": current["instance_id"],
+                "current_profile_revision": self.revision,
+                "candidate_profile_revision": plan["profile_revision"],
+                "current_source_config": str(self.source), "candidate_source_config": str(source),
+                "current_source_sha256": hashlib.sha256(self.source_bytes).hexdigest(),
+                "candidate_source_sha256": hashlib.sha256(source_bytes).hexdigest(),
+                "source_switch": switched, "source_migration": migrated,
+                "rollback_snapshot_required": migrated,
+                "current_server_argv": _redact_argv(self.args),
+                "candidate_server_argv": _redact_argv(candidate_args),
+                "changed": switched or migrated or self.args != candidate_args or
+                           self.revision != plan["profile_revision"],
+                "shutdown_timeout": self.shutdown_timeout,
+
+                "teardown_limit_s": round(self.shutdown_timeout + STOP_KILL_GRACE + STOP_REAP_WAIT, 1),
+                "last_teardown_s": self.last_teardown_s,
+                "would_drain": False, "would_start": False}
+
+    def _handle(self, request: dict) -> dict:
+        if not secrets.compare_digest(str(request.get("token", "")), self.token):
+            return {"ok": False, "error": "unauthorized", "exit_code": 4}
+        command = request.get("command")
+        if command == "status":
+            return self._status()
+        if command == "verify":
+            timeout, force_load = request.get("wait", 300), request.get("load", False)
+            if type(timeout) not in (int, float) or not 1 <= timeout <= 600 or type(force_load) is not bool:
+                return {"ok": False, "error": "invalid_verification_options", "exit_code": 2}
+            owner = request.get("expected_owner_id")
+            instance = request.get("expected_instance_id")
+            for label, identity in (("owner", owner), ("instance", instance)):
+                if identity is not None and (not isinstance(identity, str) or
+                                             not re.fullmatch(r"[0-9a-f]{32}", identity)):
+                    return {"ok": False, "error": f"invalid_expected_{label}_id", "exit_code": 2}
+            if (owner is None) != (instance is None):
+                return {"ok": False, "error": "verification_requires_both_identities", "exit_code": 2}
+            current = self._status()
+            if owner is not None and owner != self.owner_id:
+                return {"ok": False, "error": "owner_changed_after_verify_plan", "exit_code": 6}
+            if instance is not None and current.get("instance_id") != instance:
+                return {"ok": False, "error": "instance_changed_after_verify_plan", "exit_code": 6}
+            if current["state"] != "ready" or self.ready_path is None or self.child is None:
+                return {"ok": False, "state": current["state"], "error": "runtime_not_ready", "exit_code": 6}
+            try:
+                ready = json.loads(self.ready_path.read_text(encoding="utf-8"))
+                if not _ready_pid_is_child(ready.get("pid"), self.child.pid) or ready.get("instance_id") != current["instance_id"]:
+                    raise readiness.ReadinessError("probe_instance_mismatch")
+                host = self.args[self.args.index("--host") + 1]
+                result = readiness.verify(ready, self.source_bytes, expected_host=host,
+                                          expected_instance=current["instance_id"],
+                                          expected_attestation=self.expected_attestation, timeout=timeout,
+                                          force_load=force_load)
+            except readiness.ReadinessError as exc:
+                return {"ok": False, "state": current["state"], "instance_id": current["instance_id"],
+                        "error": str(exc), "exit_code": 6}
+            except (OSError, ValueError):
+                return {"ok": False, "state": current["state"], "instance_id": current["instance_id"],
+                        "error": "probe_invalid_ready_file", "exit_code": 6}
+            if self.probe_key == (self.child.pid, current["instance_id"]):
+                self.probe_result = result
+            return {**self._status(), "verified_now": True}
+        if command == "stop":
+            owner = request.get("expected_owner_id")
+            instance = request.get("expected_instance_id")
+            if owner is not None and (not isinstance(owner, str) or
+                    not re.fullmatch(r"[0-9a-f]{32}", owner)):
+                return {"ok": False, "error": "invalid_expected_owner_id", "exit_code": 2}
+            if instance is not None and (not isinstance(instance, str) or
+                    not re.fullmatch(r"[0-9a-f]{32}", instance)):
+                return {"ok": False, "error": "invalid_expected_instance_id", "exit_code": 2}
+            if owner is not None and owner != self.owner_id:
+                return {"ok": False, "error": "owner_changed_after_stop_plan", "exit_code": 6}
+            if instance is not None and self._status().get("instance_id") != instance:
+                return {"ok": False, "error": "instance_changed_after_stop_plan", "exit_code": 6}
+            self.running = False
+            with self._launch_lock:
+                result = self._stop_child()
+            return {**result, "profile": self.name}
+        if command == "restart":
+            startup_wait = request.get("startup_wait", 300)
+            if type(startup_wait) not in (int, float) or not 1 <= startup_wait <= MAX_START_WAIT:
+                return {"ok": False, "error": "invalid_startup_wait", "exit_code": 2}
+            revision = request.get("expected_profile_revision")
+            if revision is not None and (not isinstance(revision, str) or
+                                         not re.fullmatch(r"[0-9a-f]{16}", revision)):
+                return {"ok": False, "error": "invalid_profile_revision", "exit_code": 2}
+            allow_source_switch = request.get("allow_source_switch", False)
+            if type(allow_source_switch) is not bool:
+                return {"ok": False, "error": "invalid_source_switch_option", "exit_code": 2}
+            allow_source_migration = request.get("allow_source_migration", False)
+            if type(allow_source_migration) is not bool:
+                return {"ok": False, "error": "invalid_source_migration_option", "exit_code": 2}
+            expected_source_sha256 = request.get("expected_source_sha256")
+            if (allow_source_switch or allow_source_migration) and \
+                    (not isinstance(expected_source_sha256, str) or
+                     not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
+                return {"ok": False, "error": "source_change_needs_candidate_digest", "exit_code": 2}
+            if expected_source_sha256 is not None and (not isinstance(expected_source_sha256, str) or
+                                                       not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
+                return {"ok": False, "error": "invalid_source_digest", "exit_code": 2}
+            expected_owner_id = request.get("expected_owner_id")
+            expected_instance_id = request.get("expected_instance_id")
+            if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or
+                                                  not re.fullmatch(r"[0-9a-f]{32}", expected_owner_id)):
+                return {"ok": False, "error": "invalid_expected_owner_id", "exit_code": 2}
+            if expected_instance_id is not None and (not isinstance(expected_instance_id, str) or
+                                                     not re.fullmatch(r"[0-9a-f]{32}", expected_instance_id)):
+                return {"ok": False, "error": "invalid_expected_instance_id", "exit_code": 2}
+            return self._restart(startup_wait, revision, allow_source_switch,
+                                 allow_source_migration, expected_source_sha256,
+                                 expected_owner_id, expected_instance_id)
+        if command == "plan_restart":
+            allow_source_switch = request.get("allow_source_switch", False)
+            allow_source_migration = request.get("allow_source_migration", False)
+            if type(allow_source_switch) is not bool or type(allow_source_migration) is not bool:
+                return {"ok": False, "error": "invalid_source_change_options", "exit_code": 2}
+            return self._plan_restart(allow_source_switch, allow_source_migration)
+        return {"ok": False, "error": "unsupported_runtime_command", "exit_code": 2}
+
+    def _say(self, line: str) -> None:
+        try:
+            print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} [litor runtime] profile {self.name}: {line}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def _husk(self) -> bool:
+        child = self.child
+        if child is not None:
+            return child.poll() is not None
+        return not self.starting and self.last_error is not None
+
+    def _die_with_gone(self) -> bool:
+        pid, token = self.die_with
+        found = procs.start_token(pid)
+        if found == token:
+            self.die_misses = 0
+            return False
+        if found is not None:
+            return True
+        if _pid_exists(pid):
+            self.die_misses = 0
+            return False
+        self.die_misses += 1
+        return self.die_misses >= DIE_WITH_MISSES
+
+    def _startup(self) -> None:
+        try:
+            self.phase = "preparing"
+            plan, args, source, source_bytes = self._plan()
+            if (self.expected_profile_revision is not None and
+                    plan["profile_revision"] != self.expected_profile_revision):
+                raise ProfileError("profile_changed_after_start_plan", 6)
+            if (self.expected_source_sha256 is not None and
+                    hashlib.sha256(source_bytes).hexdigest() != self.expected_source_sha256):
+                raise ProfileError("source_changed_after_start_plan", 6)
+            with self._launch_lock:
+                if not self.running:
+                    return
+                self.phase = "launching"
+                self._launch(args, source, source_bytes, plan["profile_revision"])
+        except (ProfileError, OSError) as exc:
+            self.last_error = str(exc) if isinstance(exc, ProfileError) else type(exc).__name__
+        except BaseException as exc:
+            self.last_error = type(exc).__name__
+        finally:
+            self.starting = False
+            self.phase = None
+
+    def serve(self) -> int:
+        activity_lease = acquire_activity_lease(shared=True)
+        listener = owner_transport.Listener(self.socket_path, timeout=1.0)
+        try:
+
+            bound_address = listener.bind()
+            def shutdown(signum, frame):
+                self.running = False
+            signal.signal(signal.SIGTERM, shutdown)
+            signal.signal(signal.SIGINT, shutdown)
+            if hasattr(signal, "SIGBREAK"):
+                signal.signal(signal.SIGBREAK, shutdown)
+            self._mark_child("no_child")
+            self.state_fd = _write_new(self.state_path, (json.dumps({"schema_version": 1, "profile": self.name,
+                                                                     "socket": bound_address, "token": self.token,
+                                                                     "host_pid": os.getpid()}) + "\n").encode())
+            self.starting = True
+            threading.Thread(target=self._startup, name="litor-owner-startup", daemon=True).start()
+            while self.running:
+                if self.die_with is not None and self._die_with_gone():
+                    self._say(f"the process this instance lives for (pid {self.die_with[0]}) is gone: stopping the server and leaving")
+                    self.running = False
+                    break
+                if self.probe_result is not None and "error" in self.probe_result and \
+                        self.child is not None and self.child.poll() is None:
+                    self._stop_child()
+                if self._husk():
+
+                    now = time.monotonic()
+                    if self.gone_at is None:
+                        self.gone_at = now
+                        child = self.child
+                        self._say("the server ended on its own" + (f" (exit code {child.returncode})" if child is not None else
+                                                                  f" ({self.last_error})") + f"; this host leaves in {CHILD_EXIT_GRACE:.0f} s")
+                    elif now - self.gone_at >= CHILD_EXIT_GRACE:
+                        self.exit_status = 6
+                        self.running = False
+                        break
+                else:
+                    self.gone_at = None
+                try:
+                    connection = listener.accept()
+                except socket.timeout:
+                    continue
+                if connection is None:
+
+                    continue
+                with connection:
+                    connection.settimeout(5)
+                    raw = bytearray()
+                    try:
+                        while len(raw) <= MAX_MESSAGE and b"\n" not in raw:
+                            chunk = connection.recv(4096)
+                            if not chunk:
+                                break
+                            raw.extend(chunk)
+                        if len(raw) > MAX_MESSAGE:
+                            raise ValueError("message too large")
+                        request = json.loads(raw.split(b"\n", 1)[0])
+                        if not isinstance(request, dict):
+                            raise ValueError("request must be an object")
+                        response = self._handle(request)
+                    except (OSError, ValueError):
+                        response = {"ok": False, "error": "invalid_control_request", "exit_code": 2}
+                    try:
+                        connection.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode())
+                    except OSError:
+                        pass
+        finally:
+            self.running = False
+            with self._launch_lock:
+                if self.child is not None and self.child.poll() is None:
+                    self._stop_child()
+                self._close_owner_pipe()
+            listener.close()
+            if WINDOWS and self.state_fd is not None:
+
+                _unlock_file(self.state_fd)
+                os.close(self.state_fd)
+                self.state_fd = None
+            try:
+                current = _read_state(self.name)
+                if current and current.get("token") == self.token:
+                    self.state_path.unlink(missing_ok=True)
+            except ProfileError:
+                pass
+            if not owner_transport.WINDOWS:
+
+                Path(self.socket_path).unlink(missing_ok=True)
+            if self.ready_path is not None:
+                self.ready_path.unlink(missing_ok=True)
+            _child_marker(self.name, self.token).unlink(missing_ok=True)
+            for snapshot in tuple(self.rollback_snapshots):
+                self._retire_snapshot(snapshot)
+            if self.state_fd is not None:
+                os.close(self.state_fd)
+            _unlock_file(activity_lease)
+            os.close(activity_lease)
+        return self.exit_status
+
+def main(argv: list[str] | None = None) -> int:
+    quiet_crash_env()
+    try:
+        import faulthandler
+        faulthandler.enable(all_threads=True)
+    except Exception:
+        pass
+    limit_own_arenas()
+    parser = argparse.ArgumentParser(prog="litor-runtime-host")
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--shutdown-timeout", type=float, default=30)
+    parser.add_argument("--startup-wait", type=float, default=300)
+    parser.add_argument("--expected-profile-revision")
+    parser.add_argument("--expected-source-sha256")
+    parser.add_argument("--die-with-pid", type=int)
+    parser.add_argument("--die-with-token")
+    args = parser.parse_args(argv)
+    if not 0 <= args.shutdown_timeout <= 300 or not 1 <= args.startup_wait <= MAX_START_WAIT:
+        parser.error("shutdown timeout must be 0..300")
+    if args.expected_profile_revision is not None and not re.fullmatch(r"[0-9a-f]{16}", args.expected_profile_revision):
+        parser.error("expected profile revision must be 16 lowercase hex characters")
+    if args.expected_source_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.expected_source_sha256):
+        parser.error("expected source digest must be 64 lowercase hex characters")
+    try:
+        die_with = (args.die_with_pid, args.die_with_token) if args.die_with_pid and args.die_with_token else None
+        return Host(args.host, args.shutdown_timeout, args.startup_wait,
+                    args.expected_profile_revision, args.expected_source_sha256, die_with).serve()
+    except (ProfileError, OSError) as exc:
+        print(f"[litor runtime] host failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 6
 
 if __name__ == "__main__":
     raise SystemExit(main())

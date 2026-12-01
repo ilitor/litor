@@ -12,6 +12,39 @@ from litor_ctl import atomic as _atomic_mod
 from pathlib import Path
 from typing import Any
 
+def add_tune_auto(tune_sp: argparse._SubParsersAction) -> None:
+    p = tune_sp.add_parser(
+        "auto", help="find the fastest settings for this PC and save them as a preset (quick: about 20 minutes)",
+        description="Measures your configuration, tries single-knob changes in interleaved rounds against it, keeps only gains "
+                    "above the noise, and saves the result as a named preset that is applied at every start. "
+                    "Nothing changes if the current settings are already the fastest.")
+    p.add_argument("target", help="an installed model (IQ3_S, qwen/IQ3_S or a unique part of its name), a saved profile name or a run configuration (JSON) to tune")
+    p.add_argument("--plan", action="store_true", help="say what would be tried and what is left out, and about how long it takes; start nothing")
+    p.add_argument("--mode", choices=("quick", "thorough"), default="quick",
+                   help="quick: about 20 minutes. thorough: up to 2 hours, 5-pair confirmation (default quick)")
+    p.add_argument("--goal", default="speed", help="speed (full performance), room (leave memory free), or room:MiB "
+                                                   "(leave that much graphics memory free)")
+    p.add_argument("--leave-ram", type=int, default=0, metavar="PERCENT", help="leave this share of system memory free (0-50)")
+    p.add_argument("--use", choices=("chat", "coding"), default="chat", help="coding judges long-prompt speed as well")
+    p.add_argument("--concurrency", type=int, default=1, metavar="N",
+                   help="judge every setting on N requests at once (2 to 8), not one at a time; for a model that serves several people or agents together")
+    p.add_argument("--allow-small-differences", action="store_true",
+                   help="also try settings that can change answers slightly (expert cache split, speculative window)")
+    p.add_argument("--allow-not-repeatable", action="store_true", help="also try settings whose answers are not repeatable")
+    p.add_argument("--name", default=None, help="the preset's name (default: model, context and your wish)")
+    p.add_argument("--time", dest="minutes", type=float, default=None, help="time to spend, in minutes")
+    p.add_argument("--no-save", action="store_true", help="measure and report, but do not save a preset")
+    p.add_argument("--gpu-lock", default=os.environ.get("LITOR_TUNE_GPU_LOCK"),
+                   help="a lock file held around every engine run (shared boxes)")
+    p.add_argument("--no-quiet-check", action="store_true", help="do not wait for other engines or a busy CPU")
+    p.add_argument("--serve-dir", default=None, help="the folder that holds serve/ (default: this installation)")
+    p.add_argument("--work-dir", default=None, help="where the run's configs and logs go (default: a temp folder)")
+    p.add_argument("--status-file", default=None, help="progress as JSON, rewritten at every step (for the desktop app)")
+    p.add_argument("--boot-timeout", type=float, default=900.0)
+    p.add_argument("--output", choices=("human", "json"), default="human")
+    rp = tune_sp.add_parser("report", help="show the account of the last tune")
+    rp.add_argument("--output", choices=("human", "json"), default="human")
+
 def add_presets(sp: argparse._SubParsersAction) -> None:
     pr = sp.add_parser("presets", help="saved tuning presets: list, apply, rename, delete, undo, re-check")
     psp = pr.add_subparsers(dest="presets_command", required=True)
@@ -342,6 +375,67 @@ def _human_result(r: dict[str, Any], saved: dict[str, Any] | None) -> str:
     for n in r.get("notes") or []:
         lines.append(f"  note: {n}")
     return "\n".join(lines)
+
+def presets_command(a: argparse.Namespace) -> int:
+    from litor_ctl import presets
+
+    machine = a.output == "json"
+    cmd = a.presets_command
+    try:
+        if cmd == "list":
+            items = presets.list_presets(model=a.model)
+            human = "\n".join(f"{'*' if p['active'] else ' '} {p['id'][:8]}  {p['name']}  "
+                              f"{(p.get('measured') or {}).get('gain_pct') or 0:+.0f}%  {p['answers']['class']}"
+                              for p in items) or "No saved presets yet. Run: litor tune auto <profile>"
+            return _print({"presets": [_summary(p) for p in items]}, machine, human)
+        if cmd == "status":
+            return _status(a, machine)
+        if cmd == "effective":
+            return _effective(a, machine)
+        if cmd == "off":
+            return _off(a, machine)
+        if cmd == "show":
+            p = presets.find(a.preset)
+            return _print({"preset": p}, machine, json.dumps(p, indent=2, ensure_ascii=False))
+        if cmd == "apply":
+            p = presets.activate_preset(a.preset)
+            return _print({"preset": _summary(p), "notice": presets.notice(p)}, machine,
+                          f"'{p['name']}' is now active. It is used the next time the model starts. Undo: litor presets undo {p['id'][:8]}")
+        if cmd == "rename":
+            p = presets.rename(a.preset, a.name)
+            return _print({"preset": _summary(p)}, machine, f"Renamed to '{p['name']}'.")
+        if cmd == "delete":
+            p = presets.find(a.preset)
+            presets.delete(a.preset)
+            return _print({"deleted": p["id"]}, machine, f"Deleted '{p['name']}'.")
+        if cmd == "undo":
+            if a.config:
+                _path, cfg = _load_target(a.config)
+                ident = presets.current_identity(cfg)
+                slot = presets.slot_key(presets.choices_from_config(cfg), (ident.get("model") or {}).get("sha256_shard1"))
+            else:
+                slot = a.preset
+            back = presets.undo(slot)
+            return _print({"active": _summary(back) if back else None}, machine,
+                          f"Back to '{back['name']}'." if back else "Back to the standard settings.")
+        if cmd == "export":
+            data = presets.export_preset(a.preset)
+            if a.file:
+                Path(a.file).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                return _print({"file": a.file}, machine, f"Wrote {a.file}")
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return 0
+        if cmd == "import":
+            data = json.loads(Path(a.file).read_text(encoding="utf-8-sig"))
+            p = presets.import_preset(data)
+            return _print({"preset": _summary(p)}, machine, f"Imported '{p['name']}'. Apply it with: litor presets apply {p['id'][:8]}")
+        if cmd == "recheck":
+            return _recheck(a, machine)
+    except presets.PresetError as e:
+        return _fail(str(e), 5, machine)
+    except (OSError, ValueError) as e:
+        return _fail(str(e), getattr(e, "exit_code", 2), machine)
+    return _fail("unknown presets command", 2, machine)
 
 def _summary(p: dict[str, Any]) -> dict[str, Any]:
     from litor_ctl import presets

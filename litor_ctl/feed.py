@@ -109,6 +109,7 @@ class DrafterPackage:
         return {"name": self.name, "version": self.version, "url": self.url, "size": self.size, "sha256": self.sha256,
                 "backends": list(self.backends), "base": self.base, "licence": self.licence, "notes": self.notes}
 
+MODEL_FAMILIES_INSTALLABLE = ("qwen4exp", "qwen35moe")
 _MODEL_ID = re.compile(r"[a-z0-9][a-z0-9.-]{1,39}")
 _MODEL_FAMILY = re.compile(r"[a-z0-9_]{2,32}")
 _MODEL_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
@@ -215,6 +216,33 @@ class AppRelease:
 
     def for_platform(self, platform: str) -> dict | None:
         return self.platforms.get(platform)
+
+@dataclass
+class Feed:
+    sequence: int
+    channel: str
+    generated_at: str
+    expires_at: str | None
+    app: AppRelease | None
+    control: tuple[ControlPackage, ...]
+    engine: tuple[EnginePackage, ...]
+    source: str
+    key_id: str
+    raw: bytes = field(default=b"", repr=False)
+
+    skipped: tuple[str, ...] = ()
+
+    drafters: tuple[DrafterPackage, ...] = ()
+
+    models: tuple[FeedModel, ...] = ()
+    models_dropped: tuple[str, ...] = ()
+
+    signature: bytes = b""
+
+    shape_engines: tuple[EnginePackage, ...] = ()
+
+    def url(self, ref: str) -> str:
+        return transfer.resolve_ref(transfer.base_of(self.source), ref)
 
 def _time(value, what: str) -> dt.datetime:
     try:
@@ -337,6 +365,85 @@ def _model_file(item, where: str) -> ModelFile:
 def _number(value, low: float, high: float) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high
 
+def _model_entry(item) -> FeedModel:
+    if not isinstance(item, dict):
+        raise FeedError("a model entry in the feed is not an object")
+    ident = item.get("id")
+    where = f"model entry {ident!r}"
+    if not isinstance(ident, str) or not _MODEL_ID.fullmatch(ident) or ident.endswith(("-", ".")):
+        raise FeedError(f"the feed's {where} has no valid id")
+    family = _need(item, "family", str, where)
+    if not _MODEL_FAMILY.fullmatch(family):
+        raise FeedError(f"the feed's {where} has no valid family")
+    if family.startswith(shape_engine.FAMILY_PREFIX) and shape_engine.shape_of_family(family) is None:
+        raise FeedError(f"the feed's {where} names a model shape that is not a valid name ({family[len(shape_engine.FAMILY_PREFIX):]!r})")
+    repo = _need(item, "repo", str, where)
+    revision = _need(item, "revision", str, where)
+    if not _MODEL_REPO.fullmatch(repo) or ".." in repo:
+        raise FeedError(f"the feed's {where} has no valid repo")
+    if not _MODEL_REVISION.fullmatch(revision):
+        raise FeedError(f"the feed's {where} needs the repository's pinned revision (40 hex digits)")
+    licence_url = _need(item, "licence_url", str, where)
+    if not licence_url.startswith("https://") or any(c.isspace() for c in licence_url):
+        raise FeedError(f"the feed's {where} needs an https licence_url")
+    drafter = item.get("drafter", "none")
+    if drafter not in MODEL_DRAFTERS:
+        raise FeedError(f"the feed's {where} has an unknown drafter {drafter!r}")
+    context = item.get("context", 0)
+    if not isinstance(context, int) or isinstance(context, bool) or context < 0 or context > 4194304:
+        raise FeedError(f"the feed's {where} has no valid context")
+    min_engine = item.get("min_engine", "")
+    if min_engine:
+        version_key(min_engine)
+    pictures = item.get("pictures", False)
+    if not isinstance(pictures, bool):
+        raise FeedError(f"the feed's {where} has no valid pictures flag")
+    mmproj = _model_file(item["mmproj"], f"the feed's {where}") if item.get("mmproj") is not None else None
+    if pictures and mmproj is None:
+        raise FeedError(f"the feed's {where} offers pictures but lists no mmproj file")
+    raw_quants = item.get("quants")
+    if not isinstance(raw_quants, list) or not raw_quants:
+        raise FeedError(f"the feed's {where} lists no quants")
+    quants, seen_q, seen_f = [], set(), set()
+    for q in raw_quants:
+        if not isinstance(q, dict):
+            raise FeedError(f"the feed's {where} has a quant that is not an object")
+        qname = q.get("name")
+        if not isinstance(qname, str) or not _MODEL_QUANT.fullmatch(qname) or qname in seen_q:
+            raise FeedError(f"the feed's {where} has a quant without a valid, unique name")
+        seen_q.add(qname)
+        qwhere = f"the feed's {where} quant {qname!r}"
+        files = q.get("files")
+        if not isinstance(files, list) or not files:
+            raise FeedError(f"{qwhere} lists no files")
+        parsed = tuple(_model_file(f, qwhere) for f in files)
+        if len({f.name for f in parsed}) != len(parsed):
+            raise FeedError(f"{qwhere} lists a file twice")
+        for f in parsed:
+            if f.name in seen_f:
+                raise FeedError(f"{qwhere} reuses the file name {f.name!r} of another quant")
+            seen_f.add(f.name)
+        if not _number(q.get("ram_gb"), 0.001, 4096) or not _number(q.get("arena_gb", 0), 0, 4096):
+            raise FeedError(f"{qwhere} has no valid ram_gb or arena_gb")
+        quants.append(ModelQuant(name=qname, about=_model_text(q, "about", qwhere, required=False), ram_gb=float(q["ram_gb"]),
+                                 arena_gb=float(q.get("arena_gb", 0)), files=parsed))
+    if mmproj is not None and mmproj.name in seen_f:
+        raise FeedError(f"the feed's {where} uses the mmproj file name for a model file")
+    kv = item.get("kv_bytes_per_token", 0)
+    drafts = item.get("mtp_drafts", 2 if drafter == "mtp" else 0)
+    state = item.get("state_gb", 0)
+    if not isinstance(kv, int) or isinstance(kv, bool) or kv < 0 or not isinstance(drafts, int) or isinstance(drafts, bool) or not 0 <= drafts <= 8 \
+            or not _number(state, 0, 64):
+        raise FeedError(f"the feed's {where} has an invalid kv_bytes_per_token, mtp_drafts or state_gb")
+    if family == "qwen35moe" and kv <= 0:
+        raise FeedError(f"the feed's {where} (family qwen35moe) needs kv_bytes_per_token")
+    here = f"the feed's {where}"
+    return FeedModel(id=ident, title=_model_text(item, "title", here, limit=80), by=_model_text(item, "by", here, limit=160),
+                     about=_model_text(item, "about", here, limit=400, required=False),
+                     licence=_model_text(item, "licence", here, limit=120), licence_url=licence_url, family=family, repo=repo,
+                     revision=revision, quants=tuple(quants), mmproj=mmproj, pictures=pictures, drafter=drafter, context=context, min_engine=min_engine,
+                     kv_bytes_per_token=kv, mtp_drafts=drafts, state_gb=float(state))
+
 def _models_member(raw) -> tuple[list[FeedModel], list[str]]:
     dropped: list[str] = []
     if raw is None:
@@ -360,6 +467,156 @@ def _models_member(raw) -> tuple[list[FeedModel], list[str]]:
             continue
         out.append(model)
     return out, dropped
+
+def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
+    try:
+        data = json.loads(payload.decode("utf-8-sig"))
+    except (ValueError, UnicodeError):
+        raise FeedError("the update feed is not valid JSON") from None
+    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+        raise FeedError("the update feed has an unsupported schema_version")
+    sequence = data.get("sequence")
+    if type(sequence) is not int or sequence < 0:
+        raise FeedError("the update feed has no sequence number")
+    channel = _need(data, "channel", str, "header")
+    generated = _need(data, "generated_at", str, "header")
+    _time(generated, "generated_at")
+    expires = data.get("expires_at")
+    if expires is not None:
+        _time(expires, "expires_at")
+    skipped: list = []
+    app = None
+    raw_app = data.get("app")
+    if raw_app is not None:
+        if not isinstance(raw_app, dict):
+            raise FeedError("the feed's app member is not an object")
+        app_version_key(_need(raw_app, "version", str, "app entry"))
+        platforms = raw_app.get("platforms")
+        if not isinstance(platforms, dict) or not platforms:
+            raise FeedError("the feed's app entry lists no platforms")
+        parsed_platforms = {}
+        by_tauri = {v: k for k, v in TAURI_TARGETS.items()}
+        for target, entry in platforms.items():
+            plat = by_tauri.get(str(target).split("-nsis")[0].split("-msi")[0])
+            if plat is None:
+                _skipping(skipped, f"the app for {target}", "a platform this Litor does not know")
+                continue
+            if not isinstance(entry, dict):
+                raise FeedError(f"the feed's app entry for {target!r} is not an object")
+            parsed_platforms[plat] = {"url": _need(entry, "url", str, "app entry"),
+                                      "signature": _need(entry, "signature", str, "app entry"),
+                                      "sha256": _hex(entry.get("sha256"), "app entry"),
+                                      "size": _need(entry, "size", int, "app entry"), "target": target}
+        app = AppRelease(version=raw_app["version"], notes=str(raw_app.get("notes") or ""),
+                         pub_date=str(raw_app.get("pub_date") or ""), platforms=parsed_platforms)
+    control = []
+    raw_control = data.get("control")
+    if raw_control is not None:
+        if not isinstance(raw_control, dict):
+            raise FeedError("the feed's control member is not an object")
+        cver = _need(raw_control, "version", str, "control entry")
+        version_key(cver)
+        control = [c for c in (_control_package(item, cver, skipped) for item in (raw_control.get("packages") or [])) if c is not None]
+    engine = []
+    raw_engine = data.get("engine")
+    if raw_engine is not None:
+        if not isinstance(raw_engine, dict) or not isinstance(raw_engine.get("packages"), list):
+            raise FeedError("the feed's engine member lists no packages")
+        engine = [e for e in (_engine_package(item, skipped) for item in raw_engine["packages"]) if e is not None]
+        seen = set()
+        for pkg in engine:
+            ident = (pkg.version, pkg.platform, pkg.backend, pkg.variant)
+            if ident in seen:
+                raise FeedError(f"the feed lists engine {pkg.label} twice")
+            seen.add(ident)
+
+    shapes = []
+    raw_shapes = data.get("shape_engines")
+    if raw_shapes is not None:
+        if not isinstance(raw_shapes, dict) or not isinstance(raw_shapes.get("packages"), list):
+            raise FeedError("the feed's shape_engines member lists no packages")
+        shapes = [e for e in (_shape_engine_package(item, skipped) for item in raw_shapes["packages"]) if e is not None]
+        seen = set()
+        for pkg in shapes:
+            ident = (pkg.shape, pkg.version, pkg.platform, pkg.backend, pkg.variant)
+            if ident in seen:
+                raise FeedError(f"the feed lists the engine for {pkg.shape} {pkg.label} twice")
+            seen.add(ident)
+    drafters = []
+    raw_drafters = data.get("drafters")
+    if raw_drafters is not None:
+        if not isinstance(raw_drafters, dict) or not isinstance(raw_drafters.get("packages"), list):
+            raise FeedError("the feed's drafters member lists no packages")
+        drafters = [_drafter_package(item) for item in raw_drafters["packages"]]
+        if len({d.name for d in drafters}) != len(drafters):
+            raise FeedError("the feed lists a drafter twice")
+    models, models_dropped = _models_member(data.get("models"))
+    return Feed(sequence=sequence, channel=channel, generated_at=generated, expires_at=expires, app=app,
+                control=tuple(control), engine=tuple(engine), source=source, key_id=key_id, raw=payload,
+                skipped=tuple(skipped), drafters=tuple(drafters), models=tuple(models), models_dropped=tuple(models_dropped), shape_engines=tuple(shapes))
+
+def _expired_words(expires_at: str, now: dt.datetime, server_now: dt.datetime | None) -> str:
+    fix = "Set the date and time right (Windows: Settings, Time & language, Date & time, Set time automatically) and try again."
+    if server_now is not None:
+        off = abs((server_now - now).total_seconds())
+        if off > 15 * 60 and _time(expires_at, "expires_at") >= server_now:
+            return (f"your PC clock is wrong: it says {now:%Y-%m-%d %H:%M} (UTC) but the update server says {server_now:%Y-%m-%d %H:%M}, "
+                    f"so the update feed looks expired. {fix}")
+    return (f"the update feed expired on {expires_at} by this PC's clock ({now:%Y-%m-%d}). If that is not today's date, your PC clock is wrong. "
+            f"{fix} Otherwise the update source needs to publish a new feed; nothing was downloaded.")
+
+def verify_and_parse(payload: bytes, signature_bytes: bytes, *, source: str, trusted: dict[str, bytes],
+                     last_sequence: int | None = None, channel: str | None = None,
+                     now: dt.datetime | None = None, server_now: dt.datetime | None = None) -> Feed:
+    if not trusted:
+        raise FeedError("this build trusts no update key (update_keys.json is empty and LITOR_UPDATE_TRUSTED_KEYS is not set), "
+                        "so no update can be verified; nothing was downloaded")
+    try:
+        signature = json.loads(signature_bytes.decode("utf-8-sig"))
+    except (ValueError, UnicodeError):
+        raise FeedError("the update feed's signature file is not valid") from None
+    try:
+        key_id = signing.verify_bytes(trusted, payload, signature)
+    except signing.SignatureError as exc:
+        raise FeedError(f"the update feed is not trusted: {exc}") from None
+    feed = parse(payload, source=source, key_id=key_id)
+    if channel and feed.channel != channel:
+        raise FeedError(f"the feed is for the {feed.channel!r} channel, this PC follows {channel!r}")
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if feed.expires_at and _time(feed.expires_at, "expires_at") < now:
+        raise FeedError(_expired_words(feed.expires_at, now, server_now))
+    if last_sequence is not None and feed.sequence < last_sequence:
+        down = FeedDowngrade(f"the update feed is older than the one already accepted (sequence {feed.sequence} < {last_sequence}); "
+                             "refusing a replayed feed")
+        down.sequence, down.accepted = feed.sequence, last_sequence
+        raise down
+    return feed
+
+def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=None, automatic: bool = False, **guards) -> Feed:
+    if not trusted:
+        raise FeedError("this build trusts no update key (update_keys.json is empty and LITOR_UPDATE_TRUSTED_KEYS is not set), "
+                        "so no update can be verified; nothing was downloaded")
+    location = source
+    if transfer.kind_of(source) == "path":
+        path = transfer._local_path(source)
+        if path.is_dir():
+            location = str(path / feed_name())
+            if not (path / feed_name()).is_file() and (path / FEED_NAME).is_file():
+                location = str(path / FEED_NAME)
+    elif transfer.kind_of(source) in ("http", "https") and not source.rsplit("/", 1)[-1].endswith(".json"):
+        location = source.rstrip("/") + "/" + feed_name()
+    try:
+        payload = transfer.read_small(location, timeout=timeout, say=say, automatic=automatic)
+        signature = transfer.read_small(location + SIGNATURE_SUFFIX, timeout=timeout, say=say, automatic=automatic)
+    except transfer.Unreachable as exc:
+        f = exc.failure
+        key = {"offline": "update_offline", "again": "update_again"}.get(f.kind, "update_no_answer")
+        raise FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=max(1, int(round(f.seconds)))), 6) from None
+    except transfer.TransferError as exc:
+        raise FeedError(f"the update feed could not be read: {exc}", 6) from None
+    guards.setdefault("server_now", transfer.server_date())
+    loaded = verify_and_parse(payload, signature, source=location, trusted=trusted, **guards)
+    return dataclasses.replace(loaded, signature=signature) if loaded.models else loaded
 
 def gfx_covers(archs, present: list[str]) -> bool:
     if not present:

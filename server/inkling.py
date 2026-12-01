@@ -17,6 +17,8 @@ INVOKE, END, EOS = "<|content_invoke_tool_json|>", "<|end_message|>", "<|content
 IMAGE_START, IMAGE_PAD = "<|content_image|>", "<|unused_200054|>"
 
 REASONING_CLOSE = f"{END}{MODEL}{TEXT}"
+REASONING_WRAP_UP = f"\n\nI have thought about this long enough; time to give my answer.{END}{MODEL}{TEXT}"
+
 _EFFORT_RE = re.compile(
     r"<\|message_system\|><\|content_text\|>Thinking effort level: ([0-9.]+)<\|end_message\|>"
 )

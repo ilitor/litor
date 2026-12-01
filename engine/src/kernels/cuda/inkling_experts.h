@@ -2101,6 +2101,9 @@ namespace litor::kernels
         __device__ __forceinline__ fn ldsm_x4(int (&r)[4], const void *p) -> void
         {
 #if __CUDA_ARCH__ >= 800
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                         : "r"((unsigned)__cvta_generic_to_shared(p)));
 #endif
         }
         __device__ __forceinline__ fn mq_sum(int v) -> float
@@ -2113,6 +2116,11 @@ namespace litor::kernels
                                                      int m) -> void
         {
 #if __CUDA_ARCH__ >= 800
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                           "r"(m));
 #endif
         }
 

@@ -62,6 +62,117 @@ def _parallel(value: str) -> int:
         raise argparse.ArgumentTypeError(f"{p} requests at once is outside what the engine can do. Use 1 to 8.")
     return p
 
+def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]:
+    p = sp.add_parser(
+        "launch", help="guided setup, serve and monitor (the screens), or the same with flags", epilog=EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Set up a model, tune it, start serving and watch it, in one place. With no flags it opens the guided screens: "
+                    "start from a saved preset or set up from the beginning, one decision per screen. With flags it does the same "
+                    "without asking, and opens the monitor (or, with --no-tui, prints the address and returns). "
+                    "Presets are shared with the Litor app's profiles and tuning presets.")
+    g = p.add_argument_group("what to run")
+    g.add_argument("--preset", metavar="NAME", help="start a saved preset (other flags change it for this start)")
+    g.add_argument("--model", metavar="NAME", help="the model size, e.g. iq3_xxs, q2_0, ud-q4_k_xl (any case)")
+    g.add_argument("--family", metavar="NAME", help="the model family when a size is offered by several (qwen, swift, coder, ...)")
+    g.add_argument("--dsv41-package", metavar="FILE", help=argparse.SUPPRESS)
+    g.add_argument("--model-path", metavar="PATH", help="use model files you already have: a folder of shards or one .gguf file")
+    g.add_argument("--data-dir", metavar="DIR", help="where downloaded model files are stored (default: Litor's data folder)")
+    g.add_argument("--move-data", action="store_true",
+                   help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "
+                        "where they are and stay usable, and the new folder gets the new downloads")
+    g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
+    g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16")
+    g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
+                   help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
+                        "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
+                        "gpu / cpu choose one; off turns pictures off")
+    g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 8 (default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
+    g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off",
+                   help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
+                        "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on")
+    g.add_argument("--drafting", type=_choice("a drafting setting", S.DRAFTING_MODES), metavar="auto|mtp|dflash2|off",
+                   help="which drafter guesses words ahead to make answers faster, one at a time: auto (recommended: DFlash2 for Qwen3.8-Flash-Next where the engine has it, "
+                        "else the MTP), mtp, dflash2 (downloads its drafter once, 0.3 to 1.2 GB depending on the model; the size is shown before the download) or off. Auto uses the MTP when several requests run at once; --drafting dflash2 runs with the --parallel count you set. "
+                        "If DFlash2 cannot run (on a model it is not for, for example) the MTP is used alone and the start says why")
+    g.add_argument("--draft-vocab", type=_choice("a draft vocabulary", S.DRAFT_VOCAB_MODES), metavar="cjk|en|cyrillic|fr|latin",
+                   help="which tokens the drafter may guess: cjk (the default: with Chinese, Japanese and Korean), en (English and code), "
+                        "cyrillic, fr or latin (each with English and code). Without it Litor picks from this computer's languages")
+    g.add_argument("--split-engine", type=_choice("a split-engine setting", S.SPLIT_MODES), metavar="auto|on|off",
+                   help="NVIDIA, two or more cards: the engine that splits every layer across the cards (faster answers). auto (the default) uses it by itself "
+                        "where it is supported and starts the normal layer split everywhere else; on asks for it and says in one line why it cannot run; "
+                        "off never uses it. Your choice is saved with the preset")
+    g.add_argument("--speed", metavar="WORD", help=argparse.SUPPRESS)
+    g.add_argument("--full-quality", action="store_true", help=argparse.SUPPRESS)
+    g.add_argument("--gpu", metavar="LIST", help="graphics card numbers to use, e.g. 0 or 0,1 (default: the engine's choice). "
+                   "With more than one card the engine decides which is the Main card; --gpu-roles (instead of --gpu) sets the roles yourself.")
+    g.add_argument("--backend", metavar="nvidia|amd|intel|auto",
+                   help="which make of graphics card the engine uses on a PC that has cards of more than one make (default: auto = NVIDIA first, "
+                        "then AMD, then Intel). Your choice is remembered for the next launch, update and app; 'auto' forgets it")
+    g.add_argument("--gpu-roles", metavar="LIST", help="a role for each graphics card: main, helper or off, e.g. 1=main,0=helper (cards you do not name are off). "
+                   "Main does the last steps of every answer; a helper holds part of the model")
+    g.add_argument("--tune", type=_choice("a tuning mode", S.TUNE_MODES), metavar="quick|thorough|skip", help="find the fastest settings first (default: skip)")
+    g.add_argument("--tune-allow-small", action="store_true", help="let the tuner also try settings that can change answers very slightly")
+    g.add_argument("--dspark", metavar="WORD", help=argparse.SUPPRESS)
+    g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="an advanced engine setting or LITOR_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
+    g.add_argument("--pool-cores", metavar="LIST",
+                   help="experimental: pin the CPU workers to exactly these logical processors, e.g. 2,4,6,8 or 2-14:2 (the numbers Task Manager or "
+                        "lscpu show). The default is one worker per physical core, which the engine's start line names; "
+                        "two entries on one core are kept with a warning")
+    a = p.add_argument_group("who can use it")
+    a.add_argument("--access", type=_choice("a way to share Litor", S.ACCESS_KINDS), metavar="local|lan|address|cloudflare|tailscale",
+                   help="local: this computer only; lan: your network; address: one address of this computer (see --listen); "
+                        "cloudflare: a quick tunnel; tailscale: your tailnet")
+    a.add_argument("--listen", metavar="ADDRESS",
+                   help="serve on this one address of this computer (a second network card or a VPN) instead of all of them")
+    a.add_argument("--port", type=_port, metavar="N", help=f"port (default {S.DEFAULT_PORT})")
+    a.add_argument("--api-key", metavar="KEY", help="the key clients must send (made for you when you share beyond this computer)")
+    a.add_argument("--api-key-env", metavar="NAME", help="read the key from this environment variable")
+    a.add_argument("--new-key", action="store_true", help="make a new API key")
+    a.add_argument("--no-api-key", action="store_true", help="share beyond this computer without an API key (a warning is shown, nothing is refused)")
+    o = p.add_argument_group("running")
+    o.add_argument("--save-preset", metavar="NAME", help="save these choices under this name")
+    o.add_argument("--retune", action="store_true",
+                   help="with --tune (quick is used when --tune is not given): measure again even when this model was already tuned on this computer "
+                        "(by default a stored tuning result is reused and no measuring is done)")
+    o.add_argument("--restart", action="store_true",
+                   help="when a model is already serving other choices (or holds the port), stop it and start these. Without it the screens ask once "
+                        "and --no-tui refuses; --yes alone never restarts. The same choices are never restarted: the running address is printed")
+    o.add_argument("--no-tui", action="store_true", help="no screens: serve, print the address and return")
+    o.add_argument("--open", action="store_true", help="open the server's web page in your browser once it is serving (nothing opens a browser without this)")
+    o.add_argument("--yes", action="store_true", help="do not ask questions (for one: whether to download the model on a computer with no engine yet)")
+    o.add_argument("--plan", action="store_true", help="show what would happen and exit; nothing is changed")
+    o.add_argument("--feed", metavar="URL|DIR", help="where the signed update feed (engine downloads) is; default: LITOR_UPDATE_FEED or the project's")
+    o.add_argument("--output", choices=("human", "json"), default="human")
+    m = p.add_argument_group("manage")
+    m.add_argument("--list-presets", action="store_true", help="list saved presets")
+    m.add_argument("--delete-preset", metavar="NAME", help="delete a saved preset")
+    m.add_argument("--status", action="store_true", help="show what this command is serving now")
+    m.add_argument("--stop", action="store_true", help="stop what this command started (with --preset NAME: that one)")
+    m.add_argument("--show-key", action="store_true", help="print the API key of --preset NAME (or of the running launch); with none of those, the key of a model setup.py set up "
+                                                                    "(--model NAME picks one when several have a key)")
+
+    c = sp.add_parser(
+        "connect", help="print (or write) the setup for an app that uses the running server", epilog=EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Shows the settings file and environment an app needs to talk to the Litor server that `litor launch` started. "
+                    "Without a name it lists the apps. With --write it writes the file after asking, keeping a backup of any file it replaces.")
+    c.add_argument("harness", nargs="?", help="opencode, codex, claude-code, omp, pi, hermes, openclaw, deepseek-harness")
+    c.add_argument("--url", metavar="URL", help="the server address (default: the running launch, else http://127.0.0.1:8080)")
+    c.add_argument("--key", metavar="KEY", help="the API key (default: the running launch's)")
+    c.add_argument("--key-env", metavar="NAME", help="read the key from this environment variable")
+    c.add_argument("--model", metavar="NAME", help="the model name the server reports (default: the running launch's)")
+    c.add_argument("--context", type=_context, metavar="SIZE", help="the context the server was started with (default: the running launch's, else 32k)")
+    c.add_argument("--preset", metavar="NAME", help="take the address, key and model from this saved preset")
+    c.add_argument("--check", action="store_true", help="send one prompt and one tool call to the running server the way this app would, and say if each worked")
+    c.add_argument("--write", action="store_true", help="write the file(s), after asking; a replaced file is backed up first")
+    c.add_argument("--if-unchanged", action="store_true",
+                   help="with --write: a file that already holds exactly the rendered content is left alone - no write, no backup (reported as unchanged)")
+    c.add_argument("--yes", action="store_true", help="do not ask before --write")
+    c.add_argument("--show-key", action="store_true", help="print the real key instead of a masked one")
+    c.add_argument("--output", choices=("human", "json"), default="human")
+    return [p, c]
+
 def unknown_option_message(command: str, extras: list[str], parser: argparse.ArgumentParser) -> str:
     sub = None
     for action in parser._actions:
@@ -465,6 +576,22 @@ def _screens_missing() -> str | None:
     import importlib.util
     return next((m for m in ("rich", "textual") if importlib.util.find_spec(m) is None), None)
 
+def final_hint_lines(s, preset_saved: bool) -> list[str]:
+    if preset_saved:
+        return [f"  Connect an app:  litor connect opencode      Stop:  litor launch --stop --preset \"{s.name}\""]
+    return ["  Connect an app:  litor connect opencode      Stop:  litor launch --stop",
+            "  To keep these settings for next time, add --save-preset NAME."]
+
+def _tui(run, *args, **kw) -> int:
+    try:
+        return int(run(*args, **kw) or 0)
+    except KeyboardInterrupt:
+        raise
+    except Exception as e:
+        print(f"litor: The launch screens stopped because of an unexpected problem ({type(e).__name__}: {e}), and nothing was started. "
+              "Run the same command with --no-tui to see the steps as plain lines.", file=sys.stderr)
+        return 1
+
 def running_launches() -> list[dict]:
     from litor_cli.launch import access
     from litor_ctl import profiles, runtime
@@ -524,6 +651,286 @@ def launch_info(name: str | None = None) -> dict | None:
     return {"url": (pick or {}).get("url") or f"http://127.0.0.1:{port}", "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
             "model": cfg.get("model_name") or "litor", "context": _cfg_context(cfg), "running": bool(pick), "name": (pick or {}).get("name") or (preset.name if preset else None),
             "port": port, "access": preset.access if preset else None}
+
+def setup_config_keys(wanted: str | None = None) -> list[tuple[str, Path, str]]:
+    from litor_ctl import models
+    try:
+        listed = models.list_installed().get("models", [])
+    except Exception:
+        return []
+    found = []
+    for entry in listed:
+        source = entry.get("source_config")
+        if not source:
+            continue
+        model_id = str(entry.get("id") or Path(source).stem)
+        if wanted and not (model_id.lower() == wanted.lower() or model_id.lower().endswith(wanted.lower())):
+            continue
+        try:
+            key = str(json.loads(Path(source).read_text(encoding="utf-8-sig")).get("api_key") or "").strip()
+        except (OSError, ValueError, AttributeError):
+            continue
+        if key and key.lower() != "none":
+            found.append((model_id, Path(source), key))
+    return found
+
+def run_launch(a: argparse.Namespace) -> int:
+    from litor_cli.launch import store
+    from litor_cli.launch.catalog import Catalog, CatalogUnavailable
+    from litor_cli.launch.runner import LaunchError, Runner
+    machine = a.output == "json"
+
+    def fail(text: str, code: int = 2) -> int:
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": code, "message": text}}))
+        else:
+            print(f"litor: {text}", file=sys.stderr)
+        return code
+
+    try:
+        if a.list_presets:
+            items = store.list_presets()
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": True, "presets": [i.to_dict(with_key=False) for i in items]}))
+            elif not items:
+                _say("No saved presets yet. Save one with: litor launch --model ... --save-preset NAME")
+            else:
+                for i in items:
+                    sm = store.summary(i)
+                    _say(f"{i.name:<28} {sm['model']:<14} {S.context_label(i.context):<6} "
+                         f"{(str(i.parallel) + ' request' + ('s' if i.parallel != 1 else '')) if i.parallel else 'fit to card':<14} "
+                         f"{('tuned ' + (i.tuned_at or '')) if i.is_tuned else 'not tuned':<16} {i.last_used or ''}")
+            return 0
+        if a.delete_preset:
+            store.delete(a.delete_preset)
+            _say(f"Deleted the preset '{a.delete_preset}'. Models and tuning results were not touched.")
+            return 0
+        if a.stop:
+            return _stop_all("launch-" + S.slug(a.preset) if a.preset else None)
+        if a.status:
+            rows = running_launches()
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": True, "running": rows}))
+            elif not rows:
+                _say("Nothing from `litor launch` is running.")
+            for r in rows:
+                _say(f"{r['name']}: {r['state']} at {r['url']}")
+            return 0
+        if a.show_key:
+            info = launch_info(a.preset)
+            if info and info.get("key"):
+                _say(info["key"])
+                return 0
+            if not a.preset:
+
+                found = setup_config_keys(getattr(a, "model", None))
+                if len(found) == 1:
+                    _say(found[0][2])
+                    if not machine:
+                        print(f"(the key of {found[0][0]}, from {found[0][1]})", file=sys.stderr)
+                    return 0
+                if len(found) > 1:
+                    return fail("Several models set up by setup.py have an API key: " + ", ".join(f[0] for f in found) + ". Name one with --model NAME.", 5)
+                if getattr(a, "model", None):
+                    return fail(f"No model set up by setup.py matches '{a.model}' and has an API key, and no launch is running.", 5)
+            return fail("There is no API key for that launch." + ("" if a.preset else " Name a preset with --preset NAME, or a model set up by setup.py with --model NAME."), 5)
+
+        backend_note = None
+        if getattr(a, "backend", None):
+            from litor_ctl import engine_component as _ec
+            word = str(a.backend).strip().lower()
+            if word in ("auto", "default", "none"):
+                if not a.plan:
+                    _ec.save_backend(None)
+                os.environ.pop(_ec.ENV_BACKEND, None)
+                backend_note = "The engine make is chosen by the PC again (NVIDIA first, then AMD, then Intel)." if not a.plan else None
+            else:
+                family = _ec.clean_backend_name(word)
+                if not family:
+                    return fail(f"'{a.backend}' is not a make of graphics card Litor knows. Use nvidia, amd, intel or auto.", 2)
+                os.environ[_ec.ENV_BACKEND] = family
+                made = _ec.MAKE_NAMES[family]
+                if a.plan:
+                    backend_note = f"With --backend {word} the engine for {made} cards is used. Nothing is remembered by --plan."
+                else:
+                    _ec.save_backend(family)
+                    backend_note = (f"The engine for {made} cards is used, now and next time. "
+                                    "`litor launch --backend auto` goes back to the PC's own choice.")
+        try:
+            catalog = Catalog()
+        except CatalogUnavailable as e:
+            catalog = None
+            if a.model or a.model_path:
+                return fail(str(e), 5)
+        s, notices = settings_from_args(a, catalog)
+        if backend_note:
+            notices.append(S.Notice("warn", backend_note, ""))
+        if not machine:
+            _interrupted_move_notice()
+        have_choices = bool(a.preset or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+                            getattr(a, "split_engine", None))
+        interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
+        plain_questions = False
+        no_screens_package = None
+        if interactive and _screens_missing():
+            no_screens_package = _screens_missing()
+            interactive = False
+            _say(f"The screens need a Python package this install does not have yet ({no_screens_package}), so Litor goes on in plain lines. "
+                 "Run setup again (START-HERE / ./setup.sh) to get the screens.")
+        if not have_choices and not interactive and not a.plan:
+            if machine or a.no_tui or catalog is None or not _can_ask():
+                return fail("`litor launch` with no choices opens screens, and this is not a terminal (or --no-tui was given). Name what to start: --preset NAME, or --model NAME "
+                            "(litor launch --help has examples; --plan shows what would happen without changing anything).", 2)
+
+            plain_questions = True
+            if no_screens_package is None:
+                _say(no_screens_words())
+        if interactive and not have_choices:
+            if catalog is None:
+                return fail("This Terminal does not carry the model list, so the screens cannot open. Install it again with the one-line installer.", 5)
+            from litor_cli.launch import app
+            return _tui(app.run_tui, None, catalog=catalog, feed=a.feed, open_page=bool(a.open), restart=bool(getattr(a, "restart", False)))
+        if catalog is None:
+            return fail("This Terminal does not carry the model list. Install it again with the one-line installer.", 5)
+        if getattr(a, "retune", False) and s.tune == "skip":
+            s.tune = "quick"
+        runner = Runner(s, catalog=catalog, emit=_printer(machine), feed=a.feed, assume_yes=bool(a.yes or machine), confirm=_ask_yes,
+                        retune=bool(getattr(a, "retune", False)), restart=bool(getattr(a, "restart", False)))
+        try:
+            runner.check_own_files()
+        except LaunchError as e:
+            return fail(f"{e.text}" + (f" {e.next}" if e.next else ""), e.code)
+        s, notes = apply_defaults(s, catalog)
+        notes = [*notices, *notes]
+        held = [n for n in notes if n.after_write]
+        notes = [n for n in notes if not n.after_write]
+        runner.key_written_notice = held[0].line() if held else None
+        errors = [n for n in notes if n.level == "error"]
+        if errors:
+            return fail(errors[0].line(), 2)
+        if a.new_key:
+            from litor_cli.launch import access
+            s.api_key, s.no_key = access.new_key(), False
+        if not s.name:
+            s.name = f"{s.model or 'model'} {S.context_label(s.context)}"
+        move_data = _move_data_choice(a, s, catalog, machine)
+        runner.s, runner.move_data = s, move_data
+        if a.plan:
+            runner.look_up_feed = True
+            plan = runner.plan()
+            plan["warnings"] = [n.line() for n in notes]
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": True, "plan": plan}))
+            else:
+                _say(f"Plan for '{s.name}':")
+                m = plan.get("model") or {}
+                size = f", {m['model_gb']:.0f} GB" if m.get("model_gb") else ""
+                if s.model_path:
+                    _say(f"  model     {m.get('title') or 'your model files'}{size}   (your files in {s.model_path})")
+                else:
+                    _say(f"  model     {m.get('title') or f'{s.family} {s.model}'}{size}")
+                _say(f"  context   {S.context_label(s.context)}    pictures {PICTURE_WORDS.get(s.vision or 'off', s.vision)}    parallel {_parallel_word(plan, s)}")
+                _say(f"  download  {(plan.get('download') or {}).get('text', '')}")
+                if plan.get("drafting"):
+                    _say(f"  drafting  {plan['drafting'].replace('Drafting: ', '', 1)}")
+                _say(f"  tuning    {s.tune}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"
+                     + ("    API key on" if s.api_key else ""))
+                for n in notes:
+                    _say(f"  [!] {n.line()}")
+                line = roles_line(s, catalog)
+                if line:
+                    _say(f"  cards     {line}")
+                _say(f"  same as   {S.flags_text(s)}")
+                _say("Nothing was changed.")
+            return 0
+        for n in notes:
+            if not machine:
+                _say(f"[!] {n.line()}")
+        if not machine:
+            line = roles_line(s, catalog)
+            if line:
+                _say(line)
+        from litor_cli.launch import access as _access
+        fw = _access.firewall_note(s.access)
+        if fw and not machine:
+            _say(f"[!] {fw}")
+        if plain_questions:
+            try:
+                answer = input("Start it now? Models can be tens of GB to download. [Y/n] ").strip().lower()
+            except EOFError:
+                return fail("There is nobody to answer. Name what to start: --preset NAME, or --model NAME (litor launch --help has examples).", 2)
+            if answer not in ("", "y", "yes"):
+                _say("Nothing was changed.")
+                return 0
+        if interactive and have_choices:
+            from litor_cli.launch import app
+            return _tui(app.run_tui, s, catalog=catalog, feed=a.feed, auto_run=True, save=bool(a.save_preset), open_page=bool(a.open),
+                         move_data=move_data, retune=bool(getattr(a, "retune", False)), restart=bool(getattr(a, "restart", False)))
+        try:
+            result = runner.run()
+        except LaunchError as e:
+            if a.save_preset and runner.config_path is not None:
+
+                try:
+                    saved = store.save(s, s.name)
+                    if not machine:
+                        _say(f"Your choices were saved as the launch preset {saved.name}; start it again with `litor launch --preset {saved.name}`.")
+                except Exception:
+                    pass
+            return fail(f"{e.text}" + (f" {e.next}" if e.next else ""), e.code)
+        if a.save_preset:
+            saved = store.save(s, s.name)
+            store.touch_used(saved.name)
+        elif a.preset:
+            store.touch_used(a.preset)
+        if not result.serving:
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": True, "serving": False, "name": s.name, "profile": result.profile,
+                                  "engine_problem": result.engine_problem, "message": result.final_text}))
+            else:
+                _say("")
+                _say(result.final_text)
+            return 0
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": True, "name": s.name, "profile": result.profile, "urls": result.urls, "reused": result.reused,
+                              "api_key": "set" if result.key else None, "tuned": result.tune_word,
+                              "notices": result.notices + [n.line() for n in notes] + ([runner.key_written_notice] if runner.key_written_notice and runner.key_written else [])}))
+            return 0
+        _say("")
+        _say("Already serving these choices; nothing was restarted." if result.reused else "Litor is serving.")
+        for u in result.urls:
+            label = ("This computer" if "127.0.0.1" in u else "Cloudflare" if "trycloudflare" in u else
+                     "Tailscale" if ("ts.net" in u or u.split("//")[1].startswith("100.")) else "Network")
+            _say(f"  {label:<14} {u}/v1")
+        if result.urls:
+            _say(f"  {'Anthropic apps':<14} {result.urls[0]}   (Claude Code: ANTHROPIC_BASE_URL, no /v1 at the end)")
+        if result.key:
+            from litor_cli.launch import access
+            _say(f"  {'API key':<14} {access.mask_key(result.key)}   (show it: litor launch --show-key"
+                 + (f" --preset \"{s.name}\")" if (a.preset or a.save_preset) else ")"))
+        engine_log = _engine_log_of(result.config)
+        if engine_log:
+            _say(f"  {'Engine log':<14} {engine_log}   (follow it: litor logs --follow)")
+        for n in result.notices:
+            _say(f"[!] {n}")
+        local = next((u for u in result.urls if "127.0.0.1" in u), result.urls[0] if result.urls else "")
+        if a.open and local:
+            open_page(local)
+        if result.key and os.name == "nt":
+            _say(f"  Watch it:    $env:LITOR_API_KEY = litor launch --show-key; litor monitor --url {local} --credential-env LITOR_API_KEY")
+        elif result.key:
+            _say(f"  Watch it:    LITOR_API_KEY=$(litor launch --show-key) litor monitor --url {local} --credential-env LITOR_API_KEY")
+        else:
+            _say(f"  Watch it:    litor monitor --url {local}")
+        for line in final_hint_lines(s, bool(a.preset or a.save_preset)):
+            _say(line)
+        return 0
+    except store.PresetError as e:
+        return fail(str(e), 2)
+    except ValueError as e:
+        return fail(str(e), 2)
+    except KeyboardInterrupt:
+        return fail("Stopped.", 130)
 
 def _connect_write(harness, out, a, machine: bool):
     if not out["files"]:

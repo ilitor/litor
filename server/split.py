@@ -4,6 +4,8 @@ import os
 import shutil
 import tempfile
 import threading
+import time
+
 MIN_TOKENS = 2048
 KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args"}
 FORBIDDEN_ARGS = {
@@ -148,3 +150,289 @@ def common_prefix(a, b) -> int:
         i += 1
     return i
 
+class SplitEngine:
+
+    NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}
+    PROPAGATE = {"silence_s", "gpu_busy"}
+
+    def __init__(self, prefill, decode, *, min_tokens: int = MIN_TOKENS, work_dir: str | None = None,
+                 arena_file: str | None = None, say=print):
+        d = self.__dict__
+        d["prefill"], d["decode"] = prefill, decode
+        d["cur"] = decode
+        d["min_tokens"] = int(min_tokens)
+        d["work_dir"] = work_dir or tempfile.mkdtemp(prefix="litor-split-")
+        d["arena_file"] = arena_file
+        d["say"] = say
+        d["held"] = []
+        d["seq"] = 0
+        d["heal_at"] = 0.0
+        d["healing"] = False
+        d["lock"] = threading.Lock()
+        d["stats"] = {"requests": 0, "handed_over": 0, "fallbacks": 0, "short": 0, "bytes": 0, "prefill_ms": 0.0,
+                      "save_ms": 0.0, "restore_ms": 0.0, "last": None}
+
+    def __getattr__(self, name):
+        if name in self.NOT_HERE or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.decode, name)
+
+    def __setattr__(self, name, value):
+        if name in self.PROPAGATE:
+            self.prefill.__setattr__(name, value)
+            self.decode.__setattr__(name, value)
+        else:
+            self.__dict__[name] = value
+
+    @property
+    def last(self):
+        return self.decode.last
+
+    @last.setter
+    def last(self, value):
+        self.decode.last = value
+
+    @property
+    def progress(self):
+        return self.cur.progress
+
+    @property
+    def prefill_tok_s_mean(self):
+        return self.cur.prefill_tok_s_mean
+
+    @property
+    def reused(self):
+
+        return self.cur.reused
+
+    @property
+    def batch(self) -> int:
+        return 0
+
+    @property
+    def max_context(self) -> int:
+        v = [e.max_context for e in (self.prefill, self.decode) if getattr(e, "max_context", 0) and e.alive()]
+        return min(v) if v else 0
+
+    @property
+    def unloaded(self) -> bool:
+        return all(getattr(e, "unloaded", False) for e in (self.prefill, self.decode))
+
+    @property
+    def starting(self) -> bool:
+        return not self.alive() and any(getattr(e, "starting", False) for e in (self.prefill, self.decode))
+
+    @property
+    def info(self) -> dict:
+        i = dict(self.decode.info)
+        i["split_serve"] = True
+        i["split_prefill_alive"] = bool(self.prefill.alive())
+        return i
+
+    @info.setter
+    def info(self, value):
+        pass
+
+    def alive(self) -> bool:
+        return bool(self.decode.alive())
+
+    def exit_code(self):
+        return next((c for c in (e.exit_code() for e in (self.decode, self.prefill) if not e.alive()) if c is not None),
+                    None)
+
+    def death_note(self) -> str:
+        return next((e.death_note() for e in (self.decode, self.prefill) if not e.alive()), "")
+
+    def split_view(self) -> dict:
+        s = dict(self.stats)
+        s.update(prefill_alive=bool(self.prefill.alive()), decode_alive=bool(self.decode.alive()),
+                 min_prompt_tokens=self.min_tokens)
+        return s
+
+    def restart(self, tries: int = 3):
+        errors = {}
+        for name, e in (("decode", self.decode), ("prefill", self.prefill)):
+            if e.alive():
+                continue
+            try:
+                e.restart(tries)
+            except BaseException as x:
+                errors[name] = x
+        if "decode" in errors:
+            raise errors["decode"]
+        for name, x in errors.items():
+            self.say(f"[litor] the {name} engine of the split did not start ({x}); the other one serves")
+        self.__dict__["held"] = []
+
+    def unload(self):
+        for e in (self.prefill, self.decode):
+            e.unload()
+        self.__dict__["held"] = []
+
+    def close(self):
+        err = None
+        for e in (self.prefill, self.decode):
+            try:
+                e.close()
+            except BaseException as x:
+                err = err or x
+        shutil.rmtree(self.work_dir, ignore_errors=True)
+        if self.arena_file and self.arena_file.startswith("/dev/shm/litor-split-"):
+            try:
+                os.unlink(self.arena_file)
+            except OSError:
+                pass
+        if err:
+            raise err
+
+    def heal(self) -> None:
+        e = self.prefill
+        now = time.monotonic()
+        if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing or now < self.heal_at:
+            return
+        self.__dict__["heal_at"] = now + HEAL_COOLDOWN_S
+        self.__dict__["healing"] = True
+
+        def run():
+            try:
+                self.say("[litor] split: the prefill engine had stopped; starting it again")
+                e.restart()
+                self.say("[litor] split: the prefill engine is running again")
+            except BaseException as x:
+                self.say(f"[litor] split: the prefill engine did not start again: {x}")
+            finally:
+                self.__dict__["healing"] = False
+        threading.Thread(target=run, daemon=True).start()
+
+    def wants_handover(self, ids) -> tuple[bool, int]:
+        n = len(ids)
+        if n < 2:
+            return False, 0
+        need = (n - 1) - min(common_prefix(self.held, ids), n - 1)
+        return need >= max(1, self.min_tokens) and self.prefill.alive(), need
+
+    def _wait(self, fn):
+        box = {}
+
+        def run():
+            try:
+                box["r"] = fn()
+            except BaseException as e:
+                box["e"] = e
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        while th.is_alive():
+            th.join(HEARTBEAT_S)
+            if th.is_alive():
+                yield None
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+
+    def _hand_over(self, ids, cancel, rec: dict):
+        from server.server import EngineDied, SessionRefused
+        P, D = self.prefill, self.decode
+        n = len(ids)
+        self.__dict__["seq"] += 1
+        path = os.path.join(self.work_dir, f"handover-{os.getpid()}-{self.seq}.session")
+        rec.update(ok=False)
+        t0 = time.monotonic()
+        self.__dict__["cur"] = P
+        try:
+            try:
+                for _ in P.generate(ids, 0, {}, cancel, prefill_only=True):
+                    yield None
+            except (EngineDied, ValueError) as e:
+                self.say(f"[litor] split: the prefill engine failed ({e}); the decode engine reads the prompt itself")
+                self.heal()
+                return
+            if cancel.is_set():
+                return
+            p_last = dict(P.last or {})
+            rec["prefill_ms"] = (time.monotonic() - t0) * 1000.0
+            rec["p_last"] = p_last
+            try:
+                saved = yield from self._wait(lambda: P.session_file("save", path))
+                self.__dict__["cur"] = D
+                restored = yield from self._wait(lambda: D.session_file("restore", path))
+            except SessionRefused as e:
+                self.say(f"[litor] split: the session file was refused ({e}); the decode engine reads the prompt itself")
+                return
+            except EngineDied as e:
+                if not D.alive():
+                    raise
+                self.say(f"[litor] split: the prefill engine failed while saving ({e}); the decode engine reads the prompt "
+                         "itself")
+                self.heal()
+                return
+            rec.update(save_ms=float(saved["ms"]), restore_ms=float(restored["ms"]), bytes=int(saved["bytes"]),
+                       tokens=int(restored["tokens"]), ok=restored["tokens"] == n - 1)
+            if not rec["ok"]:
+                self.say(f"[litor] split: the decode engine restored {restored['tokens']} tokens, not the {n - 1} the "
+                         "prompt needs; it reads the rest itself")
+                rec["ok"] = restored["tokens"] > 0
+        finally:
+            self.__dict__["cur"] = D
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        D = self.decode
+        ids = list(ids)
+        st = self.stats
+        st["requests"] += 1
+        rec: dict = {}
+        use, need = (False, 0) if embeddings is not None else self.wants_handover(ids)
+        if not use:
+            st["short"] += 1
+        if use:
+            if not self.prefill.alive():
+                self.heal()
+            yield from self._hand_over(ids, cancel, rec)
+            if cancel.is_set():
+                self.__dict__["held"] = []
+                return
+            if rec.get("ok"):
+                st["handed_over"] += 1
+                st["bytes"] += rec["bytes"]
+                st["prefill_ms"] += rec["prefill_ms"]
+                st["save_ms"] += rec["save_ms"]
+                st["restore_ms"] += rec["restore_ms"]
+                self.__dict__["held"] = ids[:len(ids) - 1]
+            else:
+                st["fallbacks"] += 1
+        self.__dict__["cur"] = D
+        produced: list[int] = []
+        ok = False
+        try:
+            gen = D.generate(ids, max_new, sampling, cancel, embeddings=embeddings) if embeddings is not None \
+                else D.generate(ids, max_new, sampling, cancel)
+            for t in gen:
+                if t is not None:
+                    produced.append(t)
+                yield t
+            ok = True
+        finally:
+            self.__dict__["held"] = (ids + produced) if ok else []
+            if rec.get("ok") and ok:
+                self._account(ids, rec)
+
+    def _account(self, ids, rec: dict) -> None:
+        D = self.decode
+        last = dict(D.last or {})
+        p = rec.get("p_last") or {}
+        total_prompt_ms = rec["prefill_ms"] + rec["save_ms"] + rec["restore_ms"] + float(last.get("prompt_ms") or 0.0)
+        p_read = p.get("prompt_read")
+        if p_read is None:
+            p_read = len(ids) - int(p.get("reused") or 0)
+        last.update(prompt_ms=total_prompt_ms, reused=int(p.get("reused") or 0),
+                    prompt_read=max(0, min(len(ids), int(p_read) + int(last.get("prompt_read") or 0))),
+                    split_prefill_ms=round(rec["prefill_ms"], 1), split_save_ms=round(rec["save_ms"], 1),
+                    split_restore_ms=round(rec["restore_ms"], 1), split_bytes=rec["bytes"])
+        D.last = last
+        self.stats["last"] = {k: last[k] for k in last if k.startswith("split_")}
+        self.say(f"[litor] split: prompt {len(ids)} tokens read on the prefill card in {rec['prefill_ms'] / 1000:.1f} s, "
+                 f"session {rec['bytes'] / 2**20:.0f} MiB saved in {rec['save_ms'] / 1000:.2f} s and restored in "
+                 f"{rec['restore_ms'] / 1000:.2f} s; the decode card makes the answer")

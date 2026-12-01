@@ -237,3 +237,51 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
         if stage_root is not None:
             shutil.rmtree(longpath.long_path(stage_root), ignore_errors=True)
 
+def ensure(shape: str, source: str, *, components: Path | None = None, hardware: dict | None = None, emit: Callable[[str], None] = print, cancel=None,
+           quiet_when_current: bool = True, title: str | None = None, automatic: bool = False) -> Path | None:
+    from litor_ctl import acquisition, feed as feedmod, signing, updater
+    components = Path(components) if components else ec.components_dir()
+    hw = hardware or updater.detect_hardware()
+    have = newest_version(shape, components)
+    name = shown(shape, title)
+    if not have:
+        emit(WORDS["fetching"].format(model=name))
+    ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel,
+                          feed_timeout=5.0 if have else 30.0,
+                          automatic=bool(automatic and have),
+                          emit=lambda event: emit(event["message"]) if event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed" else None)
+    try:
+        with updater.update_lock(components):
+            state = updater.State(components)
+            try:
+                feed = updater.open_feed(ctx, state)
+            except feedmod.FeedError as exc:
+                if have:
+                    return find(shape, components, full=False, title=title).exe
+                emit(WORDS["fetch_failed"].format(model=name, why=exc))
+                return None
+            state.save()
+            result = update_one(ctx, feed, shape, title=title)
+            state.save()
+    except Exception as exc:
+        if not isinstance(exc, (updater.UpdateError, feedmod.FeedError, signing.SignatureError, acquisition.AcquisitionRefused, OSError)) and not have:
+            raise
+        if have:
+            if isinstance(exc, (updater.UpdateError, signing.SignatureError)):
+                emit(WORDS["newer_failed"].format(model=name, why=getattr(exc, "refused_why", None) or str(exc).rstrip("."), have=have))
+            try:
+                return find(shape, components, full=False, title=title).exe
+            except ec.EngineMissing:
+                pass
+        emit(str(exc) if getattr(exc, "refused_why", None) else WORDS["fetch_failed"].format(model=name, why=str(exc).rstrip(".")))
+        return None
+    if result["status"] == "none-for-this-pc":
+        emit(result["note"])
+        return None
+    if result.get("changed") or not quiet_when_current:
+        emit(result.get("note") or WORDS["ready"].format(model=name, version=newest_version(shape, components), backend=""))
+    try:
+        return find(shape, components, full=False, title=title).exe
+    except ec.EngineMissing as exc:
+        emit(str(exc))
+        return None

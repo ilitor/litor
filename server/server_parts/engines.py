@@ -341,6 +341,23 @@ def parse_engine_stage_line(line: str) -> list[dict] | None:
         next_layer = last + 1
     return stages
 
+def read_engine_stage_log(path: str | None, start: int, limit: int = 2 << 20) -> list[dict]:
+    if not path or start < 0:
+        return []
+    try:
+        with open(path, "rb") as source:
+            source.seek(start)
+            data = source.read(limit + 1)
+    except OSError:
+        return []
+    if len(data) > limit:
+        return []
+    for line in reversed(data.decode("utf-8", errors="replace").splitlines()):
+        stages = parse_engine_stage_line(line)
+        if stages is not None:
+            return stages
+    return []
+
 def helper_gpus(cfg: dict, env: dict | None) -> list[tuple[int, str]]:
     order = visible_device_order(env, cfg.get("backend"))
     if len(order) < 2:

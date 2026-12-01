@@ -36,4 +36,8 @@ namespace litor::core::geometry_checks
     static_assert(g.n_layers % g.qsa_interval == 0 && g.n_layers >= g.qsa_interval,
                   "geometry: block_count must be a multiple of full_attention_interval");
 
+    static_assert(g.ssm_conv_channels == 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_state_size * g.ssm_v_heads,
+                  "geometry: ssm_conv_channels must be 2*state*k_heads + state*v_heads");
+    static_assert(g.ssm_value_dim == g.ssm_state_size * g.ssm_v_heads, "geometry: ssm_value_dim must be state*v_heads");
+
 }

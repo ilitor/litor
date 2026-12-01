@@ -397,6 +397,9 @@ def read_bytes_repairing(path: str | os.PathLike) -> bytes:
 
 ACCESS_MESSAGE = ("Litor is not allowed to open one of its own files. Run `litor repair-access` (or press Repair in the app); "
                 "these files were probably made while Litor ran as administrator, so run it as your normal user from now on.")
+IN_USE_MESSAGE = ("A file Litor needs is in use by another program (usually antivirus, a backup or a sync tool). "
+                  "Wait a moment and run the same command again.")
+
 def is_sharing_violation(error: BaseException) -> bool:
     code = getattr(error, "winerror", None)
     if code in (32, 33):

@@ -51,6 +51,7 @@ namespace
             std::vector<std::unique_ptr<checkpoint>> marks;
             graphs_t graphs;
             bool active = false;
+            i32 last_tok = 0;
             int pos = 0, generated = 0, max_new = 0;
             sampling sp;
             std::vector<i32> reply;
@@ -837,6 +838,25 @@ namespace
             r.tokens.push_back(last);
             reply.push_back(last);
             emit(last);
+            if (last == m.hp.eos)
+                r.finish = "stop";
+            else if (max_new <= 1 || n >= s.n_ctx)
+                r.finish = "length";
+            else if (stop())
+                r.finish = "cancel";
+            else
+            {
+                slot_meta &sm = slots[slot];
+                sm.active = true;
+                sm.last_tok = last;
+                sm.pos = n;
+                sm.generated = 1;
+                sm.max_new = max_new;
+                sm.sp = sp;
+                sm.reply = std::move(reply);
+                sm.decode_t0 = t1;
+                out.cont = true;
+            }
             return out;
         }
 
@@ -844,11 +864,61 @@ namespace
         fn step_batch(std::atomic<bool> *slot_stop, bt_fn emit_bt,
                       bdone_fn emit_bdone) -> bool
         {
+            bool emitted = false;
+            for (int k = 0; k < s.batch_slots; ++k)
+                if (slots[k].active && slot_stop[k].exchange(false))
+                {
+                    slots[k].active = false;
+                    emit_bdone(k, slots[k].generated, "cancel",
+                               1e3 * seconds(slots[k].decode_t0, steady::now()));
+                    emitted = true;
+                }
             int active[logit_rows];
             int n_act = 0;
             for (int k = 0; k < s.batch_slots; ++k)
                 if (slots[k].active)
                     active[n_act++] = k;
+            if (n_act == 0)
+                return emitted;
+            if (n_act == 1)
+            {
+                const int sid = active[0];
+                slot_meta &sm = slots[sid];
+                slot_use(sid);
+                pass(&sm.last_tok, sm.pos, 1, true);
+                const i32 tok = pick(0, sm.pos, sm.sp, sm.reply);
+                sm.last_tok = tok;
+                ++sm.pos;
+                ++sm.generated;
+                sm.reply.push_back(tok);
+                emit_bt(sid, tok);
+                const char *fin = nullptr;
+                if (tok == m.hp.eos)
+                    fin = "stop";
+                else if (sm.generated >= sm.max_new || sm.pos >= s.n_ctx)
+                    fin = "length";
+                else if (slot_stop[sid].exchange(false))
+                    fin = "cancel";
+                if (fin)
+                {
+                    sm.active = false;
+                    emit_bdone(sid, sm.generated, fin,
+                               1e3 * seconds(sm.decode_t0, steady::now()));
+                }
+                return true;
+            }
+            for (int b = 0; b < n_act; ++b)
+            {
+                const int sid = active[b];
+                const slot_meta &sm = slots[sid];
+                if (s.elastic && sm.pos + 1 > kv_rows_of(s, sid))
+                {
+                    slot_use(sid);
+                    fit_context(m, s, graphs, sm.pos + 1, stream);
+                }
+                s.tokens[b] = sm.last_tok;
+                s.pos[b] = sm.pos;
+            }
             s.inject.clear();
             forward_batch(m, s, batch_graphs, active, n_act, path, stream);
             const hparams &hp = m.hp;
@@ -886,6 +956,31 @@ namespace
                                     cudaMemcpyDeviceToHost, stream),
                     "batch pick");
             cuda_ok(cudaStreamSynchronize(stream), "batch pick");
+            for (int b = 0; b < n_act; ++b)
+            {
+                const int sid = active[b];
+                slot_meta &sm = slots[sid];
+                slot_held(sid).push_back(sm.last_tok);
+                const i32 tok = s.pick_host[b];
+                sm.last_tok = tok;
+                ++sm.pos;
+                ++sm.generated;
+                sm.reply.push_back(tok);
+                emit_bt(sid, tok);
+                const char *fin = nullptr;
+                if (tok == m.hp.eos)
+                    fin = "stop";
+                else if (sm.generated >= sm.max_new || sm.pos >= s.n_ctx)
+                    fin = "length";
+                else if (slot_stop[sid].exchange(false))
+                    fin = "cancel";
+                if (fin)
+                {
+                    sm.active = false;
+                    emit_bdone(sid, sm.generated, fin,
+                               1e3 * seconds(sm.decode_t0, steady::now()));
+                }
+            }
             return true;
         }
     };

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from typing import Any
 
 from litor_cli.client import ClientError, Endpoint
@@ -89,3 +90,53 @@ class ActivityContinuity:
         return {"gap": dict(self.gap) if self.gap else None,
                 "restarted": self.restarted, "regressed": self.regressed}
 
+def run(endpoint: Endpoint, *, follow: bool, output: str, interval: float,
+        quiet: bool = False) -> int:
+    machine = output != "human"
+    snapshot = endpoint.snapshot()
+    activity = snapshot.get("activity") or {}
+    if not activity.get("available"):
+        raise ClientError("request activity is unavailable on this server", 5)
+    instance_id = (snapshot.get("instance") or {}).get("id")
+    if not follow:
+        record = {"schema_version": 1, "ok": True, "source": "runtime_activity",
+                  "instance_id": instance_id, "last_seq": activity["last_seq"],
+                  "retained": len(activity["events"]), "events": activity["events"]}
+        if machine:
+            print(json.dumps(record, ensure_ascii=False, allow_nan=False))
+        else:
+            if not quiet:
+                print("Recent request activity (redacted; newest 32 only)")
+            if activity["events"]:
+                for row in activity["events"]:
+                    print(activity_label(row, 120))
+            elif not quiet:
+                print("No request transitions retained")
+        return 0
+    if not instance_id:
+        raise ClientError("request activity follow needs a serving instance ID", 5)
+    if not machine and not quiet:
+        print("Following redacted request activity (polling; Ctrl+C to detach)", flush=True)
+    events, current_id, cursor = activity_delta(snapshot, None, None)
+    for event in events:
+        _emit(event, machine)
+    failures = 0
+    while True:
+        try:
+            time.sleep(interval)
+            snapshot = endpoint.snapshot()
+            events, current_id, cursor = activity_delta(snapshot, current_id, cursor)
+        except ClientError as e:
+            if e.exit_code != 3:
+                raise
+            failures += 1
+            if failures >= 3:
+                raise ClientError("request activity connection failed after 3 attempts", 3) from e
+            if failures == 1 and not quiet:
+                print("litor: activity connection lost; retrying", file=sys.stderr)
+            continue
+        if failures and not quiet:
+            print("litor: activity connection restored", file=sys.stderr)
+        failures = 0
+        for event in events:
+            _emit(event, machine)

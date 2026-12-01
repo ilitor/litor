@@ -4,6 +4,7 @@ import importlib.util
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -146,6 +147,17 @@ RETRY_AFTER_S = drafting.RETRY_AFTER_S
 MISS_MARK = drafting.MISS_MARK
 _recent_miss = drafting.recent_miss
 
+def _note_miss(data_dir: str | Path, missed: bool) -> None:
+    mark = Path(data_dir) / drafting.FOLDER / MISS_MARK
+    try:
+        if missed:
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text(time.strftime("%Y-%m-%d %H:%M"), encoding="utf-8")
+        else:
+            mark.unlink(missing_ok=True)
+    except OSError:
+        pass
+
 def _feed_source(feed: str | None = None) -> str:
     if feed:
         return feed
@@ -163,6 +175,31 @@ def _accepted_sequence(components: str | Path | None = None) -> tuple[int | None
     except Exception:
         return None, None
 
+def tuned_from_feed(*, feed: str | None = None, backend: str | None = None, size: int | None = None, sha256: str | None = None, name: str | None = None,
+                    variant: str | None = None, components: str | Path | None = None) -> tuple[str, int, str] | None:
+    from litor_ctl import signing, updater
+    pin = drafting.tuned_pack(variant)
+    want_size = pin.size if size is None else size
+    want_sha = pin.sha256 if sha256 is None else sha256
+    want_name = name or pin.name
+    source = _feed_source(feed)
+    last, state_file = _accepted_sequence(components)
+    try:
+        loaded = feedmod.fetch(source, signing.load_trusted_keys(), timeout=FEED_TIMEOUT, channel="stable", last_sequence=last)
+    except feedmod.FeedDowngrade as exc:
+        words = updater.downgrade_words(exc.sequence, exc.accepted, state_file) if state_file is not None else str(exc)
+        raise DraftingError(f"The update feed could not be trusted: {words}") from None
+    except feedmod.FeedError as exc:
+        if isinstance(exc, feedmod.FeedUnreachable) or exc.exit_code == 6 or "trusts no update key" in str(exc):
+            return None
+        raise DraftingError(f"The update feed could not be trusted: {exc}") from None
+    for entry in loaded.drafters:
+        if entry.name == want_name and (backend or drafting.TUNED_BACKEND) in entry.backends:
+            if entry.size != want_size or entry.sha256 != want_sha:
+                return None
+            return loaded.url(entry.url), entry.size, entry.sha256
+    return None
+
 def tuned_offered(*, feed: str | None = None, backend: str | None = None, variant: str | None = None, components: str | Path | None = None) -> bool | None:
     from litor_ctl import signing
     pin = drafting.tuned_pack(variant)
@@ -175,6 +212,19 @@ def tuned_offered(*, feed: str | None = None, backend: str | None = None, varian
 
 def _reachable(location: str) -> bool:
     return transfer.kind_of(location) in ("path", "file") or online(location)
+
+def provide_licence(data_dir: str | Path) -> bool:
+    source = Path(__file__).resolve().parents[1] / drafting.TUNED_LICENCE_FOLDER
+    target = Path(data_dir) / drafting.FOLDER
+    try:
+        for name, out in (("LICENSE", "LICENSE-dflash2-tuned"), ("NOTICE.md", "NOTICE-dflash2-tuned.md")):
+            text = (source / name).read_bytes()
+            target.mkdir(parents=True, exist_ok=True)
+            if not (target / out).is_file() or (target / out).read_bytes() != text:
+                (target / out).write_bytes(text)
+        return True
+    except OSError:
+        return False
 
 def ensure_tuned(data_dir: str | Path, *, progress: Progress | None = None, cancel: threading.Event | None = None, url: str | None = None,
                  size: int | None = None, sha256: str | None = None, name: str | None = None, feed: str | None = None, throttle: bool = False, backend: str | None = None, variant: str | None = None) -> Path | None:

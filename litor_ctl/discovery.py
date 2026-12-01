@@ -104,6 +104,53 @@ def config_files(directory: Path) -> list[Path]:
     except OSError:
         return []
 
+@dataclass
+class Place:
+    path: Path
+    source: str
+    configs: int = 0
+
+def places(*, here: Path | None = None, explicit: str | os.PathLike | None = None, environ=None, windows: bool | None = None,
+           home: Path | None = None) -> list[Place]:
+    environ = os.environ if environ is None else environ
+    raw = explicit if explicit is not None else environ.get("LITOR_INSTALL_DIR")
+    if raw is not None:
+        p = Path(raw).expanduser()
+        return [Place(p, "explicit", len(config_files(p)))]
+    cands: list[tuple[Path, str]] = []
+    data_root = environ.get("LITOR_DATA_DIR")
+    if data_root:
+        cands.append((Path(data_root).expanduser() / "install", "datadir"))
+    if here is not None:
+        cands.append((Path(here), "here"))
+    own = own_settings_file(environ, windows=windows, home=home)
+    cands += [(p, "remembered") for p in _installs_in(_read_json(own))]
+    cands += [(app_install_dir(environ, windows=windows, home=home), "app")]
+    if not in_app_mode(environ):
+        cands += [(p, "app") for p in _installs_in(_read_json(app_settings_file(environ, windows=windows, home=home)))]
+    out: list[Place] = []
+    seen: set[str] = set()
+    for path, source in cands:
+        try:
+            key = os.path.normcase(str(path.resolve()))
+        except OSError:
+            key = os.path.normcase(str(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        n = len(config_files(path))
+        if n:
+            out.append(Place(path if source == "here" else (path.resolve() if path.exists() else path), source, n))
+    return out
+
+def find_install(*, here: Path | None = None, explicit: str | os.PathLike | None = None, environ=None, windows: bool | None = None,
+                 home: Path | None = None) -> tuple[Path, str]:
+    found = places(here=here, explicit=explicit, environ=environ, windows=windows, home=home)
+    if found:
+        return found[0].path, found[0].source
+    environ = os.environ if environ is None else environ
+    return app_install_dir(environ, windows=windows, home=home), "default"
+
 def _data_dir_entry(file: Path) -> tuple[str, float] | None:
     data = _read_json(file)
     folder = data.get("data_dir")
@@ -132,6 +179,23 @@ def _write_data_dir(file: Path, folder: str, at: float) -> bool:
     except OSError:
         return False
 
+def sync_data_dir(*, environ=None, windows: bool | None = None, home: Path | None = None) -> tuple[Path, str] | None:
+    environ = os.environ if environ is None else environ
+    if in_app_mode(environ):
+        return None
+    mine_file = own_settings_file(environ, windows=windows, home=home)
+    app_file = app_settings_file(environ, windows=windows, home=home)
+    mine, app = _data_dir_entry(mine_file), _data_dir_entry(app_file)
+    if mine and app and not _same(mine[0], app[0]):
+        newer, older_file, source = (mine, app_file, "settings") if mine[1] >= app[1] else (app, mine_file, "app")
+        if source == "app" and not Path(app[0]).is_dir():
+            return Path(mine[0]), "settings"
+        _write_data_dir(older_file, newer[0], newer[1])
+        return Path(newer[0]), source
+    if mine:
+        return Path(mine[0]), "settings"
+    return (Path(app[0]), "app") if app else None
+
 def data_dir_choices(*, environ=None, windows: bool | None = None, home: Path | None = None) -> list[tuple[Path, str]]:
     environ = os.environ if environ is None else environ
     out: list[tuple[Path, str]] = []
@@ -144,6 +208,18 @@ def data_dir_choices(*, environ=None, windows: bool | None = None, home: Path | 
         for d in documents_dirs(environ, windows=windows, home=home):
             out.append((d / "Litor", "documents"))
     return out
+
+def data_dir(default: Path, *, environ=None, windows: bool | None = None, home: Path | None = None) -> tuple[Path, str]:
+    sync_data_dir(environ=environ, windows=windows, home=home)
+    choices = data_dir_choices(environ=environ, windows=windows, home=home)
+    for path, source in choices:
+        if source == "settings":
+            return path, source
+        if source == "app" and path.is_dir():
+            return path, source
+        if source == "documents" and _holds_models(path):
+            return path, source
+    return default, "default"
 
 def _holds_models(folder: Path) -> bool:
     try:
@@ -240,6 +316,12 @@ def data_dir_of(fp: Footprint) -> Path | None:
             if parent.name.lower() == "models":
                 return _models_chain(parent)[0]
     return None
+
+def remembered_data_dirs(*, environ=None, windows: bool | None = None, home: Path | None = None) -> list[Path]:
+    try:
+        return [p for p, source in data_dir_choices(environ=environ, windows=windows, home=home) if source in ("settings", "app") and p.is_dir()]
+    except OSError:
+        return []
 
 def mtp_layer_in(*folders: "str | os.PathLike[str] | None") -> Path | None:
     for folder in folders:

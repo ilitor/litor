@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -167,10 +168,253 @@ DECODE_PROMPTS = (
     "Explain step by step how a bicycle works, covering the frame, wheels, gears, chain and brakes in depth.",
 )
 
+class FileLock:
+
+    def __init__(self, path: str | os.PathLike[str], wait_s: float = 5400.0, log: Callable[[str], None] = lambda s: None) -> None:
+        self.path = str(path)
+        self.wait_s = wait_s
+        self.log = log
+        self._fh = None
+
+    def __enter__(self) -> "FileLock":
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self.path, "a+")
+        if os.name != "nt" and threading.current_thread() is threading.main_thread():
+            return self._blocking()
+        return self._polling()
+
+    def _blocking(self) -> "FileLock":
+        import fcntl
+        import signal
+
+        def on_alarm(signum, frame):
+            raise TimeoutError
+
+        try:
+            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self
+        except OSError:
+            self.log(f"waiting for the lock {self.path}")
+        old = signal.signal(signal.SIGALRM, on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, self.wait_s)
+        try:
+            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+            return self
+        except TimeoutError:
+            self._fh.close()
+            raise StartFailed("TIMEOUT", f"the lock {self.path} was not free within {int(self.wait_s)} s") from None
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+
+    def _polling(self) -> "FileLock":
+        deadline = time.time() + self.wait_s
+        told = False
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self._fh.seek(0)
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.time() > deadline:
+                    self._fh.close()
+                    raise StartFailed("TIMEOUT", f"the lock {self.path} was not free within {int(self.wait_s)} s")
+                if not told:
+                    self.log(f"waiting for the lock {self.path}")
+                    told = True
+                time.sleep(2.0)
+
+    def __exit__(self, *exc: object) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self._fh.seek(0)
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            if self._fh:
+                self._fh.close()
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+class WorkerEngine:
+
+    def __init__(self, session: "WorkerSession", proc: subprocess.Popen, port: int, key: str, log_files: list[Path],
+                 load_s: float, vram_before: int | None, log: Callable[[str], None]) -> None:
+        self.s = session
+        self.proc = proc
+        self.port = port
+        self.key = key
+        self.log_files = log_files
+        self.load_s = load_s
+        self.vram_before = vram_before
+        self.log = log
+        self.model = "litor-local"
+        self.min_avail: float | None = None
+        self.facts: dict[str, Any] = parse_facts(self.log_text())
+        self.salt_n = 0
+        self._model_id()
+
+    def log_text(self) -> str:
+        out = []
+        for f in self.log_files:
+            try:
+                out.append(f.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+        return "\n".join(out)
+
+    def _model_id(self) -> None:
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/models", headers=self._h())
+            with loopback.urlopen(req, timeout=10) as r:
+                data = json.loads(r.read())
+            self.model = ((data.get("data") or [{}])[0]).get("id") or self.model
+        except Exception:
+            pass
+
+    def _h(self) -> dict[str, str]:
+        return {"content-type": "application/json", "authorization": f"Bearer {self.key}"}
+
+    def _sample_mem(self) -> None:
+        a = tune_machine.memory().get("available_mib")
+        if a is not None:
+            self.min_avail = a if self.min_avail is None else min(self.min_avail, a)
+
+    def chat(self, prompt: str, max_tokens: int, tune: dict[str, Any] | None = None, timeout: float = 1800.0) -> dict[str, Any]:
+        body: dict[str, Any] = {"model": self.model, "stream": False, "max_tokens": max_tokens, "temperature": 0.0,
+                                "messages": [{"role": "user", "content": prompt}], "litor_checkpoint": False}
+        if tune:
+            body["litor_tune"] = tune
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions",
+                                     data=json.dumps(body).encode(), headers=self._h(), method="POST")
+        try:
+            with loopback.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            reason = f"the worker refused the request ({e.code}): {e.read()[:200]!r}"
+            status = "NO_TOKENS"
+            if e.code >= 500:
+                native = native_failure(self.log_text()[-8000:])
+                if native:
+                    reason += f" | engine: {native}"
+                    if _NATIVE_OOM.search(native):
+                        status = "OOM"
+            raise StartFailed(status, reason) from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            code = self.proc.poll()
+            status, why = failure_kind(self.log_text()[-4000:], code) if code is not None else ("TIMEOUT", str(e))
+            raise StartFailed(status, f"the engine did not answer: {why}") from None
+        self._sample_mem()
+        return data
+
+    def decode_once(self, tune: dict[str, Any] | None = None, tokens: int = 200) -> float | None:
+        for prompt in DECODE_PROMPTS:
+            data = self.chat(prompt, tokens, tune)
+            t = data.get("timings") or {}
+            n, rate = t.get("predicted_n"), t.get("predicted_per_second")
+            if n and rate and n >= max(32, tokens // 2):
+                return float(rate)
+        return None
+
+    def load_once(self, clients: int, tokens: int = 200) -> float | None:
+        counts: list[int] = [0] * clients
+        errors: list[BaseException] = []
+
+        def one(i: int) -> None:
+            try:
+                data = self.chat(DECODE_PROMPTS[i % len(DECODE_PROMPTS)], tokens)
+                counts[i] = int((data.get("timings") or {}).get("predicted_n") or 0)
+            except BaseException as e:
+                errors.append(e)
+        threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(clients)]
+        t0 = time.monotonic()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        wall = time.monotonic() - t0
+        if errors:
+            raise errors[0]
+        if min(counts) < max(32, tokens // 2) or wall <= 0:
+            return None
+        return sum(counts) / wall
+
+    def prompt_once(self, tokens: int) -> dict[str, float | None]:
+        self.salt_n += 1
+        salt = secrets.token_hex(6)
+        text = make_prompt(tokens, salt, self.s.chars_per_token)
+        data = self.chat(text, 8)
+        t = data.get("timings") or {}
+        usage = data.get("usage") or {}
+        pt = usage.get("prompt_tokens")
+        if isinstance(pt, int) and pt > 64 and not self.s.calibrated:
+            self.s.chars_per_token = max(2.0, min(8.0, self.s.chars_per_token * tokens / pt))
+            self.s.calibrated = True
+        rate = t.get("prompt_per_second")
+
+        if t.get("cache_n") and t.get("prompt_n") and t["cache_n"] > 0.1 * (t["prompt_n"] + t["cache_n"]):
+            rate = None
+        ms = t.get("prompt_ms")
+        return {"rate": float(rate) if rate else None, "ttft_s": float(ms) / 1000.0 if ms else None,
+                "tokens": pt if isinstance(pt, int) else None}
+
+    def measure(self, spec: RequestSet) -> RunResult:
+        t0 = time.time()
+        res = RunResult(load_s=self.load_s, facts=dict(self.facts))
+        for _ in range(spec.warmups):
+            self.decode_once(None, 64)
+        runs: list[float] = []
+        for _ in range(spec.decodes):
+            r = self.decode_once(None, spec.decode_tokens)
+            if r:
+                runs.append(r)
+        res.decode_runs = [round(x, 3) for x in runs]
+        if not runs:
+            res.status, res.reason = "NO_TOKENS", "the engine produced no measurable decode"
+        else:
+            res.decode_tok_s = round(statistics.median(runs), 3)
+        if spec.clients > 1 and runs:
+            slots = parse_facts(self.log_text()).get("batch_slots")
+            if slots is not None and slots < spec.clients:
+                ask = f"Ask for {slots} or fewer with --concurrency, or free graphics memory." if slots >= 2 else "Tune without --concurrency, or free graphics memory."
+                raise StartFailed("NO_TOKENS", f"the engine runs {slots} request{'' if slots == 1 else 's'} at once, not the {spec.clients} asked for. {ask}")
+            self.load_once(spec.clients, 64)
+            loads = [x for x in (self.load_once(spec.clients, spec.decode_tokens) for _ in range(spec.load_rounds)) if x]
+            res.load_runs = [round(x, 3) for x in loads]
+            if loads:
+                res.load_tok_s = round(statistics.median(loads), 3)
+            else:
+                res.status, res.reason = "NO_TOKENS", f"the engine produced no measurable output with {spec.clients} requests at once"
+        if spec.pp_tokens:
+            cold = self.prompt_once(spec.pp_tokens)
+            warm = self.prompt_once(spec.pp_tokens)
+            res.pp_cold_tok_s = cold["rate"]
+            res.pp_tok_s, res.ttft_s = warm["rate"], warm["ttft_s"]
+        if spec.long_tokens:
+            res.pp_long_tok_s = self.prompt_once(spec.long_tokens)["rate"]
+        res.rss_peak_mib = tune_engine_peak(self.proc.pid)
+        used = tune_machine.gpu_used_mib()
+        if used is not None:
+            res.vram_used_mib = used
+            if self.vram_before is not None:
+                res.vram_added_mib = used - self.vram_before
+        res.min_avail_mib = self.min_avail
+        res.facts = dict(parse_facts(self.log_text()))
+        res.wall_s = round(time.time() - t0, 1)
+        return res
 
 def tune_engine_peak(pid: int) -> float | None:
     try:
@@ -179,3 +423,128 @@ def tune_engine_peak(pid: int) -> float | None:
     except Exception:
         return None
 
+class WorkerSession:
+
+    def __init__(self, *, base_config: dict[str, Any], python: str | os.PathLike[str] | None = None,
+                 serve_dir: str | os.PathLike[str], workdir: str | os.PathLike[str] | None = None,
+                 boot_timeout_s: float = 900.0, lock: Callable[[], contextlib.AbstractContextManager] | None = None,
+                 log: Callable[[str], None] = lambda s: None, extra_env: dict[str, str] | None = None) -> None:
+        self.base = json.loads(json.dumps(base_config))
+        self.python = str(python or sys.executable)
+        self.serve_dir = Path(serve_dir)
+        self.workdir = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="litor-tune-"))
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.boot_timeout_s = boot_timeout_s
+        self.lock = lock
+        self.log = log
+        self.extra_env = dict(extra_env or {})
+        self.chars_per_token = 4.4
+        self.calibrated = False
+        self.runs = 0
+        self.failed_log: Path | None = None
+        self.idle_vram_mib: int | None = None
+
+    GRAPHICS_BACK_SLACK_MIB = 300
+    GRAPHICS_BACK_WAIT_S = 30.0
+
+    def _wait_graphics_memory_back(self, before: int | None) -> None:
+        if self.idle_vram_mib is None:
+            self.idle_vram_mib = before
+        mark = self.idle_vram_mib
+        if mark is None:
+            return
+        deadline = time.monotonic() + self.GRAPHICS_BACK_WAIT_S
+        while True:
+            used = tune_machine.gpu_used_mib()
+            if used is None or used <= mark + self.GRAPHICS_BACK_SLACK_MIB or time.monotonic() >= deadline:
+                return
+            time.sleep(1.0)
+
+    def system(self) -> dict[str, Any]:
+        return {"memory": tune_machine.memory(), "gpus": tune_machine.gpus(), "cpu": tune_machine.cpu()}
+
+    @contextlib.contextmanager
+    def engine(self, args: list[str], env: dict[str, str | None], pre_start: Callable[[], None] | None = None) -> Iterator[WorkerEngine]:
+        with contextlib.ExitStack() as stack:
+            if self.lock is not None:
+                stack.enter_context(self.lock())
+            if pre_start is not None:
+                pre_start()
+            self.runs += 1
+            n = self.runs
+            cfg = json.loads(json.dumps(self.base))
+            cfg["args"] = list(args)
+            cenv = dict(cfg.get("env") or {})
+            for k, v in env.items():
+                if v is None:
+                    cenv.pop(k, None)
+                else:
+                    cenv[k] = str(v)
+            cfg["env"] = cenv
+            key = secrets.token_hex(16)
+            port = _free_port()
+            engine_log = self.workdir / f"engine-{n}.log"
+            worker_log = self.workdir / f"worker-{n}.log"
+            engine_log.write_text("")
+            cfg.update({"api_key": key, "port": port, "host": "127.0.0.1", "open_browser": False, "log": str(engine_log)})
+            cfg_path = self.workdir / f"run-{n}.json"
+            cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            spawn_env = quiet_crash_env(dict(os.environ))
+            spawn_env.update(self.extra_env)
+            spawn_env.pop("LITOR_API_KEY", None)
+            for k, v in env.items():
+                if v is None:
+                    spawn_env.pop(k, None)
+            spawn_env["PYTHONUNBUFFERED"] = "1"
+            spawn_env["LITOR_NO_PRESET"] = "1"
+            before = tune_machine.gpu_used_mib()
+            wl = open(worker_log, "w")
+            argv = [self.python, "-m", "serve.server", "--engine", "litor", "--config", str(cfg_path),
+                    "--host", "127.0.0.1", "--port", str(port)]
+            t0 = time.time()
+            try:
+                from server import lifeline
+                proc = lifeline.popen(argv, "worker", cwd=str(self.serve_dir), env=spawn_env, stdout=wl,
+                                      stderr=subprocess.STDOUT)
+            except OSError as e:
+                wl.close()
+                raise StartFailed("FAIL_BOOT", f"the worker could not be started: {e}") from None
+            try:
+                deadline = t0 + self.boot_timeout_s
+                ready = False
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        text = (engine_log.read_text(errors="replace") if engine_log.exists() else "") + "\n" + \
+                               worker_log.read_text(errors="replace")
+                        status, why = failure_kind(text, proc.returncode)
+                        raise StartFailed(status, why)
+                    try:
+                        req = urllib.request.Request(f"http://127.0.0.1:{port}/health",
+                                                     headers={"authorization": f"Bearer {key}"})
+                        with loopback.urlopen(req, timeout=2) as r:
+                            if r.status == 200:
+                                ready = True
+                                break
+                    except (urllib.error.URLError, OSError):
+                        time.sleep(0.5)
+                if not ready:
+                    raise StartFailed("TIMEOUT", f"the engine was not ready within {int(self.boot_timeout_s)} s")
+                eng = WorkerEngine(self, proc, port, key, [engine_log, worker_log], time.time() - t0, before, self.log)
+                yield eng
+            except StartFailed:
+                self.failed_log = engine_log
+                raise
+            finally:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=60)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=30)
+                finally:
+                    wl.close()
+
+                    time.sleep(3.0)
+                    self._wait_graphics_memory_back(before)

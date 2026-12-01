@@ -6,6 +6,7 @@ import math
 import os
 import re
 import stat
+import time
 import uuid
 from pathlib import Path
 
@@ -60,6 +61,115 @@ def _bytes(record: dict) -> bytes:
 def _lock_name(profile: str) -> str:
     import hashlib
     return "job" + hashlib.sha256(profile.encode("utf-8")).hexdigest()[:24]
+
+def _validate_direct_intent(kind: str, intent: object) -> dict:
+    if kind not in DIRECT_KINDS or not isinstance(intent, dict):
+        raise ProfileError("direct operation kind or intent is unsupported", 5)
+    expected = ({"bench.run": {"path", "suite", "concurrency", "repeat", "request_timeout",
+                               "condition", "if_profile_revision", "if_source_sha256",
+                               "if_owner_id", "if_instance_id"},
+                 "runtime.start": {"wait_s", "shutdown_timeout_s",
+                                    "expected_profile_revision", "expected_source_sha256"},
+                 "runtime.stop": {"wait_s", "expected_owner_id", "expected_instance_id"},
+                 "runtime.restart": {"wait_s", "startup_wait_s", "expected_profile_revision",
+                                     "expected_owner_id", "expected_instance_id",
+                                     "allow_source_switch", "allow_source_migration",
+                                     "expected_source_sha256"},
+                 "runtime.verify": {"wait_s", "load",
+                                    "expected_owner_id", "expected_instance_id"}}
+                .get(kind, {"report_path", "exclusive_ack"}))
+    former_restart = expected - {"expected_owner_id", "expected_instance_id"}
+    legacy_restart = (former_restart, former_restart - {"allow_source_migration"},
+                      former_restart - {"allow_source_switch", "allow_source_migration",
+                                         "expected_source_sha256"})
+    legacy_start = kind == "runtime.start" and set(intent) == expected - {
+        "expected_profile_revision", "expected_source_sha256"}
+    legacy_stop = kind == "runtime.stop" and set(intent) == {"wait_s"}
+    legacy_verify = kind == "runtime.verify" and set(intent) == {"wait_s", "load"}
+    calibration_job = (kind.startswith("engine.calibrate.") and
+                       set(intent) == expected | {"if_source_sha256", "if_report_sha256"})
+    if (set(intent) != expected and not calibration_job and not legacy_start and not legacy_stop and not legacy_verify and
+            not (kind == "runtime.restart" and set(intent) in legacy_restart)):
+        raise ProfileError("direct operation intent has unsupported fields", 5)
+    if kind == "bench.run":
+        from litor_cli import bench
+        path = intent["path"]
+        suite = intent["suite"]
+        maximum = 64 if suite == "parallel-overload-v1" else 16
+        if (not isinstance(path, str) or len(path) > 1024 or not Path(path).is_absolute() or
+                any(ord(char) < 32 or ord(char) == 127 or
+                    0x202a <= ord(char) <= 0x202e or 0x2066 <= ord(char) <= 0x2069
+                    for char in path) or
+                not isinstance(suite, str) or suite not in bench.SUITES or
+                type(intent["concurrency"]) is not int or
+                not 1 <= intent["concurrency"] <= maximum or type(intent["repeat"]) is not int or
+                not 1 <= intent["repeat"] <= 5 or type(intent["request_timeout"]) not in (int, float) or
+                not math.isfinite(intent["request_timeout"]) or
+                not 1 <= intent["request_timeout"] <= 600 or
+                (intent["condition"] is not None and
+                 (not isinstance(intent["condition"], str) or
+                  not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", intent["condition"]))) or
+                not isinstance(intent["if_profile_revision"], str) or
+                not re.fullmatch(r"[0-9a-f]{16}", intent["if_profile_revision"]) or
+                not isinstance(intent["if_source_sha256"], str) or
+                not re.fullmatch(r"[0-9a-f]{64}", intent["if_source_sha256"]) or
+                any(not isinstance(intent[key], str) or not re.fullmatch(r"[0-9a-f]{32}", intent[key])
+                    for key in ("if_owner_id", "if_instance_id"))):
+            raise ProfileError("direct benchmark intent is invalid", 5)
+    elif kind.startswith("runtime."):
+
+        from litor_ctl import runtime as _runtime
+        start_wait_max = int(_runtime.MAX_START_WAIT)
+        ranges = {"wait_s": (0, start_wait_max) if kind == "runtime.start" else
+                    (1, 1800) if kind == "runtime.restart" else (1, 600),
+                  "shutdown_timeout_s": (0, 300), "startup_wait_s": (1, start_wait_max)}
+        for key in set(intent) - {"expected_profile_revision", "expected_source_sha256",
+                               "expected_owner_id", "expected_instance_id", "load",
+                               "allow_source_switch", "allow_source_migration"}:
+            value = intent[key]
+            low, high = ranges[key]
+            if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
+                raise ProfileError("direct runtime intent has an invalid timeout", 5)
+        revision = intent.get("expected_profile_revision")
+        if kind == "runtime.verify" and type(intent["load"]) is not bool:
+            raise ProfileError("direct verification intent has an invalid load flag", 5)
+        if "allow_source_switch" in intent and type(intent["allow_source_switch"]) is not bool:
+            raise ProfileError("direct restart intent has an invalid source switch flag", 5)
+        if "allow_source_migration" in intent and type(intent["allow_source_migration"]) is not bool:
+            raise ProfileError("direct restart intent has an invalid source migration flag", 5)
+        source_digest = intent.get("expected_source_sha256")
+        if kind in ("runtime.start", "runtime.restart") and ((source_digest is not None and
+                                           (not isinstance(source_digest, str) or
+                                            not re.fullmatch(r"[0-9a-f]{64}", source_digest))) or
+                                          ((intent.get("allow_source_switch") is True or
+                                            intent.get("allow_source_migration") is True) and
+                                           source_digest is None)):
+            raise ProfileError("direct runtime intent needs a valid candidate source digest", 5)
+        if kind in ("runtime.start", "runtime.restart") and revision is not None and \
+                (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{16}", revision)):
+            raise ProfileError("direct runtime intent has an invalid profile revision", 5)
+        if kind in ("runtime.stop", "runtime.restart", "runtime.verify"):
+            for key in ("expected_owner_id", "expected_instance_id"):
+                identity = intent.get(key)
+                if identity is not None and (not isinstance(identity, str) or
+                        not re.fullmatch(r"[0-9a-f]{32}", identity)):
+                    raise ProfileError("direct runtime intent has an invalid identity", 5)
+        if kind == "runtime.verify" and (intent.get("expected_owner_id") is None) != \
+                (intent.get("expected_instance_id") is None):
+            raise ProfileError("direct verification intent needs both identities", 5)
+    else:
+        path = intent["report_path"]
+        if not isinstance(path, str) or len(path) > 4096 or not Path(path).is_absolute() or \
+                intent["exclusive_ack"] is not True:
+            raise ProfileError("direct calibration intent needs an absolute report path and exclusive access", 5)
+        if calibration_job and (not isinstance(intent["if_source_sha256"], str) or
+                not re.fullmatch(r"[0-9a-f]{64}", intent["if_source_sha256"]) or
+                (kind == "engine.calibrate.measure" and intent["if_report_sha256"] is not None) or
+                (kind != "engine.calibrate.measure" and
+                 (not isinstance(intent["if_report_sha256"], str) or
+                  not re.fullmatch(r"[0-9a-f]{64}", intent["if_report_sha256"])))):
+            raise ProfileError("direct calibration job intent is invalid", 5)
+    return intent
 
 def _load_file(path: Path, profile: str) -> dict:
     try:
@@ -187,6 +297,15 @@ def _save_new(profile: str, record: dict) -> dict:
             raise
     return record
 
+def _running_base(profile: str, kind: str, profile_revision: str, intent: dict,
+                  operation_id: str | None = None) -> dict:
+    now = time.time()
+    return {"operation_id": operation_id or uuid.uuid4().hex, "profile": profile, "kind": kind,
+            "profile_revision": profile_revision, "owner_pid": os.getpid(), "intent": intent,
+            "state": "running", "started_at": now, "finished_at": None,
+            "cancellation_policy": "caller_interrupt_may_leave_remote_work_running",
+            "events": [{"seq": 1, "at": now, "state": "running"}], "result": None}
+
 def begin(profile: str, recipe: str, kind: str, recipe_revision: str,
           profile_revision: str, *, intent: dict | None = None) -> dict:
     if intent is None:
@@ -217,6 +336,22 @@ def begin_direct(profile: str, kind: str, profile_revision: str, intent: dict,
     record = {"schema_version": 2, **_running_base(profile, kind, profile_revision, dict(intent), operation_id),
               "origin": "direct"}
     return _save_new(profile, record)
+
+def finish(profile: str, operation_id: str, state: str, result: dict) -> dict:
+    if state not in TERMINAL:
+        raise ProfileError("operation terminal state is invalid")
+    if not isinstance(result, dict) or set(result) - RESULT_KEYS:
+        raise ProfileError("operation result contains unsupported fields")
+    path = _path(profile, operation_id)
+    with profiles._lock(_lock_name(profile)):
+        record = _load_file(path, profile)
+        if record["state"] != "running":
+            raise ProfileError("operation has already finished", 6)
+        now = time.time()
+        record.update({"state": state, "finished_at": now, "result": result})
+        record["events"].append({"seq": len(record["events"]) + 1, "at": now, "state": state})
+        profiles._atomic(path, _bytes(record))
+    return record
 
 def run_direct(profile: str, kind: str, profile_revision: str, intent: dict, action) -> tuple[str, dict]:
     record = begin_direct(profile, kind, profile_revision, intent)

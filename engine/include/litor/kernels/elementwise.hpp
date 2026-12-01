@@ -9,6 +9,9 @@ namespace litor::kernels
                           int64_t n, int code_bits, int code_bias, int group_elems,
                           float *out, void *stream);
 
+    void gdn_gate(const float *alpha, const float *dt, const float *ssm_a, float *gate, int64_t n_tokens,
+                  int64_t h_v, void *stream);
+
     void scale_inplace(float *x, int64_t n, float s, void *stream);
 
     void add_inplace(float *dst, const float *src, int64_t n, void *stream);

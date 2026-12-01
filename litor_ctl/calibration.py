@@ -11,6 +11,7 @@ import socket
 import stat
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -233,6 +234,72 @@ def _body_sha256(report: dict) -> str:
 def _lock_name(path: Path) -> str:
     return "cal" + hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:24]
 
+def measure(ref: str, output: Path, *, exclusive_ack: bool = False, say=print, runner=None,
+            expected_profile_revision: str | None = None,
+            expected_source_sha256: str | None = None, job_id: str | None = None,
+            progress=None, cancel_event=None) -> dict:
+    if not exclusive_ack:
+        raise ProfileError("calibration measure requires an exclusive-access acknowledgement")
+    path, profile, revision, cfg = _target(ref)
+    with profiles._lock(_lock_name(path)), _managed_exclusive():
+        current_path, profile, revision, cfg = _target(ref)
+        if current_path != path or (expected_profile_revision is not None and
+                                    revision != expected_profile_revision) or \
+                (expected_source_sha256 is not None and
+                 _digest(current_path) != expected_source_sha256):
+            raise ProfileError("calibration source changed after review; review again", 6)
+        return _measure_locked(ref, path, profile, revision, cfg, output, say=say, runner=runner,
+                               job_id=job_id, progress=progress, cancel_event=cancel_event)
+
+def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | None, cfg: dict,
+                    output: Path, *, say, runner, job_id: str | None = None,
+                    progress=None, cancel_event=None) -> dict:
+    _exclusive_preflight(cfg, profile)
+    if output.exists() or output.is_symlink():
+        raise ProfileError("calibration report path already exists", 2)
+    if not output.parent.is_dir():
+        raise ProfileError("report output directory does not exist", 5)
+    identity = _identity(path, cfg, profile, revision)
+    cal =_full_folder("tools.calibrate")
+    execute = runner or cal.run
+    runner_cfg = _runtime_cfg(cfg, profile)
+    runner_cfg["exe"] = str(_resolved(cfg["exe"], cfg, path))
+    runner_cfg["tokenizer"] = str(_resolved(cfg["tokenizer"], cfg, path))
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise cal.CalibrationCancelled("calibration cancelled")
+        result = (execute(runner_cfg, say=say) if progress is None and cancel_event is None else
+                  execute(runner_cfg, say=say, progress=progress, cancel_event=cancel_event))
+    except cal.CalibrationCancelled:
+        raise ProfileError("calibration cancelled by operator; config unchanged", 130) from None
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:
+        raise ProfileError(f"calibration measurement failed ({type(exc).__name__}); config unchanged", 6) from None
+    if not isinstance(result, dict) or not isinstance(result.get("report"), dict):
+        raise ProfileError("calibration returned no measurement report", 6)
+    settings = _validate_settings(result.get("settings"))
+    try:
+        end_path, end_profile, end_revision, end_cfg = _target(ref)
+        unchanged = path == end_path and identity == _identity(end_path, end_cfg, end_profile, end_revision)
+    except ProfileError:
+        unchanged = False
+    report = {"schema_version": 1, "kind": "litor.engine.calibration", "suite": SUITE,
+              "report_id": uuid.uuid4().hex, "created_at": time.time(), "source_config": str(path),
+              "identity": identity, "applicable": unchanged, "settings": settings,
+              "measurements": result["report"]}
+    if job_id is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            raise ProfileError("calibration job ID is invalid", 5)
+        report["operation_id"] = job_id
+    report["body_sha256"] = _body_sha256(report)
+    if progress is not None:
+        progress("saving_report", 0, 1)
+    _write_new(output, _report_bytes(report))
+    if progress is not None:
+        progress("saving_report", 1, 1)
+    return report
+
 def load_report(path: Path) -> dict:
     try:
         if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size > MAX_REPORT_BYTES:
@@ -255,6 +322,30 @@ def load_report(path: Path) -> dict:
     if report.get("body_sha256") != _body_sha256(report):
         raise ProfileError("calibration report contents changed after measurement", 5)
     return report
+
+def review(ref: str, report_path: Path) -> dict:
+    path, profile, revision, cfg = _target(ref)
+    report = load_report(report_path)
+    cal = _full_folder("tools.calibrate")
+    reasons = []
+    if report["source_config"] != str(path):
+        reasons.append("source_config_mismatch")
+    if report.get("applicable") is not True:
+        reasons.append("measurement_became_stale")
+    age = time.time() - report["created_at"]
+    if age < -300 or age > MAX_AGE_SECONDS:
+        reasons.append("report_expired")
+    try:
+        now = _identity(path, cfg, profile, revision)
+        if now != report["identity"]:
+            reasons.append("source_engine_model_or_hardware_changed")
+    except ProfileError as exc:
+        reasons.append(f"identity_unavailable:{exc.exit_code}")
+    after = cal.apply(cfg["args"], report["settings"])
+    return {"schema_version": 1, "report_id": report.get("report_id"), "profile": profile["id"] if profile else None,
+            "source_config": str(path), "applicable": not reasons, "reasons": reasons,
+            "settings": report["settings"], "before_args": cfg["args"], "after_args": after,
+            "measurements": report["measurements"], "model_integrity": "metadata_only_unverified"}
 
 def _smoke(cfg: dict, source_path: Path) -> int:
     import litor_tokenizer as st
@@ -289,6 +380,35 @@ def _replace_bytes(path: Path, payload: bytes) -> None:
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
+
+def _settings_candidate(hardware_key: str, result: dict) -> tuple[Path, bytes | None, bytes]:
+    target = _full_folder("setup").settings_path()
+    try:
+        previous = target.read_bytes()
+        settings = json.loads(previous.decode("utf-8"))
+        if not isinstance(settings, dict):
+            raise ValueError
+    except FileNotFoundError:
+        previous, settings = None, {}
+    except (OSError, UnicodeError, ValueError):
+        raise ProfileError("setup settings could not be read safely; config unchanged", 5) from None
+    if previous is not None and len(previous) > MAX_REPORT_BYTES:
+        raise ProfileError("setup settings exceed the calibration rollback size limit; config unchanged", 5)
+    cal = settings.get("calibration")
+    if cal is None:
+        cal = {}
+        settings["calibration"] = cal
+    if not isinstance(cal, dict):
+        raise ProfileError("setup calibration store is invalid; config unchanged", 5)
+    cal[hardware_key] = {"settings": result["settings"], "tok_s": result["measurements"].get("tok_s"),
+                         "date": time.strftime("%Y-%m-%d")}
+    try:
+        proposed = (json.dumps(settings, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError):
+        raise ProfileError("setup settings cannot be serialized; config unchanged", 5) from None
+    if len(proposed) > MAX_REPORT_BYTES:
+        raise ProfileError("updated setup settings exceed the calibration rollback size limit; config unchanged", 5)
+    return target, previous, proposed
 
 def _backup_directory(path: Path, *, create: bool = False) -> Path:
     directory = path.parent / ".litor-calibration-backups"
@@ -364,6 +484,99 @@ def apply_result(ref: str, report_path: Path, *, exclusive_ack: bool = False, sm
     with profiles._lock(_lock_name(path)), _managed_exclusive():
         return _apply_locked(ref, path, profile, revision, cfg, report_path, smoke=smoke,
                              expected_report_sha256=expected_report_sha256)
+
+def _apply_locked(ref: str, path: Path, profile: dict | None, revision: str | None, cfg: dict,
+                  report_path: Path, *, smoke, expected_report_sha256: str | None) -> dict:
+    _exclusive_preflight(cfg, profile)
+    if expected_report_sha256 is not None and \
+            load_report(report_path)["body_sha256"] != expected_report_sha256:
+        raise ProfileError("calibration report changed after review; review again", 6)
+    preview = review(ref, report_path)
+    if not preview["applicable"]:
+        raise ProfileError("calibration report is stale: " + ", ".join(preview["reasons"]), 6)
+    report = load_report(report_path)
+    if expected_report_sha256 is not None and report["body_sha256"] != expected_report_sha256:
+        raise ProfileError("calibration report changed after review; review again", 6)
+    settings_path, previous_settings, new_settings = _settings_candidate(report["identity"]["hardware_key"], report)
+    source = path.read_bytes()
+    if hashlib.sha256(source).hexdigest() != report["identity"]["source_sha256"]:
+        raise ProfileError("run config changed before calibration apply", 6)
+    candidate = copy.deepcopy(cfg)
+    candidate["args"] = preview["after_args"]
+    from litor_ctl import arg_layers
+    arg_layers.record_calibration(candidate, cfg, report["settings"])
+    smoke_candidate = _runtime_cfg(candidate, profile)
+    candidate_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(source) > MAX_REPORT_BYTES or len(candidate_bytes) > MAX_REPORT_BYTES:
+        raise ProfileError("run config exceeds the calibration rollback size limit; config unchanged", 5)
+    try:
+        token_count = smoke(smoke_candidate) if smoke else _smoke(smoke_candidate, path)
+    except ProfileError:
+        raise
+    except Exception as exc:
+        raise ProfileError(f"candidate smoke generation failed ({type(exc).__name__}); config unchanged", 6) from None
+    if type(token_count) is not int or token_count < 1:
+        raise ProfileError("candidate smoke generation produced no tokens; config unchanged", 6)
+    if path.read_bytes() != source:
+        raise ProfileError("run config changed during smoke generation; config unchanged", 6)
+    end_path, end_profile, end_revision, end_cfg = _target(ref)
+    if end_path != path or _identity(end_path, end_cfg, end_profile, end_revision) != report["identity"]:
+        raise ProfileError("engine, model or hardware changed during smoke generation; config unchanged", 6)
+    _private_mkdir(settings_path.parent, parents=True, exist_ok=True)
+    current_settings = settings_path.read_bytes() if settings_path.exists() else None
+    if current_settings != previous_settings:
+        raise ProfileError("setup settings changed during calibration; config unchanged", 6)
+    backup, settings_backup_path, manifest = _application_paths(path, report["report_id"], create=True)
+    if any(item.exists() or item.is_symlink() for item in (backup, settings_backup_path, manifest)):
+        raise ProfileError("calibration result already has application records; measure again", 6)
+    application = {"schema_version": 1, "kind": "litor.engine.calibration.application",
+                   "report_id": report["report_id"], "report_body_sha256": report["body_sha256"],
+                   "source_config": str(path), "profile_revision": revision,
+                   "before_config_sha256": _sha256(source), "after_config_sha256": _sha256(candidate_bytes),
+                   "settings_path": str(settings_path),
+                   "before_settings_sha256": _sha256(previous_settings),
+                   "after_settings_sha256": _sha256(new_settings)}
+    settings_backup = settings_backup_path if previous_settings is not None else None
+    written = []
+    try:
+        _write_new(backup, source)
+        written.append(backup)
+        if settings_backup is not None:
+            _write_new(settings_backup, previous_settings)
+            written.append(settings_backup)
+        _write_new(manifest, _report_bytes(application))
+        written.append(manifest)
+    except (OSError, ProfileError) as exc:
+        for item in written:
+            item.unlink(missing_ok=True)
+        raise ProfileError(f"cannot save calibration rollback evidence ({type(exc).__name__}); config unchanged", 6) from None
+    try:
+        if candidate_bytes != source:
+            _replace_bytes(path, candidate_bytes)
+        _replace_bytes(settings_path, new_settings)
+    except Exception as exc:
+
+        failed = False
+        try:
+            _replace_bytes(path, source)
+        except OSError:
+            failed = True
+        try:
+            if previous_settings is None:
+                settings_path.unlink(missing_ok=True)
+            else:
+                _replace_bytes(settings_path, previous_settings)
+        except OSError:
+            failed = True
+        if failed:
+            raise ProfileError(f"calibration apply failed ({type(exc).__name__}); restore from {backup}", 6) from None
+        raise ProfileError(f"calibration apply failed ({type(exc).__name__}); config restored", 6) from None
+    return {"changed": candidate_bytes != source, "report_id": report.get("report_id"), "source_config": str(path),
+            "backup": str(backup), "settings_backup": str(settings_backup) if settings_backup else None,
+            "application_record": str(manifest),
+            "previous_sha256": hashlib.sha256(source).hexdigest(),
+            "current_sha256": hashlib.sha256(candidate_bytes).hexdigest(), "smoke_output_tokens": token_count,
+            "setup_settings_persisted": True}
 
 def _saved_bytes(path: Path, *, required: bool = True, owner_only: bool = False) -> bytes | None:
     try:

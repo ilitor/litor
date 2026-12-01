@@ -7,6 +7,7 @@ import os
 import re
 import struct
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,8 @@ def card_class(archs: Any) -> str:
 
 EXPLAIN_NUMBERS = ("MTP is the default. DFlash2 is another way to guess the next words ahead, for Qwen3.8-Flash-Next only. On an RTX PRO 5000 it was 7.8% faster than MTP "
                    "on 19 short prompts and 1.1% faster on long thinking, and faster on 21 of 23 prompts. On the short prompts the answers were identical.")
+EXPLAIN_LIMITS = "It downloads about 1.2 GB once, works with one graphics card and one request at a time, and uses MTP otherwise."
+
 LINE_TESTED = "On graphics cards like yours, DFlash2 was faster than MTP on some kinds of text and slower on others in our tests."
 LINE_SLOWER = "On graphics cards like yours, DFlash2 was slower than MTP in our tests."
 LINE_UNTESTED = "DFlash2 has not been tested on your graphics card yet."
@@ -91,6 +94,28 @@ def sycl_archs_present() -> list[str]:
         for card in intel_spec.sysfs_cards():
             found.append(sycl_arch_of_pci(card.get("driver", ""), card.get("devid", "")))
     return found
+
+def detect_hardware() -> tuple[str | None, list[str]]:
+    if _HARDWARE:
+        return _HARDWARE[0]
+    if _HARDWARE_MISS and time.monotonic() - _HARDWARE_MISS[0] < HARDWARE_MISS_S:
+        return None, []
+    backend: str | None = None
+    archs: list[str] = []
+    try:
+        from litor_ctl import engine_component
+        backend = engine_component.detect_backend()[0]
+        archs = list(engine_component.cuda_archs_present()) + list(engine_component.hip_archs_present())
+        if backend == "sycl" and not archs:
+            archs = sycl_archs_present()
+    except Exception:
+        pass
+    if backend is not None:
+        _HARDWARE.append((backend, archs))
+        _HARDWARE_MISS.clear()
+    else:
+        _HARDWARE_MISS[:] = [time.monotonic()]
+    return backend, archs
 
 _FAMILY_ARCH_PREFIX = {"cuda": "sm_", "hip": "gfx"}
 
@@ -1013,6 +1038,26 @@ def refresh_vocab(data_dir: str | Path | None, choice: str = "cjk") -> Path | No
     except OSError:
         return None
 
+def provide_vocab(data_dir: str | Path | None, choice: str | None = None) -> Path | None:
+    if not data_dir:
+        return None
+    if choice is not None:
+        return refresh_vocab(data_dir, choice)
+    target = vocab_target(data_dir)
+    try:
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+        source = shipped_vocab()
+        if not source.is_file():
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_bytes(source.read_bytes())
+        tmp.replace(target)
+        return target
+    except OSError:
+        return None
+
 def vocab_path(args: list[Any], data_dir: str | Path | None = None) -> Path | None:
     given = _flag_value(args, "--mtp-draft-vocab")
     if given and Path(given).is_file():
@@ -1078,6 +1123,8 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         return Decision(asked, "dflash2", NO_MTP, engine_flags(pack if pack is not None else pack_path(data_dir)))
     return Decision(asked, "off", NONE_HERE)
 
+ONE_REQUEST_NOTE = "DFlash2 answers one request at a time, so Litor set this model to one request at a time."
+
 MTP_OFFLINE_NOTE = "There is no internet connection, so the draft layer can't be downloaded now. The model starts without it."
 
 def wants_one_request(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, backend: str | None = None,
@@ -1104,6 +1151,8 @@ def needs_mtp(mode: Any, *, klass: str = "other", model_name: str | None = None,
 
 DRAFT_FLAGS = {"--draft": True, "--draft-model": True, "--draft-conf": True, "--draft-mtp-spec": True, "--draft-fallback": True, "--draft-cap": True,
                "--draft-rule": True, "--draft-mtp-min-p": True}
+
+MTP_ONLY_FLAGS = {"--mtp": True, "--mtp-q4": True, "--mtp-hnorm": True, "--mtp-window": True, "--mtp-draft-vocab": True, "--spec-min-p": True, "--batch-mtp": False}
 
 def _strip(args: list[Any], table: dict[str, bool]) -> list[str]:
     out: list[str] = []
@@ -1247,6 +1296,12 @@ def fallback_note(log_text: str) -> str:
 
 RETRY_AFTER_S = 12 * 3600
 MISS_MARK = ".tuned-feed-miss"
+
+def recent_miss(data_dir: str | Path) -> bool:
+    try:
+        return time.time() - (Path(data_dir) / FOLDER / MISS_MARK).stat().st_mtime < RETRY_AFTER_S
+    except OSError:
+        return False
 
 def fetch_hint(decision: Decision, *, model_name: str | None, backend: str | None, archs: Any = None, data_dir: str | Path | None, args: list[Any] | None = None,
                vram_mib: float | None = None) -> str:

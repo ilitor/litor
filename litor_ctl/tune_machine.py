@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -164,6 +165,35 @@ def _windows_cores() -> tuple[int | None, bool]:
         return None, False
 
 _last_cpu: tuple[float, int, int] | None = None
+
+def cpu_busy_percent(sample_s: float = 1.0) -> float | None:
+    def read() -> tuple[int, int] | None:
+        try:
+            if sys.platform.startswith("linux"):
+                f = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
+                v = [int(x) for x in f]
+                idle = v[3] + (v[4] if len(v) > 4 else 0)
+                return sum(v), idle
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+                idle, kern, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+                if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+                    return None
+                q = lambda t: (t.dwHighDateTime << 32) | t.dwLowDateTime
+                return q(kern) + q(user), q(idle)
+        except Exception:
+            return None
+        return None
+
+    a = read()
+    if a is None:
+        return None
+    time.sleep(sample_s)
+    b = read()
+    if b is None or b[0] == a[0]:
+        return None
+    return round(100.0 * (1.0 - (b[1] - a[1]) / (b[0] - a[0])), 1)
 
 def other_engines(own_pids: set[int] | None = None) -> list[str]:
     own = own_pids or set()

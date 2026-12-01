@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -113,6 +114,45 @@ def current_identity(cfg: dict[str, Any], *, exe: str | None = None, pcie: str |
             "engine": tune_machine.engine_identity(engine_path) if engine_path else {},
             "model": tune_machine.model_identity([first]) if first and Path(first).is_file() else {}}
 
+def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | None = None) -> dict[str, Any]:
+    old = preset.get("identity") or {}
+    hard: list[str] = []
+    soft: list[str] = []
+    oh, nh = (old.get("hardware") or {}).get("hard") or {}, (now.get("hardware") or {}).get("hard") or {}
+    if oh and nh:
+        if oh.get("gpus") != nh.get("gpus"):
+            hard.append("the graphics card changed")
+        if oh.get("cpu") != nh.get("cpu") or oh.get("logical") != nh.get("logical"):
+            hard.append("the processor changed")
+        a, b = oh.get("ram_gib"), nh.get("ram_gib")
+        if a and b and abs(a - b) / max(a, b) > 0.10:
+            hard.append("the amount of memory changed")
+        if oh.get("pcie") and nh.get("pcie") and oh["pcie"] != nh["pcie"]:
+            hard.append("the PCIe link changed")
+    om, nm = (old.get("model") or {}), (now.get("model") or {})
+    if om.get("sha256_shard1") and nm.get("sha256_shard1") and om["sha256_shard1"] != nm["sha256_shard1"]:
+        hard.append("the model file changed")
+    oe, ne = (old.get("engine") or {}), (now.get("engine") or {})
+    if oe.get("backend") and ne.get("backend") and oe["backend"] != ne["backend"]:
+        hard.append("the engine's graphics backend changed")
+    if oe and ne and int(oe.get("tuning_epoch") or 0) != int(ne.get("tuning_epoch") or 0):
+        soft.append("the engine was updated in a way that can change speed")
+    elif oe.get("version") and ne.get("version") and oe["version"] != ne["version"] and \
+            oe.get("sha256") and ne.get("sha256") and oe["sha256"] != ne["sha256"] and \
+            int(oe.get("tuning_epoch") or 0) != int(ne.get("tuning_epoch") or 0):
+        soft.append("the engine was updated")
+    os_, ns = (old.get("hardware") or {}).get("soft") or {}, (now.get("hardware") or {}).get("soft") or {}
+    if os_.get("driver") and ns.get("driver") and os_["driver"] != ns["driver"]:
+        soft.append("the graphics driver changed")
+    last_ok = ((preset.get("recheck") or {}).get("last_ok_epoch")) or preset.get("created_epoch")
+    if last_ok and (today or time.time()) - last_ok > DEFAULT_LAST_OK_DAYS * 86400:
+        soft.append("it has not been checked for a while")
+    if hard:
+        return {"state": "hard", "reasons": hard + soft}
+    if soft:
+        return {"state": "soft", "reasons": soft}
+    return {"state": "fresh", "reasons": []}
+
 def _index() -> dict[str, Any]:
     idx = _read_json(preset_dir() / "active.json", {})
     return idx if isinstance(idx, dict) else {}
@@ -170,6 +210,48 @@ def _unique_name(name: str) -> str:
     while _name_taken(f"{name} ({n})"):
         n += 1
     return f"{name} ({n})"
+
+def create(result: dict[str, Any], *, choices: dict[str, Any], identity: dict[str, Any], name: str | None = None,
+           mode: str = "quick", activate: bool = True, base_args: dict[str, Any] | None = None) -> dict[str, Any]:
+    settings = result.get("settings") or {"args": {}, "env": {}, "per_request": {}}
+
+    problems, _outside = tune_knobs.check_setting_parts(settings.get("args") or {}, settings.get("env") or {},
+                                                        tune_knobs.Context(context_tokens=choices.get("context") or 32768,
+                                                                           family=choices.get("family") or "flash-next"))
+    if problems:
+        raise PresetError("these settings are outside the safe rules and cannot be saved: " + "; ".join(problems))
+    base = result.get("base") or {}
+    chosen = result.get("chosen") or {}
+    pid = uuid.uuid4().hex
+    now = time.time()
+    digest = (identity.get("model") or {}).get("sha256_shard1")
+    preset = {
+        "schema": SCHEMA, "id": pid, "name": _unique_name(name or default_name(choices)),
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "created_epoch": now,
+        "tuner": {"mode": mode, "version": "1", "seconds": result.get("seconds"), "outcome": result.get("outcome")},
+        "choices": choices, "identity": identity, "slot": slot_key(choices, digest),
+        "settings": {"args": settings.get("args") or {}, "env": settings.get("env") or {},
+                     "per_request": settings.get("per_request") or {}},
+        "answers": result.get("answers") or {"class": "exact", "fields": []},
+        "baseline": {"args": base_args or {}, "decode_tok_s": base.get("decode_tok_s"), "pp4k_tok_s": base.get("pp_tok_s"),
+                     "pairs": result.get("pairs"), "noise_aa_decode": (result.get("noise") or {}).get("aa_gap")},
+        "measured": {"decode_tok_s": chosen.get("decode_tok_s"), "pp4k_tok_s": chosen.get("pp_tok_s"),
+                     "pp_long_tok_s": chosen.get("pp_long_tok_s"),
+                     "vram_peak_mib": chosen.get("vram_used_mib"), "rss_peak_mib": chosen.get("rss_peak_mib"),
+                     "pairs": result.get("pairs"), "faster_pairs": result.get("faster_pairs"),
+                     "gain_pct": result.get("gain_pct"), "gain_decode_pct": result.get("gain_decode_pct"),
+                     "gain_pp_pct": result.get("gain_pp_pct")},
+        "noise": result.get("noise") or {},
+        "evidence": {"arms": result.get("arms"), "per_request": result.get("per_request"), "notes": result.get("notes"),
+                     "classes": result.get("classes")},
+        "recheck": {"request_set": RECHECK_SET, "last_ok": None, "last_ok_epoch": None, "last_result": None},
+        "previous": None,
+    }
+    _write_json(_path(pid), preset)
+    if activate:
+        activate_preset(pid)
+        preset = load(pid)
+    return preset
 
 def activate_preset(ref: str) -> dict[str, Any]:
     p = find(ref)
@@ -264,6 +346,25 @@ def import_preset(data: dict[str, Any]) -> dict[str, Any]:
     _write_json(_path(data["id"]), data)
     return find(data["id"])
 
+def record_recheck(ref: str, outcome: dict[str, Any]) -> dict[str, Any]:
+    p = find(ref)
+    p.pop("active", None)
+    rc = dict(p.get("recheck") or {})
+    rc["last_result"] = outcome
+    if outcome.get("verdict") == "keep":
+        rc["last_ok"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        rc["last_ok_epoch"] = time.time()
+
+        if outcome.get("identity"):
+            p["identity"] = outcome["identity"]
+        better = outcome.get("measured")
+        if better and p.get("measured", {}).get("decode_tok_s") and better.get("decode_tok_s") and \
+                better["decode_tok_s"] > 1.03 * p["measured"]["decode_tok_s"]:
+            p["measured"].update({k: v for k, v in better.items() if v is not None})
+    p["recheck"] = rc
+    _write_json(_path(p["id"]), p)
+    return find(p["id"])
+
 def notice(preset: dict[str, Any]) -> str:
     a = preset.get("answers") or {}
     if a.get("default_repeatable") is False and a.get("class", "exact") in tune_knobs.ANSWER_NOTICE_UNSTEADY:
@@ -283,6 +384,60 @@ def start_requests(cfg: dict[str, Any]) -> int:
 def _tuned_for_load(preset: dict[str, Any], cfg: dict[str, Any]) -> int | None:
     n = (preset.get("choices") or {}).get("concurrency")
     return n if isinstance(n, int) and not isinstance(n, bool) and n > 1 and start_requests(cfg) < 2 else None
+
+def overlay(cfg: dict[str, Any], *, now: dict[str, Any] | None = None, use: str = "chat") -> tuple[dict[str, Any], dict[str, Any]]:
+    info: dict[str, Any] = {"applied": False}
+    try:
+        if not preset_dir().is_dir():
+            return cfg, info
+        choices = choices_from_config(cfg, use=use)
+        now = now or current_identity(cfg)
+        digest = (now.get("model") or {}).get("sha256_shard1")
+        entry = _index().get(slot_key(choices, digest))
+        if not isinstance(entry, dict) or not entry.get("active"):
+            return cfg, info
+        preset = load(entry["active"])
+        tuned_for = _tuned_for_load(preset, cfg)
+        if tuned_for:
+
+            stand_in = None
+            if preset.get("previous"):
+                try:
+                    stand_in = load(preset["previous"])
+                except Exception:
+                    stand_in = None
+            if stand_in is None or _tuned_for_load(stand_in, cfg):
+                info.update({"preset": {"id": preset["id"], "name": preset["name"]},
+                             "why_not": f"not applied: it was tuned for {tuned_for} requests at once, and this start runs one request at a time"})
+                return cfg, info
+            preset = stand_in
+        stale = staleness(preset, now)
+        info.update({"preset": {"id": preset["id"], "name": preset["name"]}, "state": stale["state"], "reasons": stale["reasons"]})
+        if stale["state"] == "hard":
+            info["why_not"] = "not applied: " + "; ".join(stale["reasons"])
+            return cfg, info
+        s = preset.get("settings") or {}
+        ctx = tune_knobs.Context(context_tokens=choices.get("context") or 32768, family=choices.get("family") or "flash-next")
+        problems, outside = tune_knobs.check_setting_parts(s.get("args") or {}, s.get("env") or {}, ctx)
+        if problems:
+            info["why_not"] = "not applied: " + "; ".join(problems)
+            return cfg, info
+        if outside:
+            info["warnings"] = tune_knobs.keep_warnings(outside)
+        out = json.loads(json.dumps(cfg))
+        out["args"] = tune_knobs.apply_to_argv([str(a) for a in out.get("args") or []], s.get("args") or {})
+        if s.get("env"):
+            out["env"] = tune_knobs.apply_to_env(dict(out.get("env") or {}), s["env"])
+        if s.get("per_request"):
+            sampling = dict(out.get("sampling") or {})
+            sampling.setdefault("litor_tune", {k: v for k, v in s["per_request"].items() if v is not None})
+            out["sampling"] = sampling
+        info.update({"applied": True, "args": s.get("args"), "env": s.get("env"), "per_request": s.get("per_request"),
+                     "answers": preset.get("answers"), "notice": notice(preset)})
+        return out, info
+    except Exception as e:
+        info["error"] = f"{type(e).__name__}: {e}"
+        return cfg, info
 
 def history_path() -> Path:
     return preset_dir() / "history.jsonl"

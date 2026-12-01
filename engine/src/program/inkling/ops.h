@@ -600,6 +600,7 @@ namespace
                          s.a, n, 1, n_tok, stream);
             }
         }
+        stage("gate, wo gemv, conv", stream);
         trace("attn_out", slot, s.a, (size_t)n_tok * n, stream);
     }
 

@@ -39,6 +39,23 @@ def installed(roots, platform: str, variant: str = VARIANT) -> str | None:
         found.extend(components)
     return _floor_of(found, platform, variant)
 
+def from_feed(source: str, platform: str, variant: str = VARIANT, *, seconds: float = FEED_SECONDS) -> str | None:
+    answer: list = []
+
+    def read() -> None:
+        try:
+            from litor_ctl import feed as feedmod
+            from litor_ctl import signing
+            loaded = feedmod.fetch(source, signing.load_trusted_keys())
+            answer.append(_floor_of(loaded.engine, platform, variant))
+        except Exception:
+            answer.append(None)
+
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return answer[0] if answer else None
+
 def cuda12_floor(platform: str, *, roots=(), feed_source: str | None = None) -> tuple[str, str]:
     got = installed(roots, platform)
     if got:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -88,6 +89,39 @@ def tool_calls(wire: str, data: dict) -> list[tuple[str, dict]]:
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         return out
     return out
+
+def run_checks(harness_id: str, url: str, key: str, model: str, *, timeout: float = 240.0, poster=None) -> list[Check]:
+    poster = poster or _post
+    base = url.rstrip("/")
+    wire = wire_for(harness_id)
+    checks: list[Check] = []
+    t0 = time.monotonic()
+    try:
+        u, body = _prompt_request(wire, base, model)
+        data = poster(u, key, body, None, timeout)
+        text = answer_text(wire, data).strip()
+        ok = "pong" in text.lower()
+        checks.append(Check("prompt", ok, f"It answered: {text[:60]!r}." if ok else
+                            (f"It answered {text[:60]!r}, not the word asked for." if text else "The server replied but with no text."),
+                            time.monotonic() - t0))
+    except Exception as e:
+        checks.append(Check("prompt", False, _why(e), time.monotonic() - t0))
+    t1 = time.monotonic()
+    try:
+        u, body = _tool_request(wire, base, model)
+        data = poster(u, key, body, None, timeout)
+        calls = tool_calls(wire, data)
+        hit = next(((n, a) for n, a in calls if n == "get_weather" and "paris" in json.dumps(a).lower()), None)
+        if hit:
+            checks.append(Check("tool call", True, f"It called {hit[0]} with {json.dumps(hit[1])}.", time.monotonic() - t1))
+        elif calls:
+            checks.append(Check("tool call", False, f"It called {calls[0][0]} with {json.dumps(calls[0][1])[:60]}, not the city asked for.",
+                                time.monotonic() - t1))
+        else:
+            checks.append(Check("tool call", False, "The model answered in words and did not call the tool.", time.monotonic() - t1))
+    except Exception as e:
+        checks.append(Check("tool call", False, _why(e), time.monotonic() - t1))
+    return checks
 
 def _why(e: Exception) -> str:
     if isinstance(e, urllib.error.HTTPError):

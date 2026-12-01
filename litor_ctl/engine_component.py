@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import re
 import shutil
 import subprocess
@@ -317,6 +318,19 @@ def _sha256(path: Path) -> str:
             digest.update(block)
     return digest.hexdigest()
 
+def _hash_settled(path: Path, digest: str) -> str | None:
+    actual = None
+    for attempt in range(2):
+        try:
+            actual = _sha256(path)
+        except OSError:
+            actual = None
+        if actual == digest:
+            break
+        if attempt == 0:
+            time.sleep(0.5)
+    return actual
+
 _HASHED_OK: set = set()
 
 def verify(component: EngineComponent, *, full: bool = False) -> None:
@@ -516,6 +530,17 @@ def gfx_from_name(name: str) -> str:
 _CIM_CACHE: dict = {}
 CIM_CACHE_SECONDS = 120.0
 
+def _windows_adapters_cim() -> list[dict]:
+    if os.name != "nt":
+        return []
+    now = time.monotonic()
+    hit = _CIM_CACHE.get("adapters")
+    if hit is not None and now - hit[0] < CIM_CACHE_SECONDS:
+        return [dict(a) for a in hit[1]]
+    found = _windows_adapters_cim_query()
+    _CIM_CACHE["adapters"] = (now, found)
+    return [dict(a) for a in found]
+
 def _windows_adapters_cim_query() -> list[dict]:
     if os.name != "nt":
         return []
@@ -673,6 +698,15 @@ def hip_archs_from_pci(drm_root: str = "/sys/class/drm", lspci: bool = True) -> 
 
 _SMI_CACHE: dict = {}
 SMI_CACHE_SECONDS = 30.0
+
+def _smi_query(field_name: str) -> list[str]:
+    now = time.monotonic()
+    hit = _SMI_CACHE.get(field_name)
+    if hit is not None and now - hit[0] < SMI_CACHE_SECONDS:
+        return list(hit[1])
+    found = _smi_query_now(field_name)
+    _SMI_CACHE[field_name] = (now, found)
+    return list(found)
 
 def _driver_store_smi(base: str | None = None) -> str | None:
     import glob

@@ -4,10 +4,18 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 MARKER_PREFIX = "last-run-"
 JOURNAL_WAIT_S = 5
+
+OOMD_WORDS = ("[litor] Last time, this computer's memory guard (systemd-oomd) ended Litor: it stops a program when memory has "
+              "been under strain for 20 seconds, and loading a large model can do that. Litor now frees memory before the load and pauses it for a few seconds when memory gets tight. "
+              "If it happens again: close other programs (a web browser uses a lot of memory) and start again, "
+              "or start Litor from a text console or over ssh, which the memory guard does not watch.")
+UNCLEAN_WORDS = ("[litor] Last time, Litor did not end normally (the window was closed hard, the power went off, or the computer ran out of memory). "
+                 "Your files are fine and this start goes on as usual. If it stops again while loading, close other programs and start again.")
 
 def wants(argv=None) -> bool:
     args = list(sys.argv[1:] if argv is None else argv)
@@ -54,6 +62,29 @@ def previous_end_words(marker: dict | None, *, journal=oomd_killed_since) -> str
     if isinstance(started, (int, float)) and journal(float(started)):
         return OOMD_WORDS
     return UNCLEAN_WORDS
+
+def begin(profile: str | None = None, *, state_base: Path | None = None, say=None, journal=oomd_killed_since) -> Path | None:
+    try:
+        if not sys.platform.startswith("linux") or os.environ.get("LITOR_LASTRUN") == "0":
+            return None
+        path = marker_path(profile, state_base)
+        old = None
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = None
+        if isinstance(old, dict) and not _gone(old):
+            return None
+        words = previous_end_words(old, journal=journal)
+        if words:
+            (say or (lambda text: print(text, flush=True)))(words)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"pid": os.getpid(), "token": _token(os.getpid()), "started": time.time(), "profile": profile}), encoding="utf-8")
+        os.replace(tmp, path)
+        return path
+    except Exception:
+        return None
 
 def end(path: Path | None) -> None:
     if path is None:

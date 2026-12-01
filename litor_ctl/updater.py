@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -47,6 +48,52 @@ class Busy(UpdateError):
         super().__init__(f"{names} is serving. Stop it (or wait until it is idle) and run the update again; "
                          "the update never replaces or tests an engine while one is serving.", 7)
         self.serving = serving
+
+class TestStartFailed(UpdateError):
+    __test__ = False
+
+    BUSY = re.compile(r"timed?[ -]?out|out of memory|\boom\b|not enough (gpu |video |free )?memory|vram|memory allocation|"
+                      r"cudaerrormemory|device (is )?(busy|in use)|resource busy|no free (gpu|memory)", re.I)
+
+    @staticmethod
+    def plain(label: str, reason: str, busy: bool, hint: str | None) -> str:
+        what = "Control" if label.startswith("Control") else "engine"
+        head = (f"The new {label} did not start correctly on this computer, so it was not installed. Your current {what} is unchanged."
+                if what == "Control" else
+                f"The new engine {label} did not start correctly on this computer, so it was not installed. Your current engine is unchanged.")
+        low = reason.lower()
+        library = missing_library(reason)
+        if what == "Control":
+            cause = f"It answered `--version` with: {reason.split('--version said', 1)[1].strip()}" if "--version said" in low else \
+                "It did not answer `--version` in time or at all."
+        elif library:
+            cause = f"The engine needs the system library {library}, and this computer does not have it."
+        elif "one-token probe" in low:
+            cause = "The engine started but stopped before it answered a test question."
+        elif "--version exited" in low or "could not run" in low:
+            cause = "The engine program did not run on this computer."
+        elif "no installed model" in low:
+            cause = "There is no installed model to test the engine with."
+        elif low.startswith("it "):
+            cause = reason[:1].upper() + reason[1:].rstrip(".") + "."
+        elif busy:
+            cause = "The graphics card or memory was in use."
+        else:
+            cause = "The engine reported a problem while it started."
+        if hint is None:
+            hint = ("Run `litor update --force` to try again; if it fails again, report it with the log." if not busy and what == "engine"
+                    else "Run `litor update` again.")
+        return f"{head} {cause} {hint}"
+
+    def __init__(self, label: str, reason: str, *, busy: bool | None = None, hint: str | None = None):
+
+        self.busy = bool(self.BUSY.search(reason)) if busy is None else busy
+        if hint is None and self.busy:
+            hint = ("The graphics card or memory looks busy: close programs that use the card (games, video, other models) "
+                    "and run `litor update` again.")
+        super().__init__(self.plain(label, reason, self.busy, hint), 6)
+        self.label = label
+        self.reason = reason
 
 _MISSING_LIBRARY = re.compile(r"error while loading shared libraries:\s*([^\s:]+):\s*cannot open shared object file")
 
@@ -236,14 +283,81 @@ def serving_now() -> list[dict]:
         pass
     return []
 
+def wait_until_idle(check: Callable[[], list[dict]], *, wait: float, emit: Callable, cancel=None,
+                    poll: float = 3.0) -> None:
+    deadline = time.monotonic() + wait
+    serving = check()
+    while serving:
+        if wait <= 0 or time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
+            raise Busy(serving)
+        emit({"event": "waiting", "message": "An engine is serving; waiting for it to stop before updating.",
+              "serving": serving})
+        time.sleep(poll)
+        serving = check()
+
 def idle_gate(ctx: "Context") -> None:
     gate = getattr(ctx, "gate", None)
     if gate is not None:
         gate.release(ctx.serving)
     wait_until_idle(ctx.serving, wait=ctx.wait, emit=ctx.emit, cancel=ctx.cancel, poll=ctx.poll)
 
+@dataclass
+class Context:
+    components: Path
+    source: str
+    trusted: dict
+    hardware: dict
+    emit: Callable[[dict], None] = lambda event: None
+    cancel: threading.Event | None = None
+    test_start: Callable | None = None
+    serving: Callable[[], list[dict]] = serving_now
+    wait: float = 0.0
+    force: bool = False
+    channel: str = "stable"
+    app_version: str | None = None
+    now: dt.datetime | None = None
+    run_config: str | None = None
+    test_timeout: float = 600.0
+    poll: float = 3.0
+    environ: dict = field(default_factory=lambda: dict(os.environ))
+    allow_no_model_smoke: bool = True
+    state_base: Path | None = None
+    feed_timeout: float = 30.0
+    automatic: bool = False
+    gate: object | None = None
+    memory_check: Callable | None = None
+
+    def say(self, phase: str, message: str, **extra) -> None:
+        self.emit({"event": "phase", "phase": phase, "message": message, **extra})
+
 def require_acquisition(what: str) -> None:
     acquisition.require(what, "`litor update` from a terminal")
+
+def downgrade_words(sequence, accepted, state_file: Path) -> str:
+    return (f"this update source is older than the one already accepted on this computer (its sequence is {sequence}, the accepted one is "
+            f"{accepted}; refusing a replayed feed). The newer one is remembered in {state_file.parent}. Use the newest release folder; "
+            f"if you really want this older one, delete {state_file} and run this again.")
+
+def open_feed(ctx: Context, state: State) -> feedmod.Feed:
+    require_acquisition("the update feed")
+    last = (state.data.get("feed") or {}).get("sequence")
+    ctx.say("feed", "Reading the signed update feed")
+    try:
+        loaded = feedmod.fetch(ctx.source, ctx.trusted, timeout=ctx.feed_timeout, last_sequence=last, channel=ctx.channel, now=ctx.now,
+                               automatic=ctx.automatic)
+    except feedmod.FeedDowngrade as exc:
+        raise feedmod.FeedDowngrade(downgrade_words(exc.sequence, exc.accepted, state.path)) from None
+    for line in loaded.skipped:
+        ctx.say("feed", line)
+    try:
+        from litor_ctl import feed_models
+        feed_models.remember(loaded, state.path.parent.parent)
+    except Exception:
+        pass
+    info = state.section("feed")
+    info.update({"sequence": loaded.sequence, "key_id": loaded.key_id, "source": ctx.source, "channel": loaded.channel,
+                 "checked_at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat()})
+    return loaded
 
 def _archive_size(archive: Path, fmt: str) -> int:
     if fmt == "zip":
@@ -270,6 +384,33 @@ def _free_space_check(root: Path, need: int, ctx: "Context | None" = None, sha25
     if free < real * SKEW_FREE_BYTES and ctx is not None:
         ctx.say("warn", f"Little free space on {drive}: {free // (1 << 20)} MiB free for about {real // (1 << 20)} MiB. "
                         "The update goes on and should fit; free up space if it stops.", component=component or "update")
+
+def _download(ctx: Context, state_name: str, url_ref: str, size: int, sha256: str, label: str, feed: feedmod.Feed) -> Path:
+    work = updates_dir(ctx.components) / "partial"
+    partial = work / f"{sha256[:16]}.part"
+    start = time.monotonic()
+    last = {"at": 0.0, "pct": -1}
+
+    def progress(done: int, total: int) -> None:
+        now = time.monotonic()
+        pct = int(done * 100 / total) if total else 0
+        if now - last["at"] >= 0.25 or pct != last["pct"] and pct in (0, 100):
+            last["at"], last["pct"] = now, pct
+            rate = done / max(now - start, 1e-6)
+            ctx.emit({"event": "progress", "phase": "download", "component": state_name, "label": label,
+                      "done": done, "total": total, "percent": pct, "bytes_per_second": int(rate)})
+
+    ctx.say("download", f"Downloading {label} ({megabytes(size)} MB)", component=state_name)
+    try:
+        what = label if label.lower().startswith("the ") else "the " + label
+        return transfer.download(feed.url(url_ref), partial, size=size, sha256=sha256, progress=progress, cancel=ctx.cancel, what=what,
+                                 say=lambda line: ctx.say("download", line, component=state_name))
+    except transfer.Cancelled:
+        raise UpdateError("the update was stopped; the partial download is kept and the next update resumes it", 130) from None
+    except transfer.ChecksumMismatch as exc:
+        raise UpdateError(str(exc), 5) from None
+    except transfer.TransferError as exc:
+        raise UpdateError(str(exc), 6) from None
 
 def folder_name(pkg: feedmod.EnginePackage) -> str:
     return f"{pkg.version}-{pkg.platform}-{pkg.backend}" + (f"-{pkg.variant}" if pkg.variant else "")
@@ -402,6 +543,18 @@ def _serving_or_empty(ctx: Context) -> list[dict]:
         return ctx.serving()
     except Exception:
         return []
+
+def check(ctx: Context) -> dict:
+    with update_lock(ctx.components):
+        state = State(ctx.components)
+        feed = open_feed(ctx, state)
+        report = {"feed": {"source": ctx.source, "sequence": feed.sequence, "channel": feed.channel, "key_id": feed.key_id,
+                           "generated_at": feed.generated_at, "trusted_by": "test key file" if signing.extra_keys_in_effect(ctx.environ) else "built-in keys"},
+                  "engine": decide_engine(feed, ctx, state), "control": decide_control(feed, ctx, state),
+                  "app": decide_app(feed, ctx), "serving": _serving_or_empty(ctx), "hardware": ctx.hardware}
+        state.data["last_check"] = _last_check(ctx, report)
+        state.save()
+        return report
 
 def _last_check(ctx: Context, report: dict, control_version: str | None = None) -> dict:
     return {
@@ -555,6 +708,48 @@ def _same_failure_again(ctx: "Context | None", component: ec.EngineComponent, re
         pass
     return isinstance(before, dict) and before.get("version") == now["version"] and before.get("reason") == now["reason"]
 
+def binary_smoke(component: ec.EngineComponent, timeout: float = 60, ctx: "Context | None" = None) -> dict:
+    var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+    env = dict(os.environ)
+    env[var] = os.pathsep.join(ec.package_lib_dirs(component.root)) + os.pathsep + env.get(var, "")
+    visible, devices = hip_test_cards(component, env)
+    if visible is not None:
+        env["HIP_VISIBLE_DEVICES"] = visible
+    command = [str(component.exe), "--version"]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout, env=env,
+                              cwd=str(component.root), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as exc:
+        _keep_text(ctx, component, f"$ {' '.join(command)}\n{type(exc).__name__}: {exc}\n")
+        raise TestStartFailed(component.version, f"the engine could not run ({type(exc).__name__}: {exc})") from None
+    if done.returncode != 0:
+        text = (done.stderr or "") + "\n" + (done.stdout or "")
+        options = re.findall(r"^\s+--[a-z0-9][a-z0-9-]*", text, re.MULTILINE)
+        if done.returncode == 2 and len(options) >= 5:
+
+            return {"mode": "binary-only", "detail": "no model is installed yet; this engine does not answer --version, but it loaded and listed its options "
+                                                     f"({len(options)} of them), so it runs", "output": ""}
+        kept = _keep_text(ctx, component, f"$ {' '.join(command)}\nexit code {done.returncode}\n--- stderr\n{done.stderr or ''}\n--- stdout\n{done.stdout or ''}\n")
+        library = missing_library(text)
+        tail = (done.stderr or done.stdout).strip().splitlines()[-1:] or ["no output"]
+        reason = f"--version exited {done.returncode}: {tail[0][:200]}"
+        if library and library not in reason:
+            reason += f" (error while loading shared libraries: {library}: cannot open shared object file)"
+        if devices:
+            reason += f"; cards the engine saw: {_cards_seen(devices, visible)}"
+        where = f" The engine's log from this test is in {kept}." if kept else ""
+        if library:
+            raise TestStartFailed(component.version, reason, busy=False, hint=library_hint(library, linux_family()) + where)
+        if _same_failure_again(ctx, component, reason):
+
+            hint = ("This is the same problem as last time, so trying again won't fix it. Please report it on GitHub"
+                    + (f" and attach this log: {kept}." if kept else "."))
+            raise TestStartFailed(component.version, reason, busy=False, hint=hint)
+        hint = f"Run `litor update --force` to try again; if it fails again, report it with the log: {kept}" if kept else None
+        raise TestStartFailed(component.version, reason, hint=hint)
+    return {"mode": "binary-only", "detail": "no model is installed yet, so the engine was run with --version only",
+            "output": done.stdout.strip()[:200]}
+
 def _log_tail(sandbox: Path, component: ec.EngineComponent) -> str:
     log = sandbox / "engine.log"
     try:
@@ -592,6 +787,32 @@ def _scrub(value, key: str = ""):
         return value[:8] + "...(rest removed)"
     return value
 
+def _keep_records(sandbox: Path, component: ec.EngineComponent, ctx: Context) -> None:
+    try:
+        target = updates_dir(ctx.components) / "logs" / f"test-start-{component.version}-failed"
+        shutil.rmtree(target, ignore_errors=True)
+        target.mkdir(parents=True)
+        wanted = [sandbox / "run.json", sandbox / "engine.log"]
+        wanted += sorted((sandbox / "runtime").glob("*.json")) + sorted((sandbox / "runtime").glob("*.log"))
+        for source in wanted:
+            try:
+                if not source.is_file():
+                    continue
+                data = source.read_bytes()[-_RECORD_LIMIT:]
+                if source.suffix == ".json":
+                    try:
+                        data = (json.dumps(_scrub(json.loads(data.decode("utf-8-sig"))), indent=1) + "\n").encode("utf-8")
+                    except ValueError:
+                        pass
+                (target / source.name).write_bytes(data)
+            except OSError:
+                continue
+        folders = sorted((d for d in target.parent.glob("test-start-*-failed") if d.is_dir()), key=lambda d: d.stat().st_mtime)
+        for old in folders[:-_RECORDS_KEPT]:
+            shutil.rmtree(old, ignore_errors=True)
+    except OSError:
+        pass
+
 def _warn_if_deep(ctx: Context, folder: Path, longest_inside: int) -> None:
     if getattr(ctx, "_deep_warned", False):
         return
@@ -599,6 +820,24 @@ def _warn_if_deep(ctx: Context, folder: Path, longest_inside: int) -> None:
     if words and not longpath.plain_long_paths_work(ctx.components):
         ctx._deep_warned = True
         ctx.say("warn", words, component="engine")
+
+def _test_progress(ctx: Context, component: ec.EngineComponent):
+    began = time.monotonic()
+    seen = {"phase": None, "at": 0.0}
+    words = {"loading": "is loading the model",
+             "verifying_generation": "has loaded the model; waiting for it to answer one token",
+             "ready_file_not_matched": "says it is ready; checking that it is the engine Litor started"}
+
+    def progress(status: dict) -> None:
+        phase = status.get("phase") if status.get("state") == "starting" else None
+        if phase not in words:
+            return
+        now = time.monotonic()
+        if phase != seen["phase"] or now - seen["at"] >= 30:
+            seen["phase"], seen["at"] = phase, now
+            ctx.say("test", f"Engine {component.version} {words[phase]} ({int(now - began)} s)", component="engine")
+
+    return progress
 
 def _test_start_failure(component: ec.EngineComponent, started: dict, ctx: Context, tail: str) -> TestStartFailed:
     error = started.get("error")
@@ -725,7 +964,108 @@ def low_memory(cfg: dict) -> tuple[float, float] | None:
         return None
     return free, need
 
+def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Context) -> dict:
+    source = Path(ctx.run_config) if ctx.run_config else discover_run_config(ctx.environ)
+    if source is None:
+        if not ctx.allow_no_model_smoke:
+            raise TestStartFailed(component.version, "no installed model to test with")
+        return binary_smoke(component, ctx=ctx)
+    from litor_ctl import profiles, runtime
+    sandbox = Path(tempfile.mkdtemp(prefix="t-", dir=stage_root))
+    try:
+        cfg = json.loads(source.read_text(encoding="utf-8-sig"))
+
+        from litor_ctl import control_paths
+        cfg = control_paths.repoint(cfg)
+
+        from litor_ctl import cfg_paths
+        cfg, _moved, _lost = cfg_paths.resolve_config(cfg)
+        cfg["exe"] = ec.REFERENCE_PREFIX + ec.COMPONENT_ID
+        cfg["backend"] = component.backend
+        cfg.pop("lib_dirs", None)
+        if isinstance(cfg.get("args"), list):
+            cfg["args"] = light_test_args(cfg["args"])
+        cfg["env"] = {**(cfg.get("env") if isinstance(cfg.get("env"), dict) else {}), **TEST_ENV}
+        short = (ctx.memory_check or low_memory)(cfg)
+        if short:
+
+            free, need = short
+            model = cfg.get("model_name") or source.stem
+            if component.version in (State(ctx.components).section("engine").get("failed_unproven") or {}):
+                raise TestStartFailed(component.version, f"it could not be tested with your model: only {free:.0f} GB of memory is free right now and {model} needs "
+                                                         f"about {need:.0f} GB, and the last time this engine was used without that test it could not start your model",
+                                      busy=True)
+            ctx.say("test", f"Only {free:.0f} GB of memory is free right now and {model} needs about {need:.0f} GB, so the new engine was checked without "
+                            "loading the model. It loads your model the next time it starts.", component="engine")
+            out = binary_smoke(component, ctx=ctx)
+            return {**out, "mode": LOW_MEMORY_MODE, "model": model, "free_gb": round(free, 1), "need_gb": round(need, 1),
+                    "detail": f"checked without the model: not enough free memory for a test load ({free:.0f} of {need:.0f} GB)"}
+        cfg["host"] = "127.0.0.1"
+        cfg["port"] = _free_port()
+        cfg["log"] = str(sandbox / "engine.log")
+        config_path = sandbox / "run.json"
+        config_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        env = {"LITOR_COMPONENTS_DIR": str(stage_root), "LITOR_PROFILE_DIR": str(sandbox / "profiles"),
+               "LITOR_RUNTIME_DIR": str(sandbox / "runtime"), "LITOR_NO_ACQUIRE": "1",
+               "LITOR_ENGINE_BACKEND": component.backend}
+        name = "updtest"
+        with _patched_environ(env):
+            os.environ.pop("LITOR_API_KEY", None)
+            profiles.create(name, str(config_path))
+            started = None
+            try:
+                started = runtime.start(name, wait=min(ctx.test_timeout, 600), shutdown_timeout=20,
+                                        on_status=_test_progress(ctx, component))
+                if started.get("ok") and started.get("state") == "ready" and started.get("generation_ready") is not True:
+
+                    ctx.say("test", f"Engine {component.version} is up; asking it for one token", component="engine")
+                    started = {**started, **runtime.verify(name, timeout=min(ctx.test_timeout, 600), load=True)}
+                if not started.get("ok") or started.get("state") != "ready" or started.get("generation_ready") is not True:
+                    _keep_log(sandbox, component, ctx)
+                    _keep_records(sandbox, component, ctx)
+                    raise _test_start_failure(component, started, ctx, _log_tail(sandbox, component))
+                _keep_log(sandbox, component, ctx)
+                return {"mode": "full", "model": cfg.get("model_name") or source.stem, "state": started["state"],
+                        "generation_ready": True, "detail": "started, answered a one-token probe, stopped"}
+            except TestStartFailed:
+                _keep_log(sandbox, component, ctx)
+                _keep_records(sandbox, component, ctx)
+                raise
+            except Exception as exc:
+                _keep_log(sandbox, component, ctx)
+                _keep_records(sandbox, component, ctx)
+                raise TestStartFailed(component.version, f"{type(exc).__name__}: {exc}") from None
+            finally:
+                try:
+                    runtime.stop(name, timeout=60)
+                except Exception:
+                    pass
+    finally:
+        shutil.rmtree(longpath.long_path(sandbox), ignore_errors=True)
+
 MOVE_PATIENCE_S = 40.0
+
+def _move_dir(source: Path, destination: Path, *, patience: float = MOVE_PATIENCE_S, sleep=time.sleep, clock=time.monotonic) -> None:
+    last = None
+    deadline = clock() + patience
+    attempt = 0
+    while True:
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as exc:
+            last = exc
+            if clock() >= deadline:
+                break
+            attempt += 1
+            sleep(min(0.4 * attempt, 3.0))
+    try:
+        shutil.copytree(longpath.long_path(source), longpath.long_path(destination))
+    except OSError as exc:
+        shutil.rmtree(longpath.long_path(destination), ignore_errors=True)
+        raise UpdateError(f"the new engine could not be moved into place ({longpath.describe_oserror(last)}); copying it did not work "
+                          f"either ({longpath.describe_oserror(exc)})", 6) from None
+    shutil.rmtree(longpath.long_path(source), ignore_errors=True)
 
 def prune_engines(root: Path, keep: set[str]) -> list[str]:
     removed = []
@@ -887,6 +1227,65 @@ def _archive_format(archive: Path) -> str:
             return fmt
     raise UpdateError("this is not a Litor engine package (it should be a .tar.gz or .zip file from the release page)", 5)
 
+def install_engine_file(ctx: Context, archive: Path) -> dict:
+    archive = Path(archive)
+    if not archive.is_file():
+        raise UpdateError(f"{archive} is not a file", 5)
+    fmt = _archive_format(archive)
+    state_root = ctx.components
+    with update_lock(state_root):
+        state = State(state_root)
+        stage_root = new_stage(state_root)
+        keep_stage = False
+        try:
+            try:
+                total = _archive_size(archive, fmt)
+            except (tarfile.TarError, zipfile.BadZipFile, OSError, EOFError) as exc:
+                raise UpdateError(f"this file cannot be read as a package ({type(exc).__name__}); download it again", 5) from None
+            _free_space_check(state_root, total * 2, ctx, "", "engine")
+            folder = stage_root / "engine" / "incoming"
+            longpath.long_path(folder.parent).mkdir(parents=True, exist_ok=True)
+            ctx.say("verify", "Unpacking the engine file", component="engine")
+            extract(archive, folder, fmt, total)
+            try:
+                component = ec.read_manifest(folder)
+            except ec.ComponentProblem as exc:
+                raise UpdateError(f"this file is not a Litor engine package: {exc}", 5) from None
+            ctx.say("verify", "Checking the package signature and every file", component="engine")
+            outer = ec._verifier
+            signing.install_component_verifier(ctx.trusted)
+            try:
+                ec.verify_signature(component, {**ctx.environ, ec.ENV_REQUIRE_SIGNED: "1"})
+                ec.verify(component, full=True)
+            except ec.ComponentProblem as exc:
+                raise UpdateError(f"this file did not pass the security check, so it was not used ({exc})", 5) from None
+            finally:
+                ec.register_signature_verifier(outer)
+            pkg = feedmod.EnginePackage(
+                version=component.version, platform=component.platform, backend=component.backend, variant=component.variant or "",
+                archs=tuple(component.archs), min_driver=dict(component.min_driver or {}), min_runtime=component.min_runtime,
+                build_id=component.build_id, url="", format=fmt, size=archive.stat().st_size, sha256=transfer.sha256_file(archive),
+                manifest_sha256=transfer.sha256_file(folder / ec.MANIFEST), installed_bytes=total)
+            why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
+            if why:
+                raise UpdateError("this file is not a Litor engine for this PC: " + "; ".join(why), 5)
+
+            final_stage = stage_root / "engine" / folder_name(pkg)
+            if final_stage != folder:
+                _move_dir(folder, final_stage)
+            staged = ec.read_manifest(final_stage)
+            before, _ = installed_engine(state_root, ctx.hardware)
+            if before is not None and feedmod.version_key(before.version) > feedmod.version_key(pkg.version) and not ctx.force:
+                return {"component": "engine", "status": "current", "changed": False, "installed_before": _engine_view(before),
+                        "note": f"Engine {before.version} is already installed and is newer than this file ({pkg.version}); nothing was changed."}
+            result = {"component": "engine", "status": "install" if before is None else "available",
+                      "installed_before": _engine_view(before), "changed": False, "source": "file"}
+            keep_stage = True
+            return _finish_engine_install(ctx, state, pkg, stage_root, staged, archive, result, delete_archive=False)
+        finally:
+            if not keep_stage:
+                shutil.rmtree(longpath.long_path(stage_root), ignore_errors=True)
+
 def switch_engine(ctx: Context, state: State, name: str, target: ec.EngineComponent, *, unpin_if_automatic: bool = False,
                   what: str = "engine") -> dict:
     section = state.section("engine")
@@ -983,6 +1382,29 @@ def mark_proven(root: Path | None = None, hardware: dict | None = None) -> bool:
         return True
     except Exception:
         return False
+
+def fall_back_from_unproven(root: Path | None = None, *, hardware: dict | None = None, emit: Callable[[dict], None] = lambda event: None,
+                            serving: Callable[[], list[dict]] = serving_now) -> dict | None:
+    root = Path(root) if root else ec.components_dir()
+    hardware = hardware if hardware is not None else detect_hardware()
+    u = unproven_in_use(root, hardware)
+    if u is None:
+        return None
+    ctx = Context(components=root, source="", trusted={}, hardware=hardware, emit=emit, serving=serving)
+    try:
+        out = rollback_engine(ctx)
+    except (UpdateError, Busy, OSError):
+        return None
+    with update_lock(root):
+        state = State(root)
+        section = state.section("engine")
+        section.pop("unproven", None)
+        section.setdefault("failed_unproven", {})[u["version"]] = (dt.datetime.now(dt.timezone.utc)).isoformat()
+        section["skipped"] = [v for v in section.get("skipped", []) if v != u["version"]]
+        state.history({"at": dt.datetime.now(dt.timezone.utc).isoformat(), "action": "fallback-engine", "from": u["version"], "to": out.get("to"),
+                       "ok": True, "detail": "the first start with an engine switched to without a test load failed"})
+        state.save()
+    return {"from": u["version"], "to": out.get("to"), "message": FALLBACK_NOTE.format(new=u["version"], old=out.get("to"))}
 
 def control_dir(root: Path) -> Path:
     return root / "control"
@@ -1122,6 +1544,36 @@ def decide_app(feed: feedmod.Feed, ctx: Context) -> dict:
         report["status"] = "available" if feedmod.app_version_key(feed.app.version) > feedmod.app_version_key(ctx.app_version) else "current"
     return report
 
+def update_app(ctx: Context, feed: feedmod.Feed) -> dict:
+    decision = decide_app(feed, ctx)
+    result = {"component": "app", "status": decision["status"], "changed": False, "installed_before": decision["installed"]}
+    if decision["status"] not in ("available", "unknown-installed"):
+        return result
+    entry = feed.app.for_platform(ctx.hardware["platform"])
+    key = app_public_key(ctx.environ)
+    if not key:
+        raise UpdateError("this build has no app update key (update_keys.json app_minisign_public); the app installer cannot be verified, so it was not downloaded", 5)
+    root = ctx.components
+    _free_space_check(root, entry["size"], ctx, entry["sha256"], "app")
+    archive = _download(ctx, "app", entry["url"], entry["size"], entry["sha256"], f"Litor app {feed.app.version}", feed)
+
+    def chunks():
+        with archive.open("rb") as stream:
+            yield from iter(lambda: stream.read(1 << 20), b"")
+    try:
+        signing.minisign_verify(key, entry["signature"], chunks())
+    except signing.SignatureError as exc:
+        archive.unlink(missing_ok=True)
+        raise UpdateError(f"the app installer failed its signature check: {exc}; it was deleted", 5) from None
+    target_dir = updates_dir(root) / "app"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    name = Path(transfer.resolve_ref(transfer.base_of(feed.source), entry["url"]).replace("\\", "/")).name or f"litor-app-{feed.app.version}"
+    target = target_dir / name
+    _atomic_mod.replace(archive, target)
+    result.update({"changed": True, "status": "downloaded", "installed_after": None, "version": feed.app.version, "path": str(target),
+                   "note": "Verified. Run the installer to finish; models and settings are kept."})
+    return result
+
 def _installed_before(name: str, ctx: Context):
     try:
         if name == "engine":
@@ -1167,3 +1619,32 @@ def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
     return [(shape_engine.component_id(shape), (lambda shape=shape: shape_engine.update_one(ctx, feed, shape, install_missing=False)))
             for shape in shape_engine.installed_shapes(ctx.components)]
 
+def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: bool = False) -> dict:
+    require_acquisition("the update")
+    results, failure = [], None
+    with update_lock(ctx.components):
+        state = State(ctx.components)
+        feed = open_feed(ctx, state)
+        state.save()
+        _model_check(ctx, feed, state, engine=engine, control=control)
+        steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine else []) + \
+                _shape_steps(ctx, feed, engine) + \
+                ([("control", lambda: update_control(ctx, feed, state))] if control else []) + \
+                ([("app", lambda: update_app(ctx, feed))] if app else [])
+        for name, step in steps:
+            try:
+                results.append(step())
+            except UpdateError as exc:
+                results.append({"component": name, "status": "failed", "changed": False, "error": str(exc), "exit_code": exc.exit_code,
+                                "installed_before": _installed_before(name, ctx)})
+                failure = failure or exc
+        if any(r.get("component") == "engine" and r.get("status") == "updated" for r in results):
+            state.data.get("last_check", {}).pop("engine", None)
+        try:
+            now_control = next((r.get("installed_after") for r in results if r.get("component") == "control" and r.get("status") == "updated"), None)
+            state.data["last_check"] = _last_check(ctx, {"engine": decide_engine(feed, ctx, state), "app": decide_app(feed, ctx)}, now_control)
+        except Exception:
+            pass
+        state.save()
+    return {"feed": {"source": ctx.source, "sequence": feed.sequence, "channel": feed.channel, "key_id": feed.key_id},
+            "results": results, "exit_code": failure.exit_code if failure else 0}

@@ -7,6 +7,7 @@ import re
 import shutil
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,9 +30,12 @@ VERIFIED_AUTHORS = {
     "prism-ml",
 }
 
+SUPPORTED_CHAT_ARCHS = {"inkling2", "inkling2_loop", "lfm2moe", "lfm2", "qwen35"}
 SUPPORTED_EMBED_ARCHS = {"mistral_contrastive"}
 INKLING_BAD_QUANTS = {"IQ3_S", "IQ1_M"}
 LFM2_BAD_QUANTS = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "NVFP4", "MXFP4"}
+QWEN35_OK_QUANTS = {"Q2_0", "Q4_0"}
+
 EXPAND_PARAMS = (
     "expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=lastModified"
     "&expand[]=tags&expand[]=gated&expand[]=pipeline_tag&expand[]=createdAt"
@@ -50,6 +54,22 @@ _cache: dict[str, tuple[float, object]] = {}
 CACHE_TTL_S = 120.0
 
 
+def _cache_get(key: str):
+    now = time.monotonic()
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and now - hit[0] < CACHE_TTL_S:
+            return hit[1]
+    return None
+
+
+def _cache_set(key: str, val) -> None:
+    with _cache_lock:
+        if len(_cache) > 128:
+            _cache.clear()
+        _cache[key] = (time.monotonic(), val)
+
+
 def _fetch_bytes(url: str, timeout: int = 18, max_bytes: int = 2 << 20) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json,text/plain,*/*"})
     with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as r:
@@ -58,6 +78,23 @@ def _fetch_bytes(url: str, timeout: int = 18, max_bytes: int = 2 << 20) -> bytes
 
 def _fetch_json(url: str, timeout: int = 18):
     return json.loads(_fetch_bytes(url, timeout=timeout).decode("utf-8", "replace"))
+
+
+def _infer_arch(repo_id: str, gguf: dict, tags: list[str]) -> str:
+    arch = str((gguf or {}).get("architecture") or "").strip().lower()
+    if arch:
+        return arch
+    low = repo_id.lower()
+    tset = {str(t).lower() for t in (tags or ())}
+    if "mistral-multimodal-embed" in low or "clipstral" in low or "mistral_contrastive" in tset:
+        return "mistral_contrastive"
+    if "inkling-2" in low or "inkling2" in low:
+        return "inkling2_loop"
+    if "ternary-bonsai" in low or "qwen35" in low or "qwen3.5" in low:
+        return "qwen35"
+    if "lfm2" in low:
+        return "lfm2moe" if ("moe" in low or "a" in low.split("lfm2")[-1][:6]) else "lfm2"
+    return ""
 
 
 def _arch_compat(arch: str) -> tuple[bool, str]:
@@ -125,6 +162,88 @@ def _resolve_repo_url(url: str, repo_id: str) -> str:
     return f"{HF_WEB}/{repo_id}/resolve/main/{urllib.parse.quote(clean, safe='/')}"
 
 
+def _clean_readme(md: str, repo_id: str = "") -> str:
+    s = md.lstrip("\ufeff").replace("\r\n", "\n").replace("\x00", "")
+    if s.startswith("---\n"):
+        m = re.match(r"^---\n[\s\S]*?\n---\n?", s)
+        if m:
+            s = s[m.end():]
+
+    code_blocks: list[str] = []
+
+    def stash_code(m: re.Match) -> str:
+        code_blocks.append(m.group(0))
+        return f"\x00CODE{len(code_blocks) - 1}\x00"
+
+    s = re.sub(r"```[\s\S]*?```", stash_code, s)
+    s = re.sub(r"<!--[\s\S]*?-->", "", s)
+
+    def attr(tag: str, name: str) -> str:
+        m = re.search(rf'\b{name}\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))', tag, flags=re.I)
+        return (m.group(1) or m.group(2) or m.group(3) or "").strip() if m else ""
+
+    def repl_anchor(m: re.Match) -> str:
+        href = _resolve_repo_url(m.group(1), repo_id)
+        inner = m.group(2)
+        if not href:
+            return ""
+        img_m = re.search(r"<img\b[^>]*>", inner, flags=re.I)
+        if img_m:
+            src = _resolve_repo_url(attr(img_m.group(0), "src"), repo_id)
+            alt = attr(img_m.group(0), "alt") or urllib.parse.urlsplit(href).hostname or "link"
+            alt = re.sub(r"[\[\]\r\n]+", " ", alt).strip()
+            if src:
+                return f"[![{alt}]({src})]({href}) "
+            return f"[{alt}]({href}) "
+        txt = re.sub(r"<[^>]+>", "", inner)
+        txt = re.sub(r"\s+", " ", txt).strip()
+        if not txt:
+            txt = urllib.parse.urlsplit(href).hostname or "link"
+        return f"[{txt}]({href})"
+
+    s = re.sub(r'<a\b[^>]*href\s*=\s*["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>', repl_anchor, s, flags=re.I)
+
+    def repl_img(m: re.Match) -> str:
+        tag = m.group(0)
+        src = _resolve_repo_url(attr(tag, "src"), repo_id)
+        if not src:
+            return ""
+        alt = re.sub(r"[\[\]\r\n]+", " ", attr(tag, "alt") or "image").strip()
+        return f"![{alt}]({src}) "
+
+    s = re.sub(r"<img\b[^>]*>", repl_img, s, flags=re.I)
+
+    def repl_md_img(m: re.Match) -> str:
+        alt = m.group(1)
+        src = _resolve_repo_url(m.group(2), repo_id)
+        return f"![{alt}]({src})" if src else ""
+
+    s = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", repl_md_img, s)
+
+    s = re.sub(r"<(?:em|i)\b[^>]*>([\s\S]*?)</(?:em|i)>", lambda m: f"*{re.sub(r'\\s+', ' ', m.group(1)).strip()}*", s, flags=re.I)
+    s = re.sub(r"<(?:strong|b)\b[^>]*>([\s\S]*?)</(?:strong|b)>", lambda m: f"**{re.sub(r'\\s+', ' ', m.group(1)).strip()}**", s, flags=re.I)
+    s = re.sub(r"<code\b[^>]*>([\s\S]*?)</code>", lambda m: f"`{m.group(1).strip()}`", s, flags=re.I)
+    s = re.sub(r"<h[1-3]\b[^>]*>([\s\S]*?)</h[1-3]>", lambda m: f"\n### {re.sub(r'\\s+', ' ', m.group(1)).strip()}\n", s, flags=re.I)
+    s = re.sub(r"<h[4-6]\b[^>]*>([\s\S]*?)</h[4-6]>", lambda m: f"\n#### {re.sub(r'\\s+', ' ', m.group(1)).strip()}\n", s, flags=re.I)
+    s = re.sub(r"<li\b[^>]*>([\s\S]*?)</li>", lambda m: f"\n- {re.sub(r'\\s+', ' ', m.group(1)).strip()}", s, flags=re.I)
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+    s = re.sub(r"<hr\s*/?>", "\n---\n", s, flags=re.I)
+    s = re.sub(r"</?(?:div|p|span|center|picture|source|figure|figcaption|section|article|header|footer|ul|ol|details|summary|sup|sub|small|font|video|iframe)\b[^>]*>", "\n", s, flags=re.I)
+
+    lines = [ln.strip() if ln.strip().startswith(("[![", "![", "|", "#", "- ", "* ")) else ln.rstrip() for ln in s.split("\n")]
+    merged: list[str] = []
+    for ln in lines:
+        if ln.startswith("[![") and merged and merged[-1].startswith("[!["):
+            merged[-1] = merged[-1].rstrip() + " " + ln
+        elif ln.startswith("![") and merged and merged[-1].startswith("!["):
+            merged[-1] = merged[-1].rstrip() + " " + ln
+        else:
+            merged.append(ln)
+    s = "\n".join(merged)
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    return re.sub(r"\x00CODE(\d+)\x00", lambda m: code_blocks[int(m.group(1))], s)
+
+
 def _summarize_repo(doc: dict, installed_lower: set[str]) -> dict:
     rid = str(doc.get("id") or doc.get("modelId") or "")
     author, _, name = rid.partition("/")
@@ -161,6 +280,120 @@ def _summarize_repo(doc: dict, installed_lower: set[str]) -> dict:
         "kind": kind,
         "installed": has_local,
         "url": f"{HF_WEB}/{rid}",
+    }
+
+
+def search_models(query: str = "", sort: str = "trendingScore", preset: str = "recommended",
+                  limit: int = 24, installed_files: set[str] | None = None) -> dict:
+    installed_lower = {f.lower() for f in (installed_files or set())}
+    sort_map = {
+        "trending": "trendingScore",
+        "trendingScore": "trendingScore",
+        "downloads": "downloads",
+        "likes": "likes",
+        "recent": "lastModified",
+        "lastModified": "lastModified",
+    }
+    hf_sort = sort_map.get(sort or "trending", "trendingScore")
+    limit = max(4, min(40, int(limit or 24)))
+    q = (query or "").strip()
+    preset = (preset or "recommended").strip().lower()
+
+    cache_key = f"search|{q}|{hf_sort}|{preset}|{limit}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        items = [_summarize_repo(d, installed_lower) for d in cached]
+        return {"query": q, "preset": preset, "sort": hf_sort, "models": items}
+
+    docs: list[dict] = []
+    seen: set[str] = set()
+
+    def pull(sq: str, lim: int, s_key: str) -> list[dict]:
+        params = f"filter=gguf&sort={urllib.parse.quote(s_key)}&direction=-1&limit={lim}&{EXPAND_PARAMS}"
+        if sq:
+            params = f"search={urllib.parse.quote(sq)}&" + params
+        return _fetch_json(f"{HF_API}/models?{params}")
+
+    if q:
+        docs = pull(q, limit, hf_sort)
+    elif preset == "recommended":
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [ex.submit(pull, sq, lim, hf_sort) for sq, lim in RECOMMENDED_QUERIES]
+            for f in futs:
+                try:
+                    for d in f.result():
+                        rid = str(d.get("id") or "")
+                        if rid and rid not in seen:
+                            seen.add(rid)
+                            docs.append(d)
+                except Exception:
+                    pass
+    elif preset == "inkling":
+        docs = pull("Inkling-2", limit, hf_sort)
+    elif preset == "qwen35":
+        docs = pull("Ternary-Bonsai", limit, hf_sort)
+    elif preset == "embed":
+        docs = pull("Mistral-Multimodal-Embed-1B", limit, hf_sort)
+    elif preset == "lfm2":
+        docs = pull("LFM2", limit, hf_sort)
+    else:
+        docs = pull("", limit, hf_sort)
+
+    _cache_set(cache_key, docs)
+    items = [_summarize_repo(d, installed_lower) for d in docs]
+    if not q and preset == "recommended":
+        items.sort(key=lambda x: (not x["compatible"], -(x["trending"] or 0.0), -x["downloads"]))
+    return {"query": q, "preset": preset, "sort": hf_sort, "models": items}
+
+
+def _classify_gguf_file(path: str, size: int, arch: str, repo_compat: bool, kind: str,
+                        installed_map: dict[str, str], repo_id: str) -> dict:
+    filename = path.rsplit("/", 1)[-1]
+    low = filename.lower()
+    quant = _quant_tag(filename)
+    role = "model"
+    compat = repo_compat
+    why = ""
+
+    if low.startswith("mmproj"):
+        role = "mmproj"
+        compat = arch in ("inkling2", "inkling2_loop")
+        why = "" if compat else "proyector de visión (solo modelos Inkling-2)"
+    elif low.startswith(("dspark", "dflash")):
+        role = "draft"
+        compat = False
+        why = "archivo auxiliar de draft (no es el modelo principal)"
+    elif SPLIT_RE.search(filename):
+        role = "split"
+        compat = False
+        why = "GGUF dividido en múltiples partes (LITOR lee archivos únicos)"
+    elif not repo_compat:
+        compat = False
+        why = f"arquitectura {arch or 'desconocida'} aún no soportada por litor-engine"
+    elif arch in ("inkling2", "inkling2_loop") and quant in INKLING_BAD_QUANTS:
+        compat = False
+        why = f"expertos en {quant} no soportados por litor-engine"
+    elif arch in ("lfm2moe", "lfm2") and quant in LFM2_BAD_QUANTS:
+        compat = False
+        why = f"cuantización {quant} no soportada en LFM2"
+    elif arch == "qwen35" and quant not in QWEN35_OK_QUANTS:
+        compat = False
+        why = f"cuantización {quant} no soportada en qwen35 (usá Q2_0 o Q4_0)"
+
+    local_id = installed_map.get(filename.lower())
+    url = f"{HF_WEB}/{repo_id}/resolve/main/{urllib.parse.quote(path, safe='/')}"
+    return {
+        "path": path,
+        "filename": filename,
+        "size": int(size or 0),
+        "quant": quant,
+        "role": role,
+        "kind": kind,
+        "compatible": compat,
+        "why": why,
+        "installed": local_id is not None,
+        "local_id": local_id,
+        "url": url,
     }
 
 
@@ -213,3 +446,134 @@ def model_detail(repo_id: str, installed_map: dict[str, str] | None = None) -> d
     return {**summary, "files": files, "readme": readme}
 
 
+class HubDownloader:
+
+    def __init__(self, models_dir: Path, data_dir: Path):
+        self.models_dir = Path(models_dir)
+        self.data_dir = Path(data_dir)
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict] = {}
+        self._cancels: dict[str, threading.Event] = {}
+
+    def start(self, repo: str, path: str, url: str, kind: str = "chat") -> dict:
+        repo = (repo or "").strip()
+        path = (path or "").strip().lstrip("/")
+        if not REPO_RE.fullmatch(repo):
+            raise ValueError("invalid Hugging Face repo id")
+        if not path or ".." in path or "\\" in path or not path.lower().endswith(".gguf"):
+            raise ValueError("invalid GGUF file path")
+        filename = path.rsplit("/", 1)[-1]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.gguf", filename, re.I):
+            raise ValueError("invalid GGUF filename")
+        resolved_models = self.models_dir.resolve()
+        resolved_dest = (self.models_dir / filename).resolve()
+        if not resolved_dest.is_relative_to(resolved_models):
+            raise ValueError("invalid GGUF destination")
+        expected_url = f"{HF_WEB}/{repo}/resolve/main/{urllib.parse.quote(path, safe='/')}"
+        if url and not str(url).startswith(f"{HF_WEB}/{repo}/resolve/"):
+            raise ValueError("download URL must match the Hugging Face repository")
+        dl_url = expected_url
+        job_id = filename
+        cancel_ev = threading.Event()
+
+        with self._lock:
+            cur = self._jobs.get(job_id)
+            if cur and cur.get("status") == "downloading":
+                return dict(cur)
+            job = {
+                "id": job_id,
+                "repo": repo,
+                "path": path,
+                "filename": filename,
+                "kind": kind,
+                "done": 0,
+                "total": 0,
+                "pct": 0.0,
+                "speed_mbs": 0.0,
+                "status": "downloading",
+                "error": "",
+                "started_at": time.time(),
+            }
+            self._jobs[job_id] = job
+            self._cancels[job_id] = cancel_ev
+
+        def worker():
+            dest = self.models_dir / filename
+            part = dest.with_name(dest.name + ".part")
+            try:
+                self.models_dir.mkdir(parents=True, exist_ok=True)
+                if kind == "embed":
+                    from server.clipstral import ensure_tokenizer_file
+                    ensure_tokenizer_file(None, self.data_dir / "clipstral")
+                have = part.stat().st_size if part.exists() else 0
+                headers = {"User-Agent": USER_AGENT}
+                if have:
+                    headers["Range"] = f"bytes={have}-"
+                req = urllib.request.Request(dl_url, headers=headers)
+                from server import websearch
+                with websearch.safe_public_urlopen(req, timeout=60) as r:
+                    if have and r.status != 206:
+                        have = 0
+                    total = have + int(r.headers.get("Content-Length", 0))
+                    free = shutil.disk_usage(self.models_dir).free
+                    if total > have and (total - have) > free:
+                        raise OSError(f"espacio insuficiente en disco ({(total - have) / (1 << 30):.1f} GB requeridos, {free / (1 << 30):.1f} GB libres)")
+                    with self._lock:
+                        self._jobs[job_id]["total"] = total
+                        self._jobs[job_id]["done"] = have
+                    t0 = time.monotonic()
+                    done = have
+                    with open(part, "ab" if have else "wb") as f:
+                        while True:
+                            if cancel_ev.is_set():
+                                with self._lock:
+                                    self._jobs[job_id]["status"] = "cancelled"
+                                    self._jobs[job_id]["speed_mbs"] = 0.0
+                                return
+                            chunk = r.read(2 << 20)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            done += len(chunk)
+                            dt = max(time.monotonic() - t0, 1e-3)
+                            with self._lock:
+                                self._jobs[job_id].update(
+                                    done=done,
+                                    total=total or done,
+                                    pct=round(100.0 * done / max(total, 1), 1),
+                                    speed_mbs=round((done - have) / dt / (1 << 20), 2),
+                                )
+                part.replace(dest)
+                with self._lock:
+                    self._jobs[job_id].update(status="done", pct=100.0, speed_mbs=0.0, error="")
+            except Exception as e:
+                with self._lock:
+                    if self._jobs[job_id]["status"] != "cancelled":
+                        self._jobs[job_id].update(status="error", speed_mbs=0.0, error=str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+        with self._lock:
+            return dict(self._jobs[job_id])
+
+    def cancel(self, job_id: str) -> dict:
+        with self._lock:
+            ev = self._cancels.get(job_id)
+            if ev is not None:
+                ev.set()
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ValueError("download job not found")
+            if job.get("status") == "downloading":
+                job["status"] = "cancelled"
+                job["speed_mbs"] = 0.0
+            return dict(job)
+
+    def status(self) -> dict:
+        try:
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            disk_free = shutil.disk_usage(self.models_dir).free
+        except OSError:
+            disk_free = 0
+        with self._lock:
+            jobs = sorted((dict(j) for j in self._jobs.values()), key=lambda x: -float(x.get("started_at") or 0))
+        return {"disk_free_bytes": disk_free, "models_dir": str(self.models_dir), "jobs": jobs[:12]}

@@ -99,6 +99,20 @@ def validate_overrides(overrides: object) -> dict:
             raise ProfileError(f"{key} must be true or false")
     return overrides
 
+def validate_profile(value: object, *, expected_name: str | None = None) -> dict:
+    if not isinstance(value, dict) or set(value) != {"schema_version", "id", "source_config", "overrides"}:
+        raise ProfileError("profile needs schema_version, id, source_config and overrides")
+    if type(value["schema_version"]) is not int or value["schema_version"] != 1:
+        raise ProfileError("unsupported profile schema version")
+    name = _name(value["id"] if isinstance(value["id"], str) else "")
+    if expected_name is not None and name != expected_name:
+        raise ProfileError("profile ID does not match its filename")
+    source = value["source_config"]
+    if not isinstance(source, str) or not Path(source).is_absolute():
+        raise ProfileError("source_config must be an absolute path")
+    validate_overrides(value["overrides"])
+    return value
+
 def read_run_config(path: Path) -> dict:
     try:
         cfg = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -210,6 +224,64 @@ def _atomic(path: Path, data: bytes) -> None:
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
+
+def create(name: str, source_config: str) -> tuple[dict, str]:
+    name = _name(name)
+    try:
+        source = Path(source_config).expanduser().resolve(strict=True)
+    except OSError as exc:
+        raise ProfileError(f"run config is unavailable ({type(exc).__name__})", 5) from None
+    read_run_config(source)
+    profile = {"schema_version": 1, "id": name, "source_config": str(source), "overrides": {}}
+    with _lock(name):
+        path = _path(name)
+        if path.exists() or path.is_symlink():
+            raise ProfileError(f"profile {name!r} already exists")
+        _atomic(path, _bytes(profile))
+    return load(name)
+
+def propose_source(name: str, source_config: str) -> tuple[dict, str]:
+    current, revision = load(name)
+    try:
+        source = Path(source_config).expanduser().resolve(strict=True)
+    except OSError as exc:
+        raise ProfileError(f"run config is unavailable ({type(exc).__name__})", 5) from None
+    if not stat.S_ISREG(source.lstat().st_mode):
+        raise ProfileError("run config must be a regular file", 5)
+    read_run_config(source)
+    proposed = {**current, "source_config": str(source)}
+    return validate_profile(proposed, expected_name=name), revision
+
+def save(name: str, proposed: dict, *, expected_revision: str,
+         expected_source_sha256: str | None = None) -> tuple[dict, str]:
+    name = _name(name)
+    validate_profile(proposed, expected_name=name)
+    read_run_config(Path(proposed["source_config"]))
+    with _lock(name):
+        current, revision = load(name)
+        if revision != expected_revision:
+            raise ProfileError("profile changed during edit; reload it before saving", 6)
+        if expected_source_sha256 is not None:
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256):
+                raise ProfileError("source digest must be a lowercase SHA-256")
+            try:
+                source = Path(proposed["source_config"]).read_bytes()
+            except OSError:
+                raise ProfileError("run config changed after review; retry", 6) from None
+            if len(source) > 1024 * 1024 or hashlib.sha256(source).hexdigest() != expected_source_sha256:
+                raise ProfileError("run config changed after review; retry", 6)
+        if current == proposed:
+            return current, revision
+        history = profile_dir() / ".history" / name
+        _private_mkdir(history, parents=True, exist_ok=True)
+        old = _path(name).read_bytes()
+        if _revision(old) != revision:
+            raise ProfileError("profile changed during edit; reload it before saving", 6)
+        old_path = history / f"{revision}.json"
+        if not old_path.exists():
+            _atomic(old_path, old)
+        _atomic(_path(name), _bytes(proposed))
+    return load(name)
 
 def set_values(name: str, assignments: list[str]) -> tuple[dict, str, str]:
     proposed, revision = propose_values(name, assignments)

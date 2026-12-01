@@ -103,6 +103,20 @@ def _emit_factory(a, lines: list):
             print(f"  {event['message']}", flush=True)
     return emit
 
+def _feed_source(a, root: Path) -> str:
+    from litor_ctl import updater
+    if a.feed:
+        return a.feed
+    if os.environ.get(ENV_FEED):
+        return os.environ[ENV_FEED]
+    remembered = (updater.State(root).data.get("feed") or {}).get("source")
+    if remembered == DEFAULT_FEED:
+        return default_feed()
+    return remembered if _may_be_remembered(remembered) else default_feed()
+
+def _may_be_remembered(source) -> bool:
+    return isinstance(source, str) and source.lower().startswith("https://")
+
 def _source_version() -> str | None:
     try:
         from litor_ctl import updater
@@ -226,6 +240,91 @@ def requested_hardware(backend: str, environ=None) -> dict:
     hardware["backend_source"] = "requested"
     return hardware
 
+def run(a) -> int:
+    from litor_ctl import acquisition, engine_component as ec, feed as feedmod, signing, updater
+    machine = a.output in ("json", "jsonl")
+
+    def fail(message: str, code: int) -> int:
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": code, "message": message}}))
+        else:
+            print(f"litor: {message}", file=sys.stderr)
+        return code
+
+    root = Path(a.components_dir) if a.components_dir else default_components_dir(ec)
+    try:
+        hardware = requested_hardware(a.backend) if a.backend else updater.detect_hardware()
+        lines: list = []
+        cancel = threading.Event()
+        ctx = updater.Context(components=root, source="", trusted={}, hardware=hardware, emit=_emit_factory(a, lines), cancel=cancel,
+                              force=getattr(a, "force", False), run_config=a.model_config, wait=a.wait or 0.0,
+                              app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION))
+        if getattr(a, "components_command", None) == "rollback":
+            ctx.serving = updater.serving_now
+            _maybe_wait(a, ctx, machine)
+            out = updater.rollback_engine(ctx)
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": True, **out}))
+            else:
+                forward = out["status"] == "rolled-forward"
+                print(f"Engine moved to the newer version: {out['from']} -> {out['to']}." if forward else
+                      f"Engine rolled back: {out['from']} -> {out['to']}.")
+                print("Saved tuning presets are marked for the short re-check; none were deleted." if out["presets_marked"] else
+                      "Saved tuning presets are unchanged.")
+                print("Run `litor update --force` to try the newer version again, or `litor components rollback` to return to it." if not forward else
+                      "Run `litor components rollback` again to go back to the older one.")
+            return 0
+        if getattr(a, "components_command", None) in ("engines", "use", "remove"):
+            return _engines_command(a, ctx, machine, fail)
+        if getattr(a, "components_command", None) == "add-build":
+            return _add_build_command(a, ctx, machine, root)
+        if getattr(a, "components_command", None) == "install-file":
+            ctx.trusted = signing.load_trusted_keys()
+            ctx.serving = updater.serving_now
+            _maybe_wait(a, ctx, machine)
+            out = updater.install_engine_file(ctx, Path(a.file))
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": True, **out}, ensure_ascii=False))
+            else:
+                print(out.get("note") or _line("Engine", out))
+            return 0
+        acquisition.require("the update", "`litor update` from a terminal")
+        trusted = signing.load_trusted_keys()
+        ctx.trusted = trusted
+        ctx.source = _feed_source(a, root)
+        if signing.extra_keys_in_effect() and not machine:
+            print(f"note: trusting the extra keys in {os.environ.get(signing.ENV_EXTRA_KEYS)} (a test setup)", file=sys.stderr)
+        if a.check:
+            report = updater.check(ctx)
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": True, **report}, ensure_ascii=False))
+            else:
+                _print_check(report)
+            return 0
+        if not machine:
+            print(f"Litor update ({ctx.source})")
+        from litor_ctl import engine_update
+        out = engine_update.update_with_models(ctx, _gate_for(a, ctx, machine), show=None if machine else _show_results,
+                                               engine=not a.no_engine, control=not a.no_control, app=a.app)
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": out["exit_code"] == 0, **out}, ensure_ascii=False))
+        elif out["exit_code"] == engine_update.EXIT_NOT_RESTARTED:
+            print("The update is done. A model that was stopped for it did not start again (see above); the new engine is in use.")
+        return out["exit_code"]
+    except updater.UpdateError as exc:
+        if exc.exit_code == 0:
+            print(str(exc))
+            return 0
+        return fail(str(exc), exc.exit_code)
+    except feedmod.FeedError as exc:
+        return fail(str(exc), exc.exit_code)
+    except signing.SignatureError as exc:
+        return fail(str(exc), 5)
+    except acquisition.AcquisitionRefused as exc:
+        return fail(f"{exc} (the update is the one explicit step that downloads; run it from a shell where LITOR_NO_ACQUIRE is not set)", 5)
+    except KeyboardInterrupt:
+        return fail("stopped; a partial download is kept and the next update resumes it", 130)
+
 def _show_results(out: dict) -> None:
     print(f"Feed sequence {out['feed']['sequence']}, signed by {out['feed']['key_id']}")
     for result in out["results"]:
@@ -273,6 +372,59 @@ def _add_build_command(a, ctx, machine: bool, root: Path) -> int:
     print("It is not signed by Litor: it runs because you chose it, and Litor never picks it by itself.")
     print("`litor components use newest` goes back to the released engines; `litor components remove "
           f"{added['folder']}` deletes it (after switching away from it).")
+    return 0
+
+def _engines_command(a, ctx, machine: bool, fail) -> int:
+    from litor_ctl import engine_library as lib, updater
+    ctx.serving = updater.serving_now
+    command = a.components_command
+    if command == "engines":
+        listing = lib.list_engines(ctx)
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": True, **listing}, ensure_ascii=False))
+            return 0
+        print(f"Engines on this computer ({_gb(listing['total_bytes'])} in total)")
+        for family in listing["families"]:
+            print(f"\n{family['title'] or family.get('shape') or family['family']}")
+            for e in family["engines"]:
+                tags = ["in use" if e["active"] else "", "newest" if e["newest"] else "", "local build, not signed" if e.get("local") else "",
+                        "" if e["fits"] else "not for this computer"]
+                print(f"  {e['version']:<12}{_gb(e['bytes']):>9}  {e['backend'] + ('-' + e['variant'] if e['variant'] else ''):<14}{', '.join(t for t in tags if t)}")
+                if e["why_not"] and not e["fits"]:
+                    print(f"      {e['why_not']}")
+        print("\n`litor components use <version>` switches, `litor components remove <version>` deletes. Nothing was changed.")
+        return 0
+    entry = lib.find_entry(lib.list_engines(ctx), a.engine, a.family)
+    if command == "use":
+        _maybe_wait(a, ctx, machine)
+        if not entry["fits"]:
+            raise updater.UpdateError(f"engine {entry['version']} cannot run on this computer: {entry['why_not']}", 5)
+        out = lib.use_engine(ctx, entry["family"], entry["folder"], entry.get("root"))
+        if machine:
+            print(json.dumps({"schema_version": 1, "ok": True, **out}, ensure_ascii=False))
+        elif out["status"] == "already" and not out.get("backend_saved"):
+            print(f"Engine {out['to']} is already in use. Nothing was changed.")
+        elif out["status"] == "already":
+            from litor_ctl import engine_component as ec
+            print(f"Engine {out['to']} is now in use. Models you start from now on run on it.")
+            print(f"The engine for {ec.MAKE_NAMES[out['backend_saved']]} cards is used, now and next time. "
+                  "`litor launch --backend auto` goes back to the PC's own choice.")
+        else:
+            print(f"Engine {out['to']} is now in use (was {out.get('from') or 'none'}). Models you start from now on run on it.")
+            if out.get("backend_saved"):
+                from litor_ctl import engine_component as ec
+                print(f"The engine for {ec.MAKE_NAMES[out['backend_saved']]} cards is used, now and next time. "
+                      "`litor launch --backend auto` goes back to the PC's own choice.")
+            print("Saved tuning presets are marked for the short re-check; none were deleted." if out.get("presets_marked") else
+                  "Saved tuning presets are unchanged.")
+            print("`litor update` makes the newest engine the one in use again." if not out.get("automatic") else
+                  "This is the newest engine, so it follows updates again.")
+        return 0
+    out = lib.delete_engine(ctx, entry["family"], entry["folder"], entry.get("root"))
+    if machine:
+        print(json.dumps({"schema_version": 1, "ok": True, **out}, ensure_ascii=False))
+    else:
+        print(f"Engine {out['version']} deleted ({_gb(out['freed_bytes'])} freed). Models and settings were not touched.")
     return 0
 
 def _maybe_wait(a, ctx, machine: bool) -> None:

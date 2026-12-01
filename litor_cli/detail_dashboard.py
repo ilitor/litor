@@ -471,6 +471,61 @@ def _hardware(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, in
                  _visual_pair(_panel(trends, "SENSOR HISTORY", palette["cyan"], color, low_h),
                               _panel(focus, "SELECTED DEVICE", palette["violet"], color, low_h), 1, 1))
 
+def _logs(snapshot: dict, *, heights: tuple[int, int, int], filter_text: str,
+          color: bool, palette: dict[str, str]) -> Group:
+    activity = snapshot.get("activity") or {}
+    events = activity_rows(snapshot, filter_text)
+    top_h, mid_h, low_h = heights
+    top_left = [_txt(f"{len(events)} VISIBLE EVENTS    "
+                     f"LAST SEQ {number(activity.get('last_seq'))}",
+                     palette["cyan"] if color else ""),
+                _txt("Recent request activity · redacted IDs and lifecycle", "dim"),
+                _txt("This is a recent telemetry ring, not durable server logs.", "dim")]
+    notice = activity_continuity_notice(snapshot)
+    top_right = [_txt("CONTINUITY  " + (notice or "No gap reported"),
+                      palette["amber"] if notice and color else ""),
+                 _txt(f"Server source {safe(snapshot.get('source'), 34)}"),
+                 _txt("/ filters by request ID, event, or outcome", "dim")]
+    timeline = [_txt("SEQ     TIME      REQUEST ID        EVENT / OUTCOME", "dim")]
+    if not activity.get("available"):
+        timeline.append(_txt("Request activity unavailable on this server", "dim"))
+    elif not events:
+        timeline.append(_txt("No transitions retained" if not filter_text else
+                             "No events match the filter", "dim"))
+    else:
+        for row in events[-max(1, mid_h - 4):]:
+            event = safe(row.get("event"), 16)
+            tint = (palette["red"] if event in ("cancelled", "error", "rejected") else
+                    palette["green"] if event in ("finished", "first_token") else
+                    palette["amber"] if event in ("queued", "reading") else palette["cyan"])
+            timeline.append(_txt(activity_label(row, 95), tint if color else ""))
+        if len(events) > mid_h - 4:
+            timeline.append(_txt(f"Newest {mid_h - 4} of {len(events)} events shown", "dim"))
+    by_request: dict[str, list[str]] = {}
+    for row in events:
+        ident = safe(row.get("request_id"), 12)
+        by_request.setdefault(ident, []).append(safe(row.get("event"), 12))
+    flow = [_txt("REQUEST ID      OBSERVED LIFECYCLE", "dim")]
+    for ident, states in list(by_request.items())[-max(1, low_h - 5):]:
+        flow.append(_txt(f"{ident:<14} {' → '.join(states[-5:])}", palette["cyan"] if color else ""))
+    if not by_request:
+        flow.append(_txt("No request lifecycle available", "dim"))
+    flow.append(_txt("Only events retained in the current ring appear here.", "dim"))
+    limits = [_txt("PRIVACY / RETENTION", palette["violet"] if color else ""),
+              _txt("Request IDs are bounded telemetry identifiers."),
+              _txt("Prompt bodies, output text and tool content are absent."),
+              _txt("The ring may roll over between polls."),
+              _txt("A sequence gap means events were missed."),
+              _txt(""),
+              _txt(f"Newest sequence {number(activity.get('last_seq'))}"),
+              _txt(f"Visible after filter {len(events)}"),
+              _txt("Use litor logs for a one-shot redacted snapshot.", "dim")]
+    return Group(_visual_pair(_panel(top_left, "LOGS / REQUEST ACTIVITY", palette["cyan"], color, top_h),
+                              _panel(top_right, "CONTINUITY / SOURCE", palette["amber"], color, top_h), 1, 1),
+                 _panel(timeline, "RECENT EVENT TIMELINE", palette["green"], color, mid_h),
+                 _visual_pair(_panel(flow, "REQUEST LIFECYCLES", palette["cyan"], color, low_h),
+                              _panel(limits, "WHAT THIS VIEW CONTAINS", palette["violet"], color, low_h), 1, 1))
+
 def render_detail_dashboard(snapshot: dict, view: str, *, width: int, height: int,
                             history: MonitorHistory, connection: str = "",
                             connection_state: str = "connected", frozen: bool = False,

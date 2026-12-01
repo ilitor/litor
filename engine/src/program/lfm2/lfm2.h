@@ -235,6 +235,74 @@ namespace lfm2
             m.output = m.tok_embd;
 
         m.layers.resize(hp.n_layer);
+        for (int l = 0; l < hp.n_layer; ++l)
+        {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            layer &lay = m.layers[l];
+            lay.n_head_kv = hp.n_head_kv[l];
+            lay.is_attn = lay.n_head_kv > 0;
+            lay.is_moe = hp.n_expert > 0 && l >= hp.n_dense_lead;
+            lay.attn_norm =
+                load_f32_dev(f, p + "attn_norm.weight", hp.n_embd, m.vram_bytes);
+            lay.ffn_norm =
+                load_f32_dev(f, p + "ffn_norm.weight", hp.n_embd, m.vram_bytes);
+
+            if (lay.is_attn)
+            {
+                const int qd = hp.n_head * hp.head_dim;
+                const int kvd = lay.n_head_kv * hp.head_dim;
+                lay.q_norm = load_f32_dev(f, p + "attn_q_norm.weight", hp.head_dim,
+                                          m.vram_bytes);
+                lay.k_norm = load_f32_dev(f, p + "attn_k_norm.weight", hp.head_dim,
+                                          m.vram_bytes);
+                lay.wq = load_mat_dev(f, p + "attn_q.weight", hp.n_embd, qd,
+                                      m.vram_bytes);
+                lay.wk = load_mat_dev(f, p + "attn_k.weight", hp.n_embd, kvd,
+                                      m.vram_bytes);
+                lay.wv = load_mat_dev(f, p + "attn_v.weight", hp.n_embd, kvd,
+                                      m.vram_bytes);
+                lay.wo = load_mat_dev(f, p + "attn_output.weight", qd, hp.n_embd,
+                                      m.vram_bytes);
+            }
+            else
+            {
+                lay.conv_w = load_f32_dev(f, p + "shortconv.conv.weight",
+                                          (size_t)hp.l_cache * hp.n_embd,
+                                          m.vram_bytes);
+                lay.in_proj = load_mat_dev(f, p + "shortconv.in_proj.weight",
+                                           hp.n_embd, 3 * hp.n_embd, m.vram_bytes);
+                lay.out_proj = load_mat_dev(f, p + "shortconv.out_proj.weight",
+                                            hp.n_embd, hp.n_embd, m.vram_bytes);
+            }
+
+            if (lay.is_moe)
+            {
+                lay.router_w = load_f32_dev(f, p + "ffn_gate_inp.weight",
+                                            (size_t)hp.n_embd * hp.n_expert,
+                                            m.vram_bytes);
+                if (f.find(p + "exp_probs_b.bias"))
+                    lay.router_b = load_f32_dev(f, p + "exp_probs_b.bias",
+                                                hp.n_expert, m.vram_bytes);
+                lay.gate_exps =
+                    load_exps_dev(f, p + "ffn_gate_exps.weight", hp.n_embd,
+                                  hp.n_ff_exp, hp.n_expert, m.vram_bytes);
+                lay.up_exps =
+                    load_exps_dev(f, p + "ffn_up_exps.weight", hp.n_embd,
+                                  hp.n_ff_exp, hp.n_expert, m.vram_bytes);
+                lay.down_exps =
+                    load_exps_dev(f, p + "ffn_down_exps.weight", hp.n_ff_exp,
+                                  hp.n_embd, hp.n_expert, m.vram_bytes);
+            }
+            else
+            {
+                lay.ffn_gate = load_mat_dev(f, p + "ffn_gate.weight", hp.n_embd,
+                                            hp.n_ff, m.vram_bytes);
+                lay.ffn_up = load_mat_dev(f, p + "ffn_up.weight", hp.n_embd,
+                                          hp.n_ff, m.vram_bytes);
+                lay.ffn_down = load_mat_dev(f, p + "ffn_down.weight", hp.n_ff,
+                                            hp.n_embd, m.vram_bytes);
+            }
+        }
         return m;
     }
 
@@ -419,6 +487,184 @@ namespace lfm2
         const size_t emb_row_b = ggml_row_bytes(m.tok_embd.type, n);
         lfm2_embed_rows(m.tok_embd.type, m.tok_embd.data, emb_row_b, s.tokens_dev,
                         n_tok, n, s.x, stream);
+
+        for (int l = 0; l < hp.n_layer; ++l)
+        {
+            const layer &lay = m.layers[l];
+            layer_state &ls = s.layers[l];
+
+            if (n_tok == 1)
+                ink_rms_norm_q8_1(s.x, lay.attn_norm, s.norm, s.xq, n, 1, hp.eps,
+                                  false, stream);
+            else
+                ink_rms_norm(s.x, lay.attn_norm, s.norm, n, n_tok, n, n, hp.eps,
+                             stream);
+
+            if (lay.is_attn)
+            {
+                const int qd = hp.n_head * hp.head_dim;
+                const int kvd = lay.n_head_kv * hp.head_dim;
+                float *q = s.bcx;
+                float *k = q + (size_t)n_tok * qd;
+                float *v = k + (size_t)n_tok * kvd;
+                const void *xq = n_tok == 1 ? s.xq : nullptr;
+                linear(lay.wq, s, s.norm, q, n_tok, stream, xq, false);
+                linear(lay.wk, s, s.norm, k, n_tok, stream, xq, n_tok >= 8);
+                linear(lay.wv, s, s.norm, v, n_tok, stream, xq, n_tok >= 8);
+                lfm2_qk_norm_rope_store(q, k, v, lay.q_norm, lay.k_norm, ls.k_cache,
+                                        ls.v_cache, s.pos_dev, hp.n_head,
+                                        lay.n_head_kv, hp.head_dim, hp.eps,
+                                        hp.rope_base, n_tok, stream);
+
+                lfm2_gqa_attn(q, ls.k_cache, ls.v_cache, s.pos_dev, s.norm,
+                              hp.n_head, lay.n_head_kv, hp.head_dim, n_tok, stream);
+                linear(lay.wo, s, s.norm, s.delta, n_tok, stream);
+            }
+            else
+            {
+                linear(lay.in_proj, s, s.norm, s.bcx, n_tok, stream,
+                       n_tok == 1 ? s.xq : nullptr);
+                lfm2_shortconv(s.bcx, lay.conv_w, ls.conv_state, s.pos_dev, s.norm,
+                               n, hp.l_cache, n_tok, stream);
+                linear(lay.out_proj, s, s.norm, s.delta, n_tok, stream);
+            }
+            lfm2_add(s.x, s.delta, (size_t)n_tok * n, stream);
+
+            if (n_tok == 1)
+                ink_rms_norm_q8_1(s.x, lay.ffn_norm, s.norm, s.xq, n, 1, hp.eps,
+                                  false, stream);
+            else
+                ink_rms_norm(s.x, lay.ffn_norm, s.norm, n, n_tok, n, n, hp.eps,
+                             stream);
+
+            if (!lay.is_moe)
+            {
+                const void *xq = n_tok == 1 ? s.xq : nullptr;
+                linear(lay.ffn_gate, s, s.norm, s.ffn_g, n_tok, stream, xq, false);
+                linear(lay.ffn_up, s, s.norm, s.ffn_u, n_tok, stream, xq,
+                       n_tok >= 8);
+                if (n_tok < 8)
+                {
+                    native_swiglu_quantize_q8_1(s.ffn_g, s.ffn_u, s.xq, hp.n_ff,
+                                                n_tok, stream);
+                    native_mmvq(lay.ffn_down.type, lay.ffn_down.data, s.xq, s.delta,
+                                hp.n_ff, n, n_tok, stream);
+                }
+                else
+                {
+                    lfm2_silu_mul(s.ffn_g, s.ffn_u, s.ffn_h,
+                                  (size_t)n_tok * hp.n_ff, stream);
+                    linear(lay.ffn_down, s, s.ffn_h, s.delta, n_tok, stream);
+                }
+                lfm2_add(s.x, s.delta, (size_t)n_tok * n, stream);
+            }
+            else
+            {
+                ink_gemv_f32(lay.router_w, s.norm, s.router_logits, n, hp.n_expert,
+                             n_tok, n, hp.n_expert, stream);
+                lfm2_moe_route(s.router_logits, lay.router_b, s.ids_dev,
+                               s.weights_dev, hp.n_expert, hp.n_used, n_tok,
+                               stream);
+                if (n_tok == 1)
+                {
+                    lfm2_moe_gate_up_swiglu(lay.gate_exps.type, lay.up_exps.type,
+                                            lay.gate_exps.data,
+                                            lay.gate_exps.exp_stride,
+                                            lay.up_exps.data,
+                                            lay.up_exps.exp_stride, s.xq, s.ids_dev,
+                                            s.ffn_h, n, hp.n_ff_exp, hp.n_used,
+                                            stream);
+                    native_quantize_q8_1(s.ffn_h, s.xq, hp.n_ff_exp, hp.n_used,
+                                         stream);
+                    lfm2_moe_down_add(lay.down_exps.type, lay.down_exps.data,
+                                      lay.down_exps.exp_stride, s.xq, s.ids_dev,
+                                      s.weights_dev, s.x, hp.n_ff_exp, n, hp.n_used,
+                                      stream);
+                }
+                else
+                {
+                    const size_t pairs = (size_t)n_tok * hp.n_used;
+                    cuda_ok(cudaMemcpyAsync(s.ids_host, s.ids_dev,
+                                            pairs * sizeof(i32),
+                                            cudaMemcpyDeviceToHost, stream),
+                            "moe ids");
+                    cuda_ok(cudaMemcpyAsync(s.weights_host, s.weights_dev,
+                                            pairs * sizeof(float),
+                                            cudaMemcpyDeviceToHost, stream),
+                            "moe w");
+                    cuda_ok(cudaStreamSynchronize(stream), "moe route sync");
+
+                    std::vector<std::vector<std::pair<i32, float>>> grp(
+                        hp.n_expert);
+                    for (int t = 0; t < n_tok; ++t)
+                        for (int k = 0; k < hp.n_used; ++k)
+                            grp[s.ids_host[t * hp.n_used + k]].push_back(
+                                {t, s.weights_host[t * hp.n_used + k]});
+
+                    std::vector<i32> tok_buf;
+                    std::vector<float> w_buf;
+                    tok_buf.reserve(n_tok);
+                    w_buf.reserve(n_tok);
+                    for (int e = 0; e < hp.n_expert; ++e)
+                    {
+                        const int cnt = (int)grp[e].size();
+                        if (!cnt)
+                            continue;
+                        tok_buf.clear();
+                        w_buf.clear();
+                        for (auto [t, wt] : grp[e])
+                        {
+                            tok_buf.push_back(t);
+                            w_buf.push_back(wt);
+                        }
+                        cuda_ok(cudaMemcpyAsync(s.gather_tok_dev, tok_buf.data(),
+                                                cnt * sizeof(i32),
+                                                cudaMemcpyHostToDevice, stream),
+                                "gather tok");
+                        cuda_ok(cudaMemcpyAsync(s.gather_w_dev, w_buf.data(),
+                                                cnt * sizeof(float),
+                                                cudaMemcpyHostToDevice, stream),
+                                "gather w");
+                        lfm2_gather_rows(s.norm, s.gather_tok_dev, s.gather_x, n,
+                                         cnt, stream);
+                        mat gm{static_cast<const u8 *>(lay.gate_exps.data) + (size_t)e * lay.gate_exps.exp_stride,
+                               lay.gate_exps.type, n, hp.n_ff_exp,
+                               lay.gate_exps.exp_stride};
+                        mat um{static_cast<const u8 *>(lay.up_exps.data) + (size_t)e * lay.up_exps.exp_stride,
+                               lay.up_exps.type, n, hp.n_ff_exp,
+                               lay.up_exps.exp_stride};
+                        mat dm{static_cast<const u8 *>(lay.down_exps.data) + (size_t)e * lay.down_exps.exp_stride,
+                               lay.down_exps.type, hp.n_ff_exp, n,
+                               lay.down_exps.exp_stride};
+                        if (cnt < 8)
+                        {
+                            native_quantize_q8_1(s.gather_x, s.xq, n, cnt, stream);
+                            native_mmvq(gm.type, gm.data, s.xq, s.ffn_g, n,
+                                        hp.n_ff_exp, cnt, stream);
+                            native_mmvq(um.type, um.data, s.xq, s.ffn_u, n,
+                                        hp.n_ff_exp, cnt, stream);
+                            native_swiglu_quantize_q8_1(s.ffn_g, s.ffn_u, s.xq,
+                                                        hp.n_ff_exp, cnt, stream);
+                            native_mmvq(dm.type, dm.data, s.xq, s.gather_y,
+                                        hp.n_ff_exp, n, cnt, stream);
+                        }
+                        else
+                        {
+                            linear(gm, s, s.gather_x, s.ffn_g, cnt, stream, nullptr,
+                                   false);
+                            linear(um, s, s.gather_x, s.ffn_u, cnt, stream, nullptr,
+                                   true);
+                            lfm2_silu_mul(s.ffn_g, s.ffn_u, s.ffn_h,
+                                          (size_t)cnt * hp.n_ff_exp, stream);
+                            linear(dm, s, s.ffn_h, s.gather_y, cnt, stream);
+                        }
+                        lfm2_scatter_weighted_add(s.gather_y, s.gather_tok_dev,
+                                                  s.gather_w_dev, s.x, n, cnt,
+                                                  stream);
+                    }
+                }
+            }
+        }
 
         if (want_logits)
         {
@@ -1013,6 +1259,20 @@ namespace lfm2
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         FILE *info_out = o.serve ? stderr : stdout;
+        std::fprintf(
+            info_out,
+            "loaded %s (%s): %d layers (%d attn, %d conv), %d of %d experts, "
+            "vocab %d, weights %.2f GB, state %.2f GB (ctx %d), %.1f s; %.0f MiB free\n",
+            o.model.c_str(), m.hp.arch.c_str(), m.hp.n_layer,
+            (int)std::count_if(m.layers.begin(), m.layers.end(),
+                               [](const layer &l)
+                               { return l.is_attn; }),
+            (int)std::count_if(m.layers.begin(), m.layers.end(),
+                               [](const layer &l)
+                               { return !l.is_attn; }),
+            m.hp.n_used, m.hp.n_expert, m.hp.n_vocab, m.vram_bytes / 1e9,
+            s.vram_bytes / 1e9, s.n_ctx, seconds(t0, steady::now()),
+            free_b / 1048576.0);
         std::fflush(info_out);
 
         engine e{m, s, stream};

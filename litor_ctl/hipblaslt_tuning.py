@@ -52,6 +52,27 @@ def tables_in(folder) -> dict[tuple[str, int], Path]:
             found[(m.group(1), int(m.group(2)))] = path
     return found
 
+def stage_tables(stage, archs, version: int | None, source) -> list[str]:
+    import shutil
+    stage, copied = Path(stage), []
+    if version is None:
+        return copied
+    have = tables_in(source)
+    for arch in archs:
+        path = have.get((arch, version))
+        if path is None:
+            continue
+        if not header_ok(path, arch, version):
+            raise SystemExit(f"{path}: the second line does not say '{HEADER} {arch} {version}'")
+        (stage / TABLE_DIR).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, stage / TABLE_DIR / path.name)
+        copied.append(path.name)
+    return copied
+
+def missing_report(archs, version: int | None, source) -> dict[str, list[int]]:
+    have = tables_in(source)
+    return {a: sorted(v for (arch, v) in have if arch == a) for a in archs if version is None or (a, version) not in have}
+
 def check_stage(stage, archs) -> list[str]:
     stage, problems = Path(stage), []
     version = package_version(stage)
@@ -98,6 +119,14 @@ def package_version(folder) -> int | None:
     except (OSError, ValueError, AttributeError):
         return None
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+def user_choice(environ=None, cfg: dict | None = None) -> str | None:
+    environ = os.environ if environ is None else environ
+    for source in (environ, (cfg or {}).get("env") or {}):
+        value = source.get(ENGINE_VAR)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 def resolve(folder, archs_present, *, environ=None, cfg: dict | None = None) -> Decision:
     folder = Path(folder)

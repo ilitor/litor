@@ -54,13 +54,16 @@ add_library(litor_kernels STATIC
   src/kernels/cuda/inkling_experts.cu
   src/kernels/cuda/lfm2_kernels.cu
   src/kernels/cuda/clipstral_kernels.cu
+  src/kernels/cuda/qwen35_kernels.cu)
 target_include_directories(litor_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
 target_link_libraries(litor_kernels PUBLIC litor_core)
 set_source_files_properties(
   src/kernels/cuda/native_mmvq.cu
   src/kernels/cuda/dense.cu
+  src/kernels/cuda/qwen35_kernels.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 
+add_executable(litor-engine src/program/inkling.cpp)
 if(MSVC)
   target_link_options(litor-engine PRIVATE "/PDBALTPATH:%_PDB%")
 endif()

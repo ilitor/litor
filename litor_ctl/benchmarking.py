@@ -6,6 +6,7 @@ import errno
 import os
 import re
 import stat
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -162,6 +163,45 @@ def cancel_requested(directory: Path) -> bool:
         raise ProfileError("benchmark cancellation marker is invalid", 5)
     return True
 
+def _settings(profile: str, params: dict) -> tuple[dict, dict, Endpoint, Endpoint, Path]:
+    suite, concurrency, repeat = params["suite"], params["concurrency"], params["repeat"]
+    timeout, condition = params["request_timeout"], params["condition"]
+    if suite not in bench.SUITES:
+        raise ProfileError("unknown serving benchmark suite")
+    maximum = 64 if suite == "parallel-overload-v1" else 16
+    if (type(concurrency) is not int or not 1 <= concurrency <= maximum or
+            type(repeat) is not int or not 1 <= repeat <= 5 or
+            type(timeout) not in (int, float) or not 1 <= timeout <= 600):
+        raise ProfileError("benchmark workload settings are outside supported bounds")
+    if condition is not None and (not isinstance(condition, str) or
+                                  not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", condition)):
+        raise ProfileError("benchmark condition must be a lowercase name up to 40 characters")
+    phase_count = sum(1 if kind in ("warmup", "recovery", "cancel_active",
+                                    "cancel_queued", "cancel_prefill") else repeat
+                      for kind in bench.SUITES[suite])
+    if phase_count * (timeout + 30) > 1700:
+        raise ProfileError("benchmark workload exceeds the Desktop job limit; reduce timeout or repeats")
+    path = Path(params["path"])
+    if path.exists() or path.is_symlink():
+        raise ProfileError("benchmark output directory already exists", 2)
+    if not path.parent.is_dir():
+        raise ProfileError("benchmark output parent directory does not exist", 2)
+    source, saved, revision, cfg = _source(profile)
+    if saved is None or revision is None:
+        raise ProfileError("Desktop benchmark requires a saved profile")
+    launch, _ = _launch_plan(profile)
+    host = launch["effective"]["host"]
+    host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    authority = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    url = f"http://{authority}:{launch['effective']['port']}"
+    key = os.environ.get("LITOR_API_KEY")
+    endpoint = Endpoint(url, key, timeout=10)
+    telemetry = Endpoint(url, os.environ.get("LITOR_TELEMETRY_KEY") or key, timeout=3)
+    identity = {"profile": profile, "revision": revision, "source_config": str(source),
+                "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "model_name": cfg.get("model_name"), "gpu": cfg.get("gpu")}
+    return launch, identity, endpoint, telemetry, path
+
 def plan(profile: str, params: dict) -> dict:
     launch, identity, endpoint, telemetry, path = _settings(profile, params)
     try:
@@ -248,6 +288,62 @@ def _report_matches_job(report: dict, intent: dict, profile: str) -> bool:
             identity.get("profile") == profile and
             identity.get("revision") == intent["if_profile_revision"] and
             identity.get("source_sha256") == intent["if_source_sha256"])
+
+def job_status(profile: str, job_id: str) -> dict:
+    record = _job_record(profile, job_id)
+    directory = Path(record["intent"]["path"])
+    path = directory / "results.json"
+    if directory.exists() or directory.is_symlink():
+        details = directory.lstat()
+        if not stat.S_ISDIR(details.st_mode) or (os.name == "posix" and
+                (posix_owner.owner_only_wrong(directory, details))):
+            raise ProfileError(posix_owner.owner_only_text("benchmark output directory must be owner-only", directory), 5)
+    activity = benchmark_activity(profile, directory)
+    try:
+        phase = bench.progress(directory)
+    except ProfileError:
+        phase = None
+    report = None
+    if phase is not None and phase["state"] in ("report_saved", "cancelled"):
+        candidate = bench.load(directory)
+        if _report_matches_job(candidate, record["intent"], profile):
+            report = candidate
+        else:
+            phase = None
+        if report is not None and record["state"] == "running":
+            try:
+                journal.finish(profile, job_id, "succeeded", _receipt_result(directory, report))
+            except ProfileError:
+                pass
+            record = _job_record(profile, job_id)
+    if report is not None:
+        state = "cancelled" if report.get("cancelled") else "completed"
+        result = {"ok": True, "path": str(path), "successful": report["successful"],
+                  "cancelled": report.get("cancelled", False), "run_id": report["run_id"],
+                  "instance_id": report["instance_id"], "suite": report["suite"]}
+    elif record["state"] == "succeeded" and isinstance(record.get("result"), dict):
+        saved = record["result"]
+        state = "cancelled" if saved.get("cancelled") else "completed"
+        result = {"ok": True, "path": str(path), "successful": saved.get("successful"),
+                  "cancelled": saved.get("cancelled"), "run_id": saved.get("run_id"),
+                  "instance_id": saved.get("instance_id"), "suite": record["intent"]["suite"]}
+    else:
+        result = None
+        state = ("failed" if record["state"] == "failed" else
+                 "running" if activity == "active" else "completion_unknown")
+        if (state == "completion_unknown" and record["state"] == "running" and phase is None and
+                time.time() - record["started_at"] < 10):
+            state = "launching"
+    return {"ok": True, "job": {"job_id": job_id, "state": state,
+            "started_at": round(record["started_at"] * 1000),
+            "finished_at": round(record["finished_at"] * 1000) if record["finished_at"] is not None else None,
+            "path": str(path), "result": result,
+            "error": ("Benchmark failed before a complete report was saved." if state == "failed" else
+                      "Benchmark completion needs inspection at the saved path."
+                      if state == "completion_unknown" else None),
+            "outcome": "report_recovered" if report is not None and record["state"] != "succeeded"
+                       else "owner_journal", "progress": phase,
+            "activity": activity, "cancel_requested": cancel_requested(directory) if directory.exists() else False}}
 
 def run(profile: str, params: dict) -> dict:
     job_id = params.get("job_id")

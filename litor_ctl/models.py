@@ -49,6 +49,13 @@ def resolve_install(override: str | None = None) -> tuple[Path, str]:
         return path.resolve(), "explicit"
     return discovery.find_install(here=ROOT)
 
+def all_installs(override: str | None = None) -> list[tuple[Path, str]]:
+    directory, source = resolve_install(override)
+    if source == "explicit":
+        return [(directory, source)]
+    found = [(p.path, p.source) for p in discovery.places(here=ROOT)]
+    return found or [(directory, source)]
+
 def install_dir(override: str | None = None) -> Path:
     return resolve_install(override)[0]
 
@@ -147,6 +154,33 @@ def _inspect_one(model_id: str, path: Path) -> tuple[dict, dict]:
         raise ProfileError("run config changed during inspection; retry", 6)
     return _summary(model_id, path, raw, cfg, report), report
 
+def list_installed(override: str | None = None) -> dict:
+    directory, source = resolve_install(override)
+    places = all_installs(override)
+    models = []
+    for place, place_source in places:
+        try:
+            entries = _paths(place) if place.is_dir() else []
+        except ProfileError as exc:
+            models.append({"id": place.name, "install_dir": str(place), "component_status": "invalid", "error": str(exc),
+                           "execution_compatibility": "unverified"})
+            continue
+        for model_id, path in entries:
+            if any(m.get("id") == model_id for m in models):
+                continue
+            try:
+                summary, _ = _inspect_one(model_id, path)
+            except ProfileError as exc:
+                summary = {"id": model_id, "source_config": str(path), "component_status": "invalid",
+                           "error": str(exc), "execution_compatibility": "unverified"}
+            summary["install_dir"] = str(place)
+            summary["install_dir_source"] = place_source
+            models.append(summary)
+    return {"scope": "local_run_configs", "install_dir": str(directory), "install_dir_source": source,
+            "install_dirs": [str(p) for p, _ in places],
+            "models": models,
+            "model_count": len(models), "discovery_limit": MAX_CONFIGS}
+
 def inspect(model_id: str, override: str | None = None) -> dict:
     if not isinstance(model_id, str) or not MODEL_ID.fullmatch(model_id):
         raise ProfileError("model ID must be a setup config name without a path")
@@ -223,6 +257,28 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
                 "expected_expert_types": sorted(expected), "expected_tensor_count": tensors,
                 "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
     return None
+
+def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -> dict | None:
+    from litor_ctl import gguf_preflight, q36_types
+    types: dict[str, int] = {}
+    try:
+        for item in shards:
+            types.update(gguf_preflight.tensor_types(item))
+    except ProfileError as exc:
+        issues.append(f"{shards[0].name}: {exc}")
+        return None
+    if q36_types.problems(types) or len(shards) != 1:
+        issues.append("unsupported_or_missing_architecture")
+        return None
+    model, published = q36_types.size_for(shards[0].name, types)
+    if not published:
+        notes.append(f"These files are not exactly a build Litor has tested; they have the layout of {q36_types.FAMILY} "
+                     f"{model}, so Litor uses them as that model. Check a few answers before you rely on them.")
+    from tools.gguf_reader import GGML_TYPES
+    experts = sorted({GGML_TYPES.get(t, str(t)) for n, t in types.items() if n.endswith("_exps.weight")})
+    return {"family": q36_types.FAMILY, "model": model, "basis": "qwen35moe_engine_types" if not published else "published_file_name",
+            "expected_expert_types": experts, "expected_tensor_count": len(types),
+            "setup_args_hint": ["--family", q36_types.FAMILY, "--model", model, "--gguf-dir", str(shards[0].parent)]}
 
 def known_set_by_header(first_shard: Any) -> str | None:
     try:
@@ -523,3 +579,166 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
         return None
     return None
 
+def plan_import(raw_path: str) -> dict:
+    path = Path(raw_path).expanduser()
+    if not path.is_absolute():
+        raise ProfileError("model import path must be absolute")
+    try:
+        details = path.stat()
+    except OSError:
+        raise ProfileError("model import path does not exist (or is a link to something that is gone)", 5) from None
+    from litor_ctl import retired
+    if retired.folder_reason(path):
+        raise ProfileError(retired.own_files(path), 5)
+    notes: list[str] = []
+    folder_holds: list[dict] = []
+    issues: list[str] = []
+    missing_shards: list[str] = []
+    if stat.S_ISDIR(details.st_mode):
+        shards, ignored_auxiliary, cut = _list_gguf(path)
+        if cut:
+            notes.append(f"This folder holds more than {MAX_LISTED} GGUF files; only the first {MAX_LISTED} were looked at.")
+        if not shards:
+            places = _folders_with_models(path)
+            if not places:
+                raise ProfileError("no GGUF files found at the model import path (or in the folders inside it)", 5)
+            scanned = [(place, *_list_gguf(place)[:2]) for place in places]
+            usable = [(place, files, readers, members) for place, files, readers in scanned
+                      for _key, members in sorted(_split_groups(files).items(), key=lambda kv: kv[0]) if _known(members)]
+            if len(usable) == 1:
+                place, shards, ignored_auxiliary, members = usable[0]
+                notes.append(f"The model files are in {place}.")
+            else:
+                place, shards, ignored_auxiliary = scanned[0]
+                if len(usable) > 1 or len(scanned) > 1:
+                    issues.append("multiple_model_groups")
+                    folder_holds = _holds([(p, _split_groups(f)) for p, f, _r in scanned])
+                else:
+                    notes.append(f"The model files are in {place}.")
+    elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".gguf"):
+        ignored_auxiliary = []
+        try:
+            ignored_auxiliary = [c.name for c in path.parent.iterdir()
+                                 if c.name.lower().startswith("mmproj") and c.name.lower().endswith(".gguf")][:8]
+        except OSError:
+            pass
+        if path.name.lower().startswith("mmproj"):
+            raise ProfileError("this is a picture reader (mmproj), not a model. Choose the model's own "
+                               ".gguf file; Litor finds the reader next to it", 5)
+        match = SHARD.fullmatch(path.name)
+        if match:
+            total = int(match.group(3))
+            if not 1 <= total <= MAX_IMPORT_SHARDS:
+                raise ProfileError("GGUF shard count must be in 1..128", 5)
+            shards = [path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf")
+                      for i in range(1, total + 1)]
+        else:
+            shards = [path]
+    else:
+        raise ProfileError("model import needs a GGUF file or directory", 5)
+    if not shards:
+        raise ProfileError("no GGUF files found at the model import path", 5)
+    shards.sort(key=lambda item: item.name)
+    groups = _split_groups(shards)
+    if len(groups) != 1 and "multiple_model_groups" not in issues:
+        known_sets = [key for key, members in groups.items() if _known(members)]
+        if len(known_sets) == 1:
+
+            keep = known_sets[0]
+            others = sorted(sorted(m, key=lambda x: x.name)[0].name for k, m in groups.items() if k != keep)
+            shards = sorted(groups[keep], key=lambda item: item.name)
+            notes.append("The folder also holds " + ", ".join(others[:6]) + (" and more" if len(others) > 6 else "") +
+                         f"; Litor uses {shards[0].name} and leaves the others alone.")
+            groups = {keep: shards}
+        else:
+            issues.append("multiple_model_groups")
+            folder_holds = _holds([(shards[0].parent, groups)])
+    if len(groups) == 1 and "multiple_model_groups" not in issues:
+        (_, total), members = next(iter(groups.items()))
+        found = {int(m.group(2)) for m in (SHARD.fullmatch(item.name) for item in members) if m} or {1}
+        if total > MAX_IMPORT_SHARDS or found != set(range(1, total + 1)):
+            issues.append("incomplete_or_invalid_shard_set")
+            sample = next((SHARD.fullmatch(item.name) for item in members if SHARD.fullmatch(item.name)), None)
+            if sample and total <= MAX_IMPORT_SHARDS:
+                missing_shards = [f"{sample.group(1)}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1) if i not in found]
+    files = []
+    for item in shards:
+        if missing_shards and not item.exists():
+            continue
+        try:
+            files.append(_gguf_header(item))
+        except ProfileError as exc:
+            issues.append(f"{item.name}: {exc}")
+    metadata = None
+    observed_experts: set[str] = set()
+    observed_tensor_count = 0
+    observed_payload = 0
+    if files and not issues:
+        for item in shards:
+            try:
+                inspected = inspect_metadata(item)
+            except ProfileError as exc:
+                issues.append(f"{item.name}: {exc}")
+                continue
+            if metadata is None:
+                metadata = inspected
+            observed_experts.update(inspected["expert_tensor_types"])
+            observed_tensor_count += inspected["tensor_count_scanned"]
+            observed_payload += int(inspected.get("payload_bytes_required") or 0)
+            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe"):
+                issues.append(f"{item.name}: unsupported_architecture")
+    q36_candidate = None
+    if metadata is not None:
+        if metadata["architecture"] == "qwen35moe" and not issues:
+            q36_candidate = _qwen36_candidate(shards, issues, notes)
+        elif metadata["architecture"] != "qwen4exp":
+            issues.append("unsupported_or_missing_architecture")
+        if metadata["tokenizer_model"] != "gpt2" or not metadata["tokenizer_tokens_present"] or \
+                not metadata["tokenizer_merges_present"]:
+            issues.append("unsupported_or_incomplete_tokenizer_metadata")
+    model_dir = shards[0].parent
+    projectors = [_assess_projector(model_dir / n) for n in sorted(ignored_auxiliary)[:8]]
+    messages = list(notes)
+    if folder_holds:
+        several = len({h.get("folder") for h in folder_holds}) > 1
+        names = [(f"{h['family']} {h['model']}" if h.get("model") else h["file"]) + (f" in {h['folder']}" if several else f" ({h['file']})")
+                 for h in folder_holds[:8]]
+        messages.append(f"The folder holds {len(folder_holds)} models: " + "; ".join(names) + (" and more" if len(folder_holds) > 8 else "") +
+                        ". Choose the folder of the one you want, or type the path of its .gguf file.")
+    if any(i.endswith("unsupported_architecture") or i == "unsupported_or_missing_architecture" for i in issues):
+        messages.append(UNSUPPORTED_MODEL_TYPE)
+    elif projectors:
+        messages.extend(p["plain"] for p in projectors)
+    candidate = q36_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] == "qwen35moe") else None)
+    if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
+        candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
+        if candidate is None:
+            candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
+            if candidate is not None:
+                messages.append(f"These files are not exactly a build Litor has tested; they have the layout of {candidate['family']} "
+                                f"{candidate['model']}, so Litor uses them as that model. Check a few answers before you rely on them.")
+    if "multiple_model_groups" in issues:
+        candidate = None
+    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set"} & set(issues):
+        issues.append("unrecognized_or_unsupported_model_variant")
+    elif candidate is not None and metadata is not None:
+        expected = set(candidate["expected_expert_types"])
+        if not observed_experts or observed_experts - expected:
+            issues.append("missing_or_unexpected_expert_quantization")
+    return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
+            "file_count": len(files), "total_bytes": sum(item["bytes"] for item in files),
+            "metadata": metadata, "candidate_selection": candidate,
+            "plain_issues": list(dict.fromkeys((missing_words(missing_shards) if (i == "incomplete_or_invalid_shard_set" and missing_shards) else plain_issue(i)) for i in issues)),
+            "observed_expert_types": sorted(observed_experts),
+            "observed_tensor_count": observed_tensor_count,
+            "ignored_auxiliary_files": sorted(ignored_auxiliary),
+            "projectors": projectors, "messages": messages, "already_set_up": _already_set_up(shards, candidate),
+            "reads_pictures": any(p["status"] in ("ok", "other_name") for p in projectors) and
+            not any(i.endswith("unsupported_architecture") for i in issues),
+            "folder_holds": folder_holds, "missing_shards": missing_shards,
+            "file_set_status": "plausible" if not issues else "invalid_or_incomplete",
+            "issues": issues, "adoption_status": "requires_architecture_quantization_tokenizer_and_engine_checks",
+            "execution_compatibility": "unverified", "would_write": False,
+            "notes": ["A known shard name is only a selection hint; it does not prove provenance or file integrity",
+                      "Tensor directory, model-pack, engine version and hardware checks remain before adoption",
+                      "No model is adopted or copied by this preview"]}

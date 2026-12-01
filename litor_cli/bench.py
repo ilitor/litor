@@ -16,6 +16,7 @@ import socket
 import stat
 import statistics
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -117,6 +118,42 @@ def _percentile(values: list[float], fraction: float) -> float | None:
     ordered = sorted(values)
     return round(ordered[max(0, math.ceil(len(ordered) * fraction) - 1)], 4)
 
+def _sample(snapshot: dict) -> dict:
+    work = snapshot.get("work") or {}
+    rates = snapshot.get("rates") or {}
+    return {"at": time.time(), "instance_id": (snapshot.get("instance") or {}).get("id"),
+            "active": work.get("active"), "queued": work.get("queued"),
+            "waiting": work.get("waiting"), "occupied_slots": work.get("occupied_slots"),
+            "slots_effective": work.get("slots_effective"), "groups": work.get("groups"),
+            "admission_reserved": work.get("admission_reserved"),
+            "admission_rejected": work.get("admission_rejected"),
+            "admission_limit": work.get("admission_limit"), "max_queue": work.get("max_queue"),
+            "queue_timeout_s": work.get("queue_timeout_s"), "queue_timeouts": work.get("queue_timeouts"),
+            "client_disconnect_cancels": work.get("client_disconnect_cancels"),
+            "answer_tok_s": rates.get("answer_tok_s"),
+            "devices": [{"index": d.get("index"), "mem_used": d.get("mem_used"),
+                         "mem_total": d.get("mem_total"), "util": d.get("util")}
+                        for d in snapshot.get("devices", [])[:16]]}
+
+def _environment(snapshot: dict) -> dict:
+    work = snapshot.get("work") or {}
+    model = snapshot.get("model") or {}
+    topology = snapshot.get("topology") or {}
+    devices = []
+    for row in snapshot.get("devices", [])[:16]:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name")
+        devices.append({"index": row.get("index"),
+                        "name": name[:120] if isinstance(name, str) and name.isprintable() else None,
+                        "mem_total": row.get("mem_total")})
+    return {"model_context": model.get("context"),
+            "slots_effective": work.get("slots_effective"), "groups": work.get("groups"),
+            "max_queue": work.get("max_queue"), "queue_timeout_s": work.get("queue_timeout_s"),
+            "selected_devices": (topology.get("selected_devices") or [])[:16],
+            "stages": (topology.get("stages") or [])[:16], "devices": devices,
+            "source": "server_telemetry; driver, engine binary and model artifact hashes not attested"}
+
 def _managed_match(profile_identity: dict, endpoint_root: str, snapshot: dict) -> dict:
     from litor_ctl import runtime
 
@@ -147,6 +184,461 @@ def _managed_match(profile_identity: dict, endpoint_root: str, snapshot: dict) -
         return {"matched": False, "reason": "endpoint_mismatch"}
     return {"matched": True, "reason": "managed_launch_checked", "instance_id": instance,
             "profile_revision": revision}
+
+def _event_result(event: dict, first_ns: int | None,
+                  completion_tokens: int | None) -> tuple[int | None, int | None, str | None]:
+    if "error" in event:
+        error = event["error"]
+        code = (error.get("code") or error.get("type")) if isinstance(error, dict) else "stream_error"
+        return first_ns, completion_tokens, str(code)[:80]
+    choices = event.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        delta = choices[0].get("delta")
+        if isinstance(delta, dict) and any(delta.get(key) for key in ("content", "reasoning_content", "tool_calls")):
+            first_ns = first_ns or time.monotonic_ns()
+    usage = event.get("usage")
+    if isinstance(usage, dict) and type(usage.get("completion_tokens")) is int:
+        completion_tokens = usage["completion_tokens"]
+    return first_ns, completion_tokens, None
+
+def _request(root: str, credential: str | None, prompt: str, max_tokens: int,
+             timeout: float, label: str, start_gate: threading.Event | None = None,
+             operator: OperatorCancellation | None = None) -> dict:
+    payload = {"messages": [{"role": "user", "content": prompt}],
+               "stream": True, "max_tokens": max_tokens, "temperature": 0}
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
+               "User-Agent": "Litor-Bench/0.1"}
+    if credential:
+        headers["Authorization"] = "Bearer " + credential
+    request = urllib.request.Request(root + "/v1/chat/completions",
+                                     data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    if start_gate is not None:
+        start_gate.wait()
+    start_ns = time.monotonic_ns()
+    first_ns = None
+    tokens = None
+    received = 0
+    done = False
+    status = None
+    error = None
+    try:
+        if operator is not None and operator.event.is_set():
+            raise InterruptedError("operator cancelled")
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+            with operator.track(response) if operator is not None else nullcontext():
+                status = response.status
+                if "text/event-stream" not in response.headers.get("Content-Type", ""):
+                    raise ValueError("response was not an event stream")
+                while True:
+                    line = response.readline(MAX_EVENT_BYTES + 1)
+                    if not line:
+                        break
+                    received += len(line)
+                    if len(line) > MAX_EVENT_BYTES or received > MAX_RESPONSE_BYTES:
+                        raise ValueError("stream exceeded the benchmark size limit")
+                    if not line.startswith(b"data: "):
+                        continue
+                    data = line[6:].strip()
+                    if data == b"[DONE]":
+                        done = True
+                        break
+                    event = json.loads(data)
+                    if not isinstance(event, dict):
+                        raise ValueError("stream event was not an object")
+                    first_ns, tokens, error = _event_result(event, first_ns, tokens)
+                    if error:
+                        break
+                if not done and not error:
+                    error = "stream_ended_without_done"
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        error = "authentication_failed" if status in (401, 403) else f"http_{status}"
+        if status == 429:
+            try:
+                raw = exc.read(4097)
+                if len(raw) <= 4096:
+                    body = json.loads(raw)
+                    code = (body.get("error") or {}).get("code")
+                    if code in ("admission_full", "queue_wait_timeout"):
+                        error = code
+            except (OSError, ValueError, AttributeError):
+                pass
+        exc.close()
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, http.client.HTTPException) as exc:
+        error = "connection_" + type(exc).__name__
+    except (UnicodeError, ValueError) as exc:
+        error = "invalid_stream_" + type(exc).__name__
+    if operator is not None and operator.event.is_set():
+        error = "operator_cancelled"
+        done = False
+    end_ns = time.monotonic_ns()
+    result = {"label": label, "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "prompt_characters": len(prompt), "max_tokens": max_tokens,
+            "status": status, "ok": status == 200 and done and error is None,
+            "error_code": error, "latency_s": round((end_ns - start_ns) / 1e9, 4),
+            "ttft_s": round((first_ns - start_ns) / 1e9, 4) if first_ns else None,
+            "completion_tokens": tokens}
+    if start_gate is not None:
+        result["_launch_ns"] = start_ns
+    return result
+
+def _cancellable_request(root: str, credential: str | None, prompt: str, timeout: float,
+                         first_content: bool, opened: threading.Event,
+                         ready_to_close: threading.Event, close_now: threading.Event,
+                         result: dict, operator: OperatorCancellation | None = None) -> None:
+    payload = {"messages": [{"role": "user", "content": prompt}],
+               "stream": True, "max_tokens": 512, "temperature": 0}
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
+               "User-Agent": "Litor-Bench/0.1"}
+    if credential:
+        headers["Authorization"] = "Bearer " + credential
+    request = urllib.request.Request(root + "/v1/chat/completions",
+                                     data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    started = time.monotonic_ns()
+    result.update({"label": "cancel_target", "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                   "prompt_characters": len(prompt), "max_tokens": 512, "status": None,
+                   "client_closed": False, "first_content_seen": False, "error_code": None})
+    try:
+        if operator is not None and operator.event.is_set():
+            raise InterruptedError("operator cancelled")
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+            with operator.track(response) if operator is not None else nullcontext():
+                result["status"] = response.status
+                opened.set()
+                if "text/event-stream" not in response.headers.get("Content-Type", ""):
+                    result["error_code"] = "not_event_stream"
+                    return
+                if first_content:
+                    received = 0
+                    while received <= MAX_RESPONSE_BYTES:
+                        line = response.readline(MAX_EVENT_BYTES + 1)
+                        if not line:
+                            result["error_code"] = "ended_before_cancel"
+                            return
+                        received += len(line)
+                        if len(line) > MAX_EVENT_BYTES:
+                            result["error_code"] = "stream_too_large"
+                            return
+                        if line.startswith(b"data: "):
+                            data = line[6:].strip()
+                            if data == b"[DONE]":
+                                result["error_code"] = "ended_before_cancel"
+                                return
+                            event = json.loads(data)
+                            first_ns, _, error = _event_result(event, None, None)
+                            if error:
+                                result["error_code"] = error
+                                return
+                            if first_ns is not None:
+                                result["first_content_seen"] = True
+                                break
+                    if not result["first_content_seen"]:
+                        result["error_code"] = "stream_too_large"
+                        return
+                ready_to_close.set()
+                if not close_now.wait(timeout):
+                    result["error_code"] = "client_close_signal_timeout"
+                    return
+                result["client_closed"] = True
+    except urllib.error.HTTPError as error:
+        result["status"] = error.code
+        result["error_code"] = "authentication_failed" if error.code in (401, 403) else f"http_{error.code}"
+        error.close()
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError,
+            http.client.HTTPException, UnicodeError, ValueError, TypeError, AttributeError) as error:
+        result["error_code"] = type(error).__name__[:80]
+    finally:
+        if operator is not None and operator.event.is_set():
+            result["error_code"] = "operator_cancelled"
+        opened.set()
+        ready_to_close.set()
+        result["latency_s"] = round((time.monotonic_ns() - started) / 1e9, 4)
+
+def _cancel_phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str,
+                  slots: int, timeout: float,
+                  operator: OperatorCancellation | None = None) -> dict:
+    samples: list[dict] = []
+    sample_errors = 0
+    samples_omitted = 0
+    peaks: dict[str, int | float] = {}
+    beginning = time.monotonic()
+
+    def capture() -> dict | None:
+        nonlocal sample_errors, samples_omitted
+        try:
+            snapshot = telemetry.snapshot()
+        except (ClientError, ValueError):
+            sample_errors += 1
+            return None
+        row = _sample(snapshot)
+        for key in ("active", "queued", "waiting", "occupied_slots", "groups"):
+            value = row.get(key)
+            if type(value) in (int, float):
+                peaks[key] = max(peaks.get(key, value), value)
+        if len(samples) < 120:
+            samples.append(row)
+        else:
+            samples_omitted += 1
+        return snapshot
+
+    def until(check, seconds: float) -> dict | None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if operator is not None and operator.event.is_set():
+                return None
+            snapshot = capture()
+            if snapshot is not None and check(snapshot):
+                return snapshot
+            time.sleep(0.05)
+        return None
+
+    def wait_signal(signal: threading.Event, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while not signal.is_set() and time.monotonic() < deadline:
+            if operator is not None and operator.event.is_set():
+                return
+            signal.wait(min(0.2, max(0, deadline - time.monotonic())))
+
+    before = capture()
+    if before is None:
+        raise ProfileError("cancellation benchmark could not read telemetry", 5)
+    work_before = before.get("work") or {}
+    before_ids = {row.get("id") for row in work_before.get("requests") or []}
+    base_cancel = work_before.get("client_disconnect_cancels")
+    base_timeout = work_before.get("queue_timeouts")
+    if type(base_cancel) is not int or type(base_timeout) is not int:
+        raise ProfileError("cancellation benchmark lost required telemetry counters", 5)
+    opened, ready_to_close, close_now = threading.Event(), threading.Event(), threading.Event()
+    target: dict = {}
+    companion_rows: list[dict] = []
+    seen_state = False
+    observed_cancel = False
+    settled = False
+    target_id = None
+    companion_ok = True
+    worker = None
+    companions = None
+    companions_needed = slots if kind == "cancel_queued" else 1 if kind == "cancel_prefill" else 0
+    prompt_read_seen = False
+    try:
+        if companions_needed:
+            companions = ThreadPoolExecutor(max_workers=companions_needed)
+            futures = [companions.submit(_request, endpoint.root, endpoint.credential,
+                                         CANCEL_PROMPT, 512, timeout, "companion", None, operator)
+                       for _ in range(companions_needed)]
+            running = until(lambda snap: sum(row.get("state") not in ("queued", "waiting")
+                                             for row in (snap.get("work") or {}).get("requests") or []
+                                             if row.get("id") not in before_ids) >= companions_needed,
+                            min(timeout, 20))
+            if running is None:
+                target["error_code"] = "companion_slots_not_active"
+            else:
+                before_ids = {row.get("id") for row in (running.get("work") or {}).get("requests") or []}
+        if "error_code" not in target:
+            worker = threading.Thread(target=_cancellable_request,
+                                      args=(endpoint.root, endpoint.credential,
+                                            SHORT_PROMPT if kind == "cancel_queued" else
+                                            LONG_PROMPT if kind == "cancel_prefill" else CANCEL_PROMPT,
+                                            timeout, kind == "cancel_active",
+                                            opened, ready_to_close, close_now, target, operator), daemon=True)
+            worker.start()
+            wait_signal(opened, min(timeout, 20))
+            wait_signal(ready_to_close, min(timeout, 20))
+            desired = ({"queued", "waiting"} if kind == "cancel_queued" else
+                       {"reading"} if kind == "cancel_prefill" else None)
+            found = until(lambda snap: any(row.get("id") not in before_ids and
+                                           (desired is None or row.get("state") in desired) and
+                                           (kind != "cancel_prefill" or
+                                            type(row.get("prompt_read")) is int and
+                                            type(row.get("prompt_tokens")) is int and
+                                            0 < row["prompt_read"] < row["prompt_tokens"])
+                                           for row in (snap.get("work") or {}).get("requests") or []),
+                          min(timeout, 5.0))
+            if found is not None:
+                row = next(row for row in (found.get("work") or {}).get("requests") or []
+                           if row.get("id") not in before_ids and
+                           (desired is None or row.get("state") in desired) and
+                           (kind != "cancel_prefill" or
+                            type(row.get("prompt_read")) is int and
+                            type(row.get("prompt_tokens")) is int and
+                            0 < row["prompt_read"] < row["prompt_tokens"]))
+                target_id = row["id"]
+                target["request_id"] = target_id
+                seen_state = True
+                if kind == "cancel_prefill":
+                    target["prompt_read_at_close"] = row["prompt_read"]
+                    target["prompt_tokens_at_close"] = row["prompt_tokens"]
+                    prompt_read_seen = True
+            close_now.set()
+            worker.join(timeout=min(timeout, 10))
+            observed = until(lambda snap: type((snap.get("work") or {}).get("client_disconnect_cancels")) is int
+                             and (snap["work"]["client_disconnect_cancels"] >= base_cancel + 1)
+                             and (target_id is None or all(row.get("id") != target_id
+                                                           for row in snap["work"].get("requests") or [])), 10.0)
+            observed_cancel = observed is not None
+        if companions is not None:
+            for future in as_completed(futures):
+                companion_rows.append(future.result())
+            companion_ok = all(row["ok"] for row in companion_rows)
+        settled = until(lambda snap: (snap.get("work") or {}).get("admission_reserved") == 0 and
+                        (snap.get("work") or {}).get("active") == 0 and
+                        (snap.get("work") or {}).get("occupied_slots") in (0, None), 10.0) is not None
+    finally:
+        close_now.set()
+        if worker is not None:
+            worker.join(timeout=1)
+        if companions is not None:
+            companions.shutdown(wait=True)
+    after = capture() or {}
+    work_after = after.get("work") or {}
+    cancel_delta = (work_after.get("client_disconnect_cancels") - base_cancel
+                    if type(work_after.get("client_disconnect_cancels")) is int and type(base_cancel) is int
+                    else None)
+    timeout_delta = (work_after.get("queue_timeouts") - base_timeout
+                     if type(work_after.get("queue_timeouts")) is int and type(base_timeout) is int else None)
+    passed = (seen_state and (kind != "cancel_prefill" or prompt_read_seen) and
+              target.get("client_closed") is True and observed_cancel and settled and
+              companion_ok and timeout_delta == 0 and target.get("error_code") is None and
+              (kind != "cancel_active" or target.get("first_content_seen")))
+    elapsed = time.monotonic() - beginning
+    return {"kind": kind, "requested": 1 + companions_needed,
+            "client_workers": 1 + companions_needed, "passed": passed,
+            "duration_s": round(elapsed, 4), "requests": [target, *companion_rows],
+            "telemetry_samples": samples, "telemetry_sample_errors": sample_errors,
+            "telemetry_samples_omitted": samples_omitted,
+            "summary": {"successful": sum(row["ok"] for row in companion_rows),
+                        "failed": 0 if passed else 1, "expected_overload": 0,
+                        "target_state_seen": seen_state, "client_closed": target.get("client_closed") is True,
+                        "prompt_read_seen": prompt_read_seen,
+                        "first_content_seen": target.get("first_content_seen") is True,
+                        "client_disconnect_delta": cancel_delta, "queue_timeouts_delta": timeout_delta,
+                        "companion_successful": sum(row["ok"] for row in companion_rows),
+                        "settled": settled,
+                        "p50_latency_s": _percentile([row["latency_s"] for row in companion_rows if row["ok"]], 0.5),
+                        "p95_latency_s": _percentile([row["latency_s"] for row in companion_rows if row["ok"]], 0.95),
+                        "p50_ttft_s": None, "p95_ttft_s": None, "output_tokens": None, "output_tok_s": None,
+                        "peak_active": peaks.get("active"), "peak_queued": peaks.get("queued"),
+                        "peak_waiting": peaks.get("waiting"),
+                        "peak_occupied_slots": peaks.get("occupied_slots"), "peak_groups": peaks.get("groups"),
+                        "peak_admission_rejected": None}}
+
+def _phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str, count: int,
+           concurrency: int, timeout: float,
+           operator: OperatorCancellation | None = None) -> dict:
+    samples = []
+    sample_errors = 0
+    samples_omitted = 0
+    sample_cap = min(MAX_SAMPLES_PER_PHASE, 120) if kind == "overload" else MAX_SAMPLES_PER_PHASE
+    peaks = {}
+    first_sample = None
+    last_sample = None
+    stop = threading.Event()
+
+    def record(snapshot):
+        nonlocal samples_omitted, first_sample, last_sample
+        sample = _sample(snapshot)
+        if first_sample is None:
+            first_sample = sample
+        last_sample = sample
+        for key in ("active", "queued", "waiting", "occupied_slots", "groups", "admission_rejected"):
+            value = sample.get(key)
+            if type(value) in (int, float):
+                peaks[key] = max(peaks.get(key, value), value)
+        if len(samples) < sample_cap:
+            samples.append(sample)
+        else:
+            samples_omitted += 1
+
+    def poll():
+        nonlocal sample_errors
+        while not stop.is_set() and (operator is None or not operator.event.is_set()):
+            try:
+                record(telemetry.snapshot())
+            except (ClientError, ValueError):
+                sample_errors += 1
+            stop.wait(0.15)
+
+    try:
+        record(telemetry.snapshot())
+    except (ClientError, ValueError):
+        sample_errors += 1
+    worker = threading.Thread(target=poll, daemon=True)
+    worker.start()
+    start = time.monotonic()
+    requests = []
+    try:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = []
+            start_gate = threading.Event() if kind == "overload" else None
+            try:
+                for index in range(count):
+                    long = kind in ("mixed", "overload") and index % 2 == 1
+                    prompt = LONG_PROMPT if long else SHORT_PROMPT
+                    limit = 256 if kind == "overload" else 96 if long else 32
+                    futures.append(pool.submit(_request, endpoint.root, endpoint.credential,
+                                               prompt, limit, timeout, "long" if long else "short",
+                                               start_gate, operator))
+            finally:
+                if start_gate is not None:
+                    start_gate.set()
+            for future in as_completed(futures):
+                requests.append(future.result())
+    finally:
+        stop.set()
+        worker.join(timeout=min(telemetry.timeout + 1, 31))
+    elapsed = time.monotonic() - start
+    try:
+        record(telemetry.snapshot())
+    except (ClientError, ValueError):
+        sample_errors += 1
+    launches = [row["_launch_ns"] for row in requests if "_launch_ns" in row]
+    if launches:
+        for row in requests:
+
+            row["launch_offset_s"] = round((row.pop("_launch_ns") / 1e9) - start, 4)
+    launch_spread = round((max(launches) - min(launches)) / 1e9, 4) if launches else None
+    latencies = [r["latency_s"] for r in requests if r["ok"]]
+    ttfts = [r["ttft_s"] for r in requests if r["ok"] and r["ttft_s"] is not None]
+    tokens = [r["completion_tokens"] for r in requests if r["ok"]]
+    token_count_complete = (bool(tokens) and all(type(value) is int for value in tokens) and
+                            (kind == "overload" or len(tokens) == len(requests)))
+    output_tokens = sum(tokens) if token_count_complete else None
+    rejected = sum(r["error_code"] == "admission_full" for r in requests)
+    timed_out_count = sum(r["error_code"] == "queue_wait_timeout" for r in requests)
+    expected_overload = rejected + timed_out_count
+    unexpected_failures = sum(not r["ok"] and r["error_code"] not in
+                              ("admission_full", "queue_wait_timeout") for r in requests)
+    passed = (sum(bool(r["ok"]) for r in requests) > 0 and expected_overload > 0 and
+              unexpected_failures == 0) if kind == "overload" else all(r["ok"] for r in requests)
+    def counter_delta(key):
+        if (first_sample is None or last_sample is None or
+                first_sample.get("instance_id") != last_sample.get("instance_id") or
+                type(first_sample.get(key)) is not int or type(last_sample.get(key)) is not int):
+            return None
+        return last_sample[key] - first_sample[key] if last_sample[key] >= first_sample[key] else None
+    return {"kind": kind, "requested": count, "client_workers": concurrency,
+            "passed": passed,
+            "duration_s": round(elapsed, 4), "requests": requests, "telemetry_samples": samples,
+            "telemetry_sample_errors": sample_errors, "telemetry_samples_omitted": samples_omitted,
+            "summary": {"successful": sum(bool(r["ok"]) for r in requests),
+                        "launch_spread_s": launch_spread,
+                        "failed": unexpected_failures if kind == "overload" else sum(not r["ok"] for r in requests),
+                        "expected_overload": expected_overload if kind == "overload" else 0,
+                        "admission_full": rejected if kind == "overload" else 0,
+                        "queue_wait_timeout": timed_out_count if kind == "overload" else 0,
+                        "admission_rejected_delta": counter_delta("admission_rejected"),
+                        "queue_timeouts_delta": counter_delta("queue_timeouts"),
+                        "p50_latency_s": _percentile(latencies, 0.5),
+                        "p95_latency_s": _percentile(latencies, 0.95),
+                        "p50_ttft_s": _percentile(ttfts, 0.5),
+                        "p95_ttft_s": _percentile(ttfts, 0.95),
+                        "output_tokens": output_tokens,
+                        "output_tok_s": round(output_tokens / elapsed, 3)
+                        if output_tokens is not None and elapsed > 0 else None,
+                        "peak_active": peaks.get("active"), "peak_queued": peaks.get("queued"),
+                        "peak_waiting": peaks.get("waiting"),
+                        "peak_occupied_slots": peaks.get("occupied_slots"), "peak_groups": peaks.get("groups"),
+                        "peak_admission_rejected": peaks.get("admission_rejected")}}
 
 def _write_new(path: Path, data: bytes) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -475,6 +967,82 @@ def _change(baseline: object, candidate: object) -> dict:
             "delta": round(new - old, 4) if old is not None and new is not None else None,
             "delta_percent": round(100 * (new / old - 1), 2)
             if old is not None and new is not None and old > 0 else None}
+
+def compare(baseline: dict, candidate: dict) -> dict:
+    if not baseline["successful"] or not candidate["successful"]:
+        raise ProfileError("benchmark comparison requires two successful runs", 5)
+    if baseline["run_id"] == candidate["run_id"]:
+        raise ProfileError("benchmark comparison needs two distinct runs", 2)
+    if (baseline["suite"] != candidate["suite"] or baseline["model_id"] != candidate["model_id"] or
+            not baseline["model_id"]):
+        raise ProfileError("benchmark suite and model ID must match", 5)
+    old_phases, new_phases = baseline["phases"], candidate["phases"]
+    if len(old_phases) != len(new_phases) or not old_phases:
+        raise ProfileError("benchmark phase counts differ", 5)
+    if any(_workload_signature(old) != _workload_signature(new)
+           for old, new in zip(old_phases, new_phases)):
+        raise ProfileError("benchmark request workload or concurrency differs", 5)
+
+    warnings = []
+    old_profile = baseline.get("profile_identity")
+    new_profile = candidate.get("profile_identity")
+    old_profile = old_profile if isinstance(old_profile, dict) else {}
+    new_profile = new_profile if isinstance(new_profile, dict) else {}
+    old_digest, new_digest = old_profile.get("source_sha256"), new_profile.get("source_sha256")
+    if old_digest and new_digest:
+        if old_digest != new_digest:
+            raise ProfileError("benchmark source config digests differ", 5)
+    else:
+        warnings.append("source config identity missing from one or both reports")
+    if (baseline.get("profile_running_match") != "managed_launch_checked" or
+            candidate.get("profile_running_match") != "managed_launch_checked"):
+        warnings.append("source config was not attested as the running server config")
+
+    old_env = baseline.get("environment")
+    new_env = candidate.get("environment")
+    old_env = old_env if isinstance(old_env, dict) else {}
+    new_env = new_env if isinstance(new_env, dict) else {}
+    for key in ("model_context", "slots_effective", "groups", "max_queue", "queue_timeout_s",
+                "selected_devices", "stages", "devices"):
+        old, new = old_env.get(key), new_env.get(key)
+        if old is None or new is None or old == [] or new == []:
+            warnings.append(f"{key} identity is unavailable in one or both reports")
+        elif old != new:
+            raise ProfileError(f"benchmark reported environment differs: {key}", 5)
+    warnings.append("driver, engine binary, model artifact and monitor attachment are not attested by these reports")
+
+    metric_keys = ("p95_ttft_s", "p95_latency_s", "output_tok_s", "admission_full",
+                   "queue_wait_timeout", "admission_rejected_delta", "queue_timeouts_delta",
+                   "client_disconnect_delta", "companion_successful", "launch_spread_s",
+                   "peak_waiting", "peak_queued")
+    phases = []
+    for index, (old, new) in enumerate(zip(old_phases, new_phases)):
+        phases.append({"index": index, "kind": old["kind"], "requested": old["requested"],
+                       "client_workers": old["client_workers"],
+                       "duration_s": _change(old.get("duration_s"), new.get("duration_s")),
+                       "metrics": {key: _change(old["summary"].get(key), new["summary"].get(key))
+                                   for key in metric_keys}})
+    primary_kind = next((kind for kind in ("mixed", "overload", "serial", "cancel_prefill",
+                                           "cancel_active", "cancel_queued", "recovery")
+                         if any(phase["kind"] == kind for phase in phases)), phases[0]["kind"])
+    primary = [phase for phase in phases if phase["kind"] == primary_kind]
+    if len(primary) < 3:
+        warnings.append("fewer than three measured primary phases; repeat the workload for qualification")
+    medians = {}
+    for key in ("p95_ttft_s", "p95_latency_s", "output_tok_s"):
+        old_values = [phase["metrics"][key]["baseline"] for phase in primary]
+        new_values = [phase["metrics"][key]["candidate"] for phase in primary]
+        medians[key] = _change(statistics.median(old_values) if all(x is not None for x in old_values) else None,
+                               statistics.median(new_values) if all(x is not None for x in new_values) else None)
+    return {"schema_version": 1, "kind": "litor.serving.benchmark_comparison",
+            "suite": baseline["suite"], "model_id": baseline["model_id"],
+            "baseline": {"run_id": baseline["run_id"], "condition": baseline.get("condition"),
+                         "profile_running_match": baseline.get("profile_running_match", "unverified")},
+            "candidate": {"run_id": candidate["run_id"], "condition": candidate.get("condition"),
+                          "profile_running_match": candidate.get("profile_running_match", "unverified")},
+            "workload_match": True, "qualification": "provisional",
+            "primary_kind": primary_kind, "primary_phases": len(primary),
+            "median_primary_metrics": medians, "phases": phases, "warnings": warnings}
 
 def format_comparison(value: dict) -> str:
     def pair(metric: dict) -> str:

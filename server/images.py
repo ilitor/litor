@@ -10,6 +10,7 @@ import secrets
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from litor_ctl.childenv import quiet_crash_env
@@ -64,11 +65,61 @@ def _int_field(req: dict, key: str, lo: int, hi: int, default):
         raise ImageRequestError(f"{key}: a whole number from {lo} to {hi}")
     return v
 
+def parse_request(req: dict, cfg: dict) -> dict:
+    prompt = req.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ImageRequestError("prompt: a non-empty string")
+    if len(prompt) > 16000:
+        raise ImageRequestError("prompt: at most 16000 characters")
+    if "\0" in prompt:
+        raise ImageRequestError("prompt: no NUL characters")
+    fmt = req.get("response_format") or "b64_json"
+    if fmt not in ("b64_json", "url"):
+        raise ImageRequestError("response_format: b64_json or url")
+    out_fmt = req.get("output_format")
+    if out_fmt not in (None, "png"):
+        raise ImageRequestError("output_format: only png")
+    background = req.get("background") or "auto"
+    if background not in BACKGROUNDS:
+        raise ImageRequestError("background: transparent, opaque or auto")
+    w, h = parse_size(req.get("size"), int(cfg.get("max_side") or 2048))
+    n = _int_field(req, "n", 1, int(cfg.get("max_n") or 4), 1)
+    steps = _int_field(req, "steps", 1, 100, int(cfg.get("steps") or TURBO_STEPS))
+    seed = _int_field(req, "seed", 0, 2**62, None)
+    if seed is None:
+        seed = random.SystemRandom().randrange(0, 2**31)
+    return {"prompt": prompt, "width": w, "height": h, "n": n, "steps": steps, "seed": seed, "response_format": fmt,
+            "background": background}
+
 def write_prompt(work: Path, prompt: str) -> Path:
     path = work / "prompt.txt"
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8", newline="") as f:
         f.write(prompt)
     return path
+
+def sd_cli_args(cfg: dict, job: dict, out_pattern: str, prompt_file: str) -> list[str]:
+    cmd = [str(cfg["exe"]),
+           "--diffusion-model", str(cfg["diffusion_model"]), "--vae", str(cfg["vae"]), "--llm", str(cfg["llm"]),
+           "--prompt-file", prompt_file,
+           "--steps", str(job["steps"]), "--cfg-scale", "1.0", "--sampling-method", "euler",
+           "-W", str(job["width"]), "-H", str(job["height"])]
+    if job["steps"] == TURBO_STEPS:
+        cmd += ["--sigmas", str(cfg.get("sigmas") or TURBO_SIGMAS)]
+    cmd += ["-s", str(job["seed"])]
+    if job["n"] > 1:
+        cmd += ["-b", str(job["n"])]
+    cmd += ["-o", out_pattern]
+    cmd += [str(a) for a in (cfg.get("args") or [])]
+    model_args = []
+    if cfg.get("native") is True:
+        model_args.append("qwen_image_2_1_native=1")
+    if cfg.get("noise") == "litor":
+        model_args.append("litor_noise=1")
+    if cfg.get("vae_decoder") == "litor":
+        model_args.append("litor_vae=1")
+    if model_args:
+        cmd += ["--model-args", ",".join(model_args)]
+    return cmd
 
 def image_env(cfg: dict, base: dict | None = None) -> dict:
     env = quiet_crash_env(dict(os.environ if base is None else base))
@@ -222,6 +273,203 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
     work = (2 << 30) + int(4 * (1 << 30) * width * height / (1024 * 1024))
     return (files + work) >> 20
 
+class ImageGen:
+
+    def __init__(self, cfg: dict, log=None):
+        self.cfg = dict(cfg)
+        policy = self.cfg.get("gpu_policy") or "auto"
+        if policy not in POLICIES:
+            raise ValueError(f'images "gpu_policy" must be one of {", ".join(POLICIES)}, not {policy!r}')
+        reload = self.cfg.get("reload") or "lazy"
+        if reload not in ("lazy", "eager"):
+            raise ValueError(f'images "reload" must be lazy or eager, not {reload!r}')
+        for k in ("exe", "diffusion_model", "vae", "llm"):
+            if not isinstance(self.cfg.get(k), str) or not self.cfg[k]:
+                raise ValueError(f'the config\'s "images" section needs "{k}" (run setup with --images again)')
+        if self.cfg.get("noise", "sdcpp") not in NOISES:
+            raise ValueError(f'images "noise" must be one of {", ".join(NOISES)}, not {self.cfg["noise"]!r}')
+        if self.cfg.get("vae_decoder", "sdcpp") not in VAE_DECODERS:
+            raise ValueError(f'images "vae_decoder" must be one of {", ".join(VAE_DECODERS)}, '
+                             f'not {self.cfg["vae_decoder"]!r}')
+        self.policy, self.reload = policy, reload
+        self.model = self.cfg.get("model_name") or MODEL_NAME
+        self.log = log
+        out = self.cfg.get("out_dir")
+        self.dir = Path(out) if out else Path(tempfile.mkdtemp(prefix="litor-images-"))
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.keep_files = int(self.cfg.get("keep_files") or 64)
+        self.lock = threading.Lock()
+        self.totals = {"images": 0, "jobs": 0, "seconds": 0.0, "failed": 0}
+        self.last = None
+        self.progress = None
+
+    def missing(self) -> list[str]:
+        return [self.cfg[k] for k in ("exe", "diffusion_model", "vae", "llm") if not Path(self.cfg[k]).exists()]
+
+    def noise_problem(self) -> str | None:
+        if self.cfg.get("noise") != "litor":
+            return None
+        try:
+            meta = json.loads(Path(self.cfg["exe"]).with_name("BUILD.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return NOISE_MISSING
+        return None if isinstance(meta, dict) and meta.get("noise") else NOISE_MISSING
+
+    def vae_problem(self) -> str | None:
+        if self.cfg.get("vae_decoder") != "litor":
+            return None
+        if self.cfg.get("backend") not in VAE_DECODER_BACKENDS:
+            return VAE_BACKEND.format(backend=self.cfg.get("backend") or "another backend")
+        try:
+            meta = json.loads(Path(self.cfg["exe"]).with_name("BUILD.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return VAE_MISSING
+        return None if isinstance(meta, dict) and meta.get("vae_decoder") else VAE_MISSING
+
+    def _say(self, text: str) -> None:
+        print(f"[litor] {text}", flush=True)
+        if self.log is not None:
+            try:
+                self.log.write(f"[images] {text}\n")
+                self.log.flush()
+            except (OSError, ValueError):
+                pass
+
+    def _prune(self) -> None:
+        files = sorted((p for p in self.dir.glob("*.png") if FILE_NAME.match(p.name)), key=lambda p: p.stat().st_mtime)
+        for p in files[:max(0, len(files) - self.keep_files)]:
+            with contextlib.suppress(OSError):
+                p.unlink()
+
+    def file(self, name: str) -> Path | None:
+        if not FILE_NAME.match(name or ""):
+            return None
+        p = self.dir / name
+        return p if p.is_file() else None
+
+    def run(self, job: dict, cancel: threading.Event | None = None) -> tuple[list[bytes], dict]:
+        problem = self.noise_problem() or self.vae_problem()
+        if problem:
+            self.totals["failed"] += 1
+            raise ImageJobFailed(problem)
+        work = Path(tempfile.mkdtemp(prefix="job-", dir=self.dir))
+        pattern = str(work / "img_%d.png")
+        try:
+            cmd = sd_cli_args(self.cfg, job, pattern, str(write_prompt(work, job["prompt"])))
+        except BaseException:
+            for p in work.iterdir():
+                with contextlib.suppress(OSError):
+                    p.unlink()
+            with contextlib.suppress(OSError):
+                work.rmdir()
+            raise
+        timeout = float(self.cfg.get("timeout_s") or 3600)
+        logf = work / "sd-cli.log"
+        t0 = time.monotonic()
+        self.progress = (0, job["steps"])
+        with self.lock:
+            with open(logf, "w", encoding="utf-8", errors="replace") as lf:
+                try:
+                    from server import lifeline
+                    proc = lifeline.popen(cmd, "image", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                          stdin=subprocess.DEVNULL, env=image_env(self.cfg),
+                                          cwd=str(work), text=True, errors="replace", bufsize=1)
+                except OSError as e:
+                    raise ImageJobFailed(f"sd-cli did not start ({cmd[0]}): {e}") from e
+                why = None
+
+                def pump():
+                    for line in proc.stdout:
+                        lf.write(line)
+                        m = STEP_LINE.search(line)
+                        if m:
+                            self.progress = (int(m.group(1)), int(m.group(2)))
+                reader = threading.Thread(target=pump, daemon=True)
+                reader.start()
+                while proc.poll() is None:
+                    if cancel is not None and cancel.is_set():
+                        why = "cancelled (the client left)"
+                    elif time.monotonic() - t0 > timeout:
+                        why = f"it ran past timeout_s ({timeout:g} s)"
+                    if why:
+                        proc.kill()
+                        break
+                    time.sleep(0.2)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=30)
+                reader.join(timeout=10)
+        secs = time.monotonic() - t0
+        self.progress = None
+        log = logf.read_text(encoding="utf-8", errors="replace")
+        outs = [work / f"img_{i}.png" for i in range(job["n"])]
+        try:
+            if why or proc.returncode != 0 or not all(p.is_file() for p in outs):
+                self.totals["failed"] += 1
+                tail = "\n".join(log.strip().splitlines()[-12:])
+                what = why or (f"sd-cli exited with code {proc.returncode}" if proc.returncode
+                               else "sd-cli wrote no image")
+                self._say(f"image job failed: {what}\n{tail}")
+                raise ImageJobFailed(f"{what}; the end of its log:\n{tail}")
+            images = [p.read_bytes() for p in outs]
+        finally:
+            for p in work.iterdir():
+                with contextlib.suppress(OSError):
+                    p.unlink()
+            with contextlib.suppress(OSError):
+                work.rmdir()
+        figures = {"seconds": round(secs, 2), "steps": job["steps"], "n": job["n"],
+                   "size": f"{job['width']}x{job['height']}", "seed": job["seed"],
+                   "backend": self.cfg.get("backend"), "quant": self.cfg.get("quant")}
+        figures.update(log_figures(log))
+        if job.get("background", "auto") != "transparent":
+            t1 = time.monotonic()
+            flat = [self._flatten(png) for png in images]
+            images = [png for png, _ in flat]
+            job["alpha_kept"] = any(kept for _, kept in flat)
+            figures["flatten_s"] = round(time.monotonic() - t1, 3)
+        self.totals["jobs"] += 1
+        self.totals["images"] += job["n"]
+        self.totals["seconds"] += secs
+        self.last = figures
+        return images, figures
+
+    def _flatten(self, png: bytes) -> tuple[bytes, bool]:
+        try:
+            out = flatten_png(png)
+            return out, png_has_alpha(out)
+        except Exception as e:
+            self._say(f"image: the picture keeps its transparency (it could not be put on white: {e})")
+            return png, png_has_alpha(png)
+
+    def store(self, data: bytes) -> str:
+        name = secrets.token_hex(16) + ".png"
+        (self.dir / name).write_bytes(data)
+        self._prune()
+        return name
+
+    def response(self, images: list[bytes], job: dict, figures: dict, base_url: str) -> dict:
+        data = []
+        for i, png in enumerate(images):
+            item = {"revised_prompt": job["prompt"], "seed": job["seed"] + i}
+            if job["response_format"] == "url":
+                item["url"] = f"{base_url}/v1/images/files/{self.store(png)}"
+            else:
+                item["b64_json"] = base64.b64encode(png).decode("ascii")
+            data.append(item)
+        return {"created": int(time.time()), "data": data, "model": self.model,
+                "output_format": "png", "size": f"{job['width']}x{job['height']}", "litor": figures,
+                "background": "transparent" if job.get("background") == "transparent" or job.get("alpha_kept")
+                else "opaque"}
+
+    def status(self) -> dict:
+        out = {"enabled": True, "model": self.model, "backend": self.cfg.get("backend"),
+               "quant": self.cfg.get("quant"), "gpu_policy": self.policy, **self.totals}
+        if self.progress:
+            out["step"], out["steps"] = self.progress
+        if self.last:
+            out["last"] = self.last
+        return out
+
 def resolve_policy(svc, gen: ImageGen, need: int) -> str:
     eng = svc.engine
     running = not hasattr(eng, "alive") or eng.alive()
@@ -250,6 +498,48 @@ def engine_elastic(eng) -> bool:
 def _client_gone(svc) -> Exception:
     import sys
     return getattr(sys.modules.get(type(svc).__module__), "ClientGone", RuntimeError)()
+
+@contextlib.contextmanager
+def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = None):
+    with svc.status_lock:
+        svc.status["queued"] += 1
+    queued = True
+    try:
+        with svc._turn(cancel):
+            with svc.status_lock:
+                svc.status["queued"] -= 1
+            queued = False
+            ctl = getattr(svc.engine, "ctl", None) if getattr(svc.engine, "batch", 0) else None
+            if ctl is not None:
+                while not ctl.acquire(timeout=0.25):
+                    if cancel is not None and cancel.is_set():
+                        raise _client_gone(svc)
+            try:
+                if ctl is not None:
+                    while getattr(svc, "live_reqs", None):
+                        if cancel is not None and cancel.is_set():
+                            raise _client_gone(svc)
+                        time.sleep(0.25)
+                need = need_mib(gen.cfg, job["width"], job["height"])
+                policy = resolve_policy(svc, gen, need)
+                with svc.status_lock:
+                    svc.status.update(busy=True, phase="generating an image", started=time.time(),
+                                      first_token=None, prompt_tokens=None, generated=None, max_tokens=None)
+                restore = _make_room(svc, gen, policy, need)
+                try:
+                    yield policy
+                finally:
+                    _give_back(svc, gen, policy, restore)
+                    with svc.status_lock:
+                        svc.status["busy"] = False
+                    svc.last_request_at = time.time()
+            finally:
+                if ctl is not None:
+                    ctl.release()
+    finally:
+        if queued:
+            with svc.status_lock:
+                svc.status["queued"] -= 1
 
 def _make_room(svc, gen: ImageGen, policy: str, need: int):
     eng = svc.engine

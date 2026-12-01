@@ -1125,6 +1125,21 @@ namespace litor::kernels
                            : 0.0f;
             };
             float s0 = before(3), s1 = before(2), s2 = before(1);
+            for (int t = 0; t < n_tokens; ++t)
+            {
+                const float xt = x[(size_t)t * channels + c];
+                float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * xt;
+                if (taps)
+                {
+                    const float *tp = taps + ((size_t)t * heads + h) * 4;
+                    conv += tp[0] * xt + tp[1] * s2 + tp[2] * s1 + tp[3] * s0;
+                }
+                out[(size_t)t * channels + c] = (xt + conv) * scale;
+                ring[(size_t)((p0 + t) % ink_conv_ring) * channels + c] = xt;
+                s0 = s1;
+                s1 = s2;
+                s2 = xt;
+            }
         }
 
         __global__ fn conv_tokens_kernel(const float *__restrict__ x,
@@ -1149,6 +1164,13 @@ namespace litor::kernels
             };
             const float scale = 1.0f / sqrtf((taps ? 2.0f : 1.0f) * 4.0f + 1.0f);
             const float xt = in(0), s2 = in(1), s1 = in(2), s0 = in(3);
+            float conv = w[4 * c] * s0 + w[4 * c + 1] * s1 + w[4 * c + 2] * s2 + w[4 * c + 3] * xt;
+            if (taps)
+            {
+                const float *tp = taps + ((size_t)t * heads + h) * 4;
+                conv += tp[0] * xt + tp[1] * s2 + tp[2] * s1 + tp[3] * s0;
+            }
+            out[i] = (xt + conv) * scale;
         }
         __global__ fn conv_ring_kernel(const float *__restrict__ x,
                                        float *__restrict__ ring,
@@ -1182,6 +1204,31 @@ namespace litor::kernels
             const int kv_dim = n_head_kv * hd;
             const int p0 = pos[0], ch = hk * hd + threadIdx.x;
             const bool live = (int)threadIdx.x < hd;
+            auto conv =
+                [&](const float *x, float *ring, const float *w, const float *taps)
+            {
+                if (!live)
+                    return 0.0f;
+                auto at = [&](int back)
+                {
+                    if (back <= t)
+                        return x[(size_t)(t - back) * kv_dim + ch];
+                    return p0 + t >= back ? ring[(size_t)((p0 + t - back) % ink_conv_ring) * kv_dim + ch] : 0.0f;
+                };
+                const float xt = at(0), s1 = at(1), s2 = at(2), s3 = at(3);
+                float c = w[4 * ch] * s3 + w[4 * ch + 1] * s2 + w[4 * ch + 2] * s1 + w[4 * ch + 3] * xt;
+                if (taps)
+                {
+                    const float *tp = taps + ((size_t)t * n_head_kv + hk) * 4;
+                    c += tp[0] * xt + tp[1] * s1 + tp[2] * s2 + tp[3] * s3;
+                }
+
+                if (t >= n_tokens - 3)
+                    ring[(size_t)((p0 + t) % ink_conv_ring) * kv_dim + ch] = xt;
+                return (xt + c) / sqrtf((taps ? 2.0f : 1.0f) * 4.0f + 1.0f);
+            };
+            const float k = conv(a.k, a.k_ring, a.k_w, a.k_taps),
+                        v = conv(a.v, a.v_ring, a.v_w, a.v_taps);
             const float kf =
                 fminf(1.0f, clip / (sqrtf(block_fold(k * k, part, false)) + 1e-6f));
             const float vf = 1.0f / sqrtf(block_fold(v * v, part, false) / hd + eps);
@@ -1321,6 +1368,17 @@ namespace litor::kernels
                 };
                 return in_t{x[ch], at(1), at(2), at(3), ((const float4 *)w)[ch]};
             };
+            auto conv =
+                [&](const in_t &i, float *ring, bool taps, const float (&tp)[4], int ch)
+            {
+                float c = i.w.x * i.s3 + i.w.y * i.s2 + i.w.z * i.s1 + i.w.w * i.xt;
+
+                if (taps)
+                    c += tp[0] * i.xt + tp[1] * i.s1 + tp[2] * i.s2 + tp[3] * i.s3;
+
+                ring[(size_t)(p0 % ink_conv_ring) * kv_dim + ch] = i.xt;
+                return (i.xt + c) / sqrtf((taps ? 2.0f : 1.0f) * 4.0f + 1.0f);
+            };
             in_t ik[4], iv[4];
 #pragma unroll
             for (int u = 0; u < 4; ++u)
@@ -1331,6 +1389,16 @@ namespace litor::kernels
             }
             float k[4], v[4], kk = 0.0f, vv = 0.0f, ka = 0.0f, va = 0.0f;
 #pragma unroll
+            for (int u = 0; u < 4; ++u)
+            {
+                const int ch = hk * hd + 4 * lane + u;
+                k[u] = conv(ik[u], a.k_ring, has_k, tk, ch);
+                v[u] = conv(iv[u], a.v_ring, has_v, tv, ch);
+                kk += k[u] * k[u];
+                vv += v[u] * v[u];
+                ka = fmaxf(ka, fabsf(k[u]));
+                va = fmaxf(va, fabsf(v[u]));
+            }
             const float kf = fminf(1.0f, clip / (sqrtf(lanes_sum(kk)) + 1e-6f));
             const float vf = 1.0f / sqrtf(lanes_sum(vv) / hd + eps);
             if (a.kv_q4)
@@ -3189,18 +3257,32 @@ namespace litor::kernels
                                                    int b0, int b1) -> void
         {
 #if __CUDA_ARCH__ >= 800
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0),
+                           "r"(b1));
 #endif
         }
         __device__ __forceinline__ fn mma_f16_16816(float (&c)[4], const u32 (&a)[4],
                                                     u32 b0, u32 b1) -> void
         {
 #if __CUDA_ARCH__ >= 800
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0),
+                           "r"(b1));
 #endif
         }
         __device__ __forceinline__ fn ldsm_x4_trans(u32 (&d)[4], const void *p) -> void
         {
 #if __CUDA_ARCH__ >= 800
             const unsigned s = (unsigned)__cvta_generic_to_shared(p);
+            asm volatile(
+                "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                : "r"(s));
 #endif
         }
         __device__ __forceinline__ fn pack_half2(float lo, float hi) -> u32
@@ -3997,6 +4079,11 @@ namespace litor::kernels
             __syncthreads();
         }
 
+        __device__ __forceinline__ fn group_bar(int g) -> void
+        {
+            asm volatile("bar.sync %0, %1;" ::"r"(g + 1), "r"(front_group) : "memory");
+        }
+
         __device__ __forceinline__ fn prefetch_l2(const void *p, size_t bytes, int t,
                                                   int threads) -> void
         {
@@ -4538,6 +4625,9 @@ namespace litor::kernels
     {
 #if __CUDA_ARCH__ >= 800
         const unsigned s = (unsigned)__cvta_generic_to_shared(p);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                     : "r"(s));
 #endif
     }
     __global__ fn __launch_bounds__(cm_threads)
@@ -5295,6 +5385,32 @@ namespace litor::kernels
             out[i] = w[0] * f[0] + w[1] * f[k_stride] + w[2] * f[2 * k_stride] + w[3] * f[3 * k_stride];
         }
 
+        __global__ fn __launch_bounds__(draft_hd / 2)
+            draft_norm_rope_kernel(const float *__restrict__ x,
+                                   const float *__restrict__ gamma,
+                                   float *__restrict__ out, int heads, int pos0,
+                                   float eps, double log_theta) -> void
+        {
+            __shared__ float s_ss[2];
+            const int i = threadIdx.x, half = draft_hd / 2;
+            const size_t row = (size_t)blockIdx.x * draft_hd;
+            const float a = x[row + i], b = x[row + half + i];
+            float ss = a * a + b * b;
+#pragma unroll
+            for (int o = lanes / 2; o > 0; o /= 2)
+                ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            if (i % lanes == 0)
+                s_ss[i / lanes] = ss;
+            __syncthreads();
+            const float scale = 1.0f / sqrtf((s_ss[0] + s_ss[1]) / draft_hd + eps);
+            const float na = a * scale * gamma[i], nb = b * scale * gamma[half + i];
+
+            const double angle = (double)(pos0 + (int)(blockIdx.x / heads)) * exp(-log_theta * (2.0 * i / draft_hd));
+            const float c = (float)cos(angle), s = (float)sin(angle);
+            out[row + i] = na * c - nb * s;
+            out[row + half + i] = na * s + nb * c;
+        }
+
         __global__ fn __launch_bounds__(draft_hd)
             draft_attn_kernel(const float *__restrict__ q, const float *__restrict__ k,
                               const float *__restrict__ v,
@@ -5424,6 +5540,17 @@ namespace litor::kernels
         (cudaStream_t)stream>>>(feat, k_stride, t_stride, w,
                                   out, n, rows);
         check("ink_draft_fuse");
+    }
+
+    fn ink_draft_norm_rope(const float *x, const float *gamma, float *out,
+                           int heads, int rows, int head_dim, int pos0, float eps,
+                           float theta, void *stream) -> void
+    {
+        if (head_dim != draft_hd)
+            throw std::runtime_error("ink_draft_norm_rope: heads of 128");
+        draft_norm_rope_kernel<<<rows * heads, draft_hd / 2, 0,
+        (cudaStream_t)stream>>>(x, gamma, out, heads, pos0, eps, std::log((double)theta));
+        check("ink_draft_norm_rope");
     }
 
     fn ink_draft_attn(const float *q, const float *k, const float *v,

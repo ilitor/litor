@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import email.utils
 import datetime as _dt
 import errno
@@ -113,6 +114,16 @@ def _is_loopback(host: str) -> bool:
     except ValueError:
         return False
 
+def kind_of(source: str) -> str:
+    parsed = urllib.parse.urlparse(source)
+    if len(parsed.scheme) == 1:
+        return "path"
+    if parsed.scheme in ("http", "https", "file"):
+        return parsed.scheme
+    if parsed.scheme:
+        raise TransferError(f"the update source scheme {parsed.scheme!r} is not supported (https, a loopback http, file or a folder)")
+    return "path"
+
 def check_url_policy(url: str, environ=None) -> None:
     environ = os.environ if environ is None else environ
     parsed = urllib.parse.urlparse(url)
@@ -123,6 +134,22 @@ def check_url_policy(url: str, environ=None) -> None:
             return
         raise TransferError(f"{url} is plain http; updates are fetched over https (a loopback address is the only exception)")
     raise TransferError(f"{url} is not an https address")
+
+def _local_path(source: str) -> Path:
+    if source.startswith("file:"):
+        parsed = urllib.parse.urlparse(source)
+        path = urllib.request.url2pathname(parsed.path)
+        if os.name == "nt" and path.startswith(("/", "\\")) and len(path) > 2 and path[2] == ":":
+            path = path[1:]
+        return Path(path)
+    return Path(source)
+
+def base_of(source: str) -> str:
+    kind = kind_of(source)
+    if kind in ("http", "https"):
+        return source.rsplit("/", 1)[0] + "/"
+    path = _local_path(source)
+    return str(path.parent if path.suffix else path)
 
 def resolve_ref(base: str, ref: str, environ=None) -> str:
     if not isinstance(ref, str) or not ref or "\0" in ref or "\\" in ref:
@@ -263,6 +290,62 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
 def _opener_for(stall: float):
     return _opener if stall == netpolicy.STALL_S else netpolicy.build_opener(_PolicyRedirects, stall=stall)
 
+def _transfer(location, partial: Path, have: int, size: int, progress, cancel, timeout, *, first: bool = True, what: str = "the download",
+              say=None) -> None:
+    kind = kind_of(location)
+    done = have
+    try:
+        if kind in ("http", "https"):
+            check_url_policy(location)
+            headers = {"User-Agent": _USER_AGENT}
+            if have:
+                headers["Range"] = f"bytes={have}-"
+            request = urllib.request.Request(location, headers=headers)
+            opener = _opener_for(float(timeout or netpolicy.STALL_S))
+            try:
+                answer = netpolicy.open_url(opener.open, request, say=say, check_memory=first)
+            except netpolicy.NetFailure as failure:
+                raise Unreachable(failure, what, resumable=True) from None
+            with answer as response:
+                if have and not _resumes_at(response, have, size):
+                    if response.status == 206:
+                        partial.unlink(missing_ok=True)
+                        return _transfer(location, partial, 0, size, progress, cancel, timeout, first=first, what=what, say=say)
+                    have = done = 0
+                _copy(response, partial, "wb" if not have else "ab", done, size, progress, cancel)
+        else:
+            path = _local_path(location)
+            try:
+                opened = path.open("rb")
+            except (FileNotFoundError, NotADirectoryError, IsADirectoryError, PermissionError) as exc:
+
+                got = partial.stat().st_size if partial.exists() else 0
+                raise TransferError(f"the download of {location} was interrupted after {got} of {size} bytes "
+                                    f"({type(exc).__name__}: {exc}); the partial file is kept and the next try resumes it",
+                                    resumable=True) from None
+            with opened as source:
+                source.seek(have)
+                _copy(source, partial, "ab" if have else "wb", have, size, progress, cancel)
+    except (Cancelled, Unreachable):
+        raise
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416:
+            partial.unlink(missing_ok=True)
+            raise TransferError(f"the server could not resume {location}; the partial file was removed, try again",
+                                resumable=False) from None
+        raise TransferError(f"the update server answered {exc.code} for {location}") from None
+    except (urllib.error.URLError, OSError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+        if tls.is_certificate_error(exc):
+            raise TransferError(tls.explain(tls.host_of(location)), resumable=True) from None
+        got = partial.stat().st_size if partial.exists() else 0
+        reason = getattr(exc, "reason", exc)
+        said = (f"the download of {location} was interrupted after {got} of {size} bytes "
+                f"({type(exc).__name__}: {reason}); the partial file is kept and the next try resumes it")
+        if getattr(exc, "litor_destination", False):
+            said = no_room_words(exc, partial, got, size, what, location) or said
+            raise TransferError(said, resumable=True) from None
+        raise Interrupted(said, resumable=True) from None
+
 _CONTENT_RANGE = re.compile(r"\s*bytes (\d+)-(\d+)/(\d+|\*)\s*$")
 
 def _resumes_at(response, have: int, size: int) -> bool:
@@ -271,3 +354,59 @@ def _resumes_at(response, have: int, size: int) -> bool:
     m = _CONTENT_RANGE.match(response.headers.get("Content-Range") or "")
     return bool(m) and int(m.group(1)) == have and (m.group(3) == "*" or int(m.group(3)) == size)
 
+def _copy(source, partial: Path, mode: str, done: int, size: int, progress, cancel) -> None:
+    read = getattr(source, "read1", None) or source.read
+    try:
+        opened = partial.open(mode)
+    except _DEST_OPEN_ERRORS as exc:
+        raise _destination(exc)
+    except OSError as exc:
+        if exc.errno in _DEST_ERRNOS or _no_room_kind(exc):
+            raise _destination(exc)
+        raise
+
+    def put(out, data) -> None:
+        try:
+            out.write(data)
+        except OSError as exc:
+            if exc.errno in _DEST_ERRNOS:
+                _destination(exc)
+            raise
+
+    source_failed = False
+    try:
+        with opened as out:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    out.flush()
+                    raise Cancelled()
+                gathered = bytearray()
+                end = False
+                try:
+                    while len(gathered) < CHUNK:
+                        began = time.monotonic()
+                        piece = read(CHUNK - len(gathered))
+                        if not piece:
+                            end = True
+                            break
+                        gathered += piece
+                        if time.monotonic() - began > WAITED_S:
+                            break
+                except BaseException:
+                    source_failed = True
+                    put(out, gathered)
+                    raise
+                if gathered:
+                    if done + len(gathered) > size:
+                        raise TransferError("the server sent more bytes than the feed says; the download was stopped")
+                    put(out, gathered)
+                    done += len(gathered)
+                    if progress:
+                        progress(done, size)
+                if end:
+                    break
+            out.flush()
+    except OSError as exc:
+        if not source_failed and exc.errno in _DEST_ERRNOS:
+            _destination(exc)
+        raise

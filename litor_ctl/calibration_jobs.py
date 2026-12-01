@@ -6,6 +6,7 @@ import math
 import os
 import stat
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -151,6 +152,15 @@ def _cancel_watcher(profile: str, job_id: str):
 
 def _progress_path(profile: str, job_id: str) -> Path:
     return _directory(profile) / f"{job_id}.progress.json"
+
+def _save_progress(profile: str, job_id: str, stage: str, completed: int, total: int) -> None:
+    if stage not in STAGES or type(completed) is not int or type(total) is not int or \
+            not 0 <= completed <= total <= 1000:
+        raise ProfileError("calibration progress is invalid", 5)
+    value = {"schema_version": 1, "job_id": job_id, "stage": stage,
+             "completed": completed, "total": total, "updated_at": time.time()}
+    profiles._atomic(_progress_path(profile, job_id),
+                     (json.dumps(value, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
 
 def _load_progress(profile: str, job_id: str) -> dict | None:
     path = _progress_path(profile, job_id)
@@ -303,3 +313,62 @@ def cancel(profile: str, job_id: str) -> dict:
             os.close(descriptor)
     return {"ok": True, "job_id": job_id, "state": "cancel_requested"}
 
+def status(profile: str, job_id: str) -> dict:
+    record = _record(profile, job_id)
+    action = next(name for name, kind in KINDS.items() if kind == record["kind"])
+    path = Path(record["intent"]["report_path"])
+    report = None
+    recovered = False
+    if action == "measure" and record["state"] in ("running", "succeeded"):
+        try:
+            candidate = calibration.load_report(path)
+            identity = candidate["identity"]
+            if (candidate.get("operation_id") == job_id and
+                    type(candidate.get("applicable")) is bool and
+                    identity.get("profile_id") == profile and
+                    identity.get("profile_revision") == record["profile_revision"] and
+                    identity.get("source_sha256") == record["intent"]["if_source_sha256"]):
+                report = candidate
+        except (ProfileError, OSError):
+            pass
+        if report is not None and record["state"] == "running":
+            try:
+                journal.finish(profile, job_id, "succeeded",
+                               {"ok": True, "report_path": str(path),
+                                "report_id": report["report_id"],
+                                "applicable": report["applicable"]})
+                recovered = True
+            except ProfileError:
+                pass
+            record = _record(profile, job_id)
+    result = None
+    if record["state"] == "succeeded":
+        saved = record["result"]
+        result = {"ok": True, "action": action, "operation_id": job_id,
+                  "report_id": saved.get("report_id")}
+        if action == "measure":
+            result.update(path=str(path), applicable=saved.get("applicable"),
+                          settings=report["settings"] if report is not None else {})
+        else:
+            result.update(changed=saved.get("changed"))
+            if action == "apply":
+                result["application_record"] = saved.get("application_record")
+            else:
+                result["setup_settings_removed"] = saved.get("setup_settings_removed")
+    activity = _activity(profile, job_id)
+    progress = _load_progress(profile, job_id) if action == "measure" else None
+    cancel_requested = _cancel_requested(profile, job_id) if action == "measure" else False
+    state = record["state"]
+    if state == "running":
+        state = "running" if activity == "active" else \
+                "launching" if time.time() - record["started_at"] < 10 else "completion_unknown"
+    elif state == "failed" and record["result"].get("cancelled") is True:
+        state = "cancelled"
+    return {"ok": True, "job": {"job_id": job_id, "action": action, "state": state,
+            "started_at": round(record["started_at"] * 1000),
+            "finished_at": round(record["finished_at"] * 1000) if record["finished_at"] is not None else None,
+            "result": result,
+            "error": "Calibration failed; inspect the saved operation and report." if state == "failed" else
+                     "Calibration completion needs inspection before retrying." if state == "completion_unknown" else None,
+            "outcome": "report_recovered" if recovered else "owner_journal",
+            "activity": activity, "progress": progress, "cancel_requested": cancel_requested}}

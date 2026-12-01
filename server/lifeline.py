@@ -8,6 +8,8 @@ import signal
 import subprocess
 import sys
 import threading
+import time
+
 from pathlib import Path
 
 from server import winjob
@@ -70,9 +72,30 @@ def _die_with_parent(parent: int, then=None):
     return run
 
 _WATCHER = r'''
+import os, signal, subprocess, sys, time
 pid, token = int(sys.argv[1]), sys.argv[2]
 for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
     signal.signal(s, signal.SIG_IGN)               # it ends with its pipe, not with the terminal
+def start_of(p):
+    # Start time ONLY. `ps`'s stat column changes while a process runs (R while it starts, S while it
+    # sleeps), so including it made this token disagree with the one taken at start and the watcher
+    # spared the child it was meant to end.
+    try:
+        with open("/proc/%d/stat" % p, "rb") as f:   # closed explicitly: start_of runs up to 42 times per child
+            raw = f.read().decode("utf-8", "replace")
+        fields = raw[raw.rindex(")") + 2:].split()
+        if fields[0] == "Z":                       # exited; only its parent has not collected it
+            return None
+        return "l:" + fields[19]
+    except Exception:
+        pass
+    if os.path.exists("/proc/self/stat"):          # Linux, and that PID has no /proc entry any more
+        return None
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(p)], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return None
+    return None if not out else "p:" + out
 os.set_blocking(0, True)
 data = b""
 while True:
@@ -82,6 +105,20 @@ while True:
     data += chunk
     if b"x" in data:                                # released: the child is gone or was ended on purpose
         sys.exit(0)
+if token and start_of(pid) == token:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        sys.exit(0)
+    for _ in range(40):
+        time.sleep(0.25)
+        if start_of(pid) != token:
+            sys.exit(0)
+    if start_of(pid) == token:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 '''
 
 _watchers: dict[int, subprocess.Popen] = {}
@@ -142,6 +179,24 @@ def mechanism() -> str:
 
 _children: set = set()
 _children_lock = threading.Lock()
+
+def end_children(grace: float = 3.0) -> None:
+    with _children_lock:
+        alive = [c for c in _children if c.poll() is None]
+    for child in alive:
+        try:
+            child.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace
+    for child in alive:
+        try:
+            child.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                child.kill()
+            except OSError:
+                pass
 
 atexit.register(end_children)
 

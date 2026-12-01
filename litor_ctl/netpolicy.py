@@ -8,6 +8,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -108,6 +109,35 @@ class NetFailure(OSError):
         c = self.cause
         return f"{type(c).__name__}: {getattr(c, 'reason', c)}" if c is not None else ""
 
+class HostMemory:
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic, keep: float | None = None):
+        self._clock, self._keep = clock, keep
+        self._failed: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def remember(self, host: str) -> None:
+        with self._lock:
+            self._failed[host] = self._clock()
+
+    def forget(self, host: str | None = None) -> None:
+        with self._lock:
+            if host is None:
+                self._failed.clear()
+            else:
+                self._failed.pop(host, None)
+
+    def failed_recently(self, host: str) -> bool:
+        keep = HOST_MEMORY_S if self._keep is None else self._keep
+        with self._lock:
+            at = self._failed.get(host)
+            if at is None:
+                return False
+            if self._clock() - at >= keep:
+                self._failed.pop(host, None)
+                return False
+            return True
+
 HOSTS = HostMemory()
 
 def refused(exc: BaseException | None) -> bool:
@@ -117,7 +147,102 @@ def refused(exc: BaseException | None) -> bool:
         seen += 1
     return isinstance(exc, ConnectionRefusedError)
 
+class RefusalNote:
+
+    def __init__(self, path: Path | None = None, clock: Callable[[], float] = time.time, keep: float | None = None):
+        self._path, self._clock, self._keep = path, clock, keep
+        self._lock = threading.Lock()
+
+    def path(self) -> Path:
+        if self._path is not None:
+            return Path(self._path)
+        from litor_ctl import paths
+        return paths.state_base() / "net" / REFUSED_NOTE_NAME
+
+    def _load(self) -> dict[str, float]:
+        try:
+            data = json.loads(self.path().read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): float(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+    def _save(self, data: dict[str, float]) -> None:
+        try:
+            p = self.path()
+            if not data:
+                p.unlink(missing_ok=True)
+                return
+            p.parent.mkdir(parents=True, exist_ok=True)
+            from litor_ctl import atomic
+            atomic.write_text(p, json.dumps(data, sort_keys=True))
+        except OSError:
+            pass
+
+    def refused_recently(self, key: str) -> bool:
+        keep = REFUSED_NOTE_S if self._keep is None else self._keep
+        with self._lock:
+            at = self._load().get(key)
+            return at is not None and 0 <= self._clock() - at < keep
+
+    def remember(self, key: str) -> None:
+        keep = REFUSED_NOTE_S if self._keep is None else self._keep
+        with self._lock:
+            now = self._clock()
+            data = {k: v for k, v in self._load().items() if 0 <= now - v < keep}
+            data[key] = now
+            self._save(data)
+
+    def forget(self, key: str) -> None:
+        with self._lock:
+            try:
+                if not self.path().is_file():
+                    return
+            except OSError:
+                return
+            data = self._load()
+            if key in data:
+                data.pop(key)
+                self._save(data)
+
 REFUSALS = RefusalNote()
+
+class WaitLine:
+
+    def __init__(self, host: str, say: Callable[[str], None] | None, after: float | None = None, every: float | None = None,
+                 clock: Callable[[], float] = time.monotonic):
+        self.host, self.say, self.clock = host, say, clock
+        self.after = WAIT_LINE_AFTER_S if after is None else after
+        self.every = WAIT_LINE_EVERY_S if every is None else every
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.said = 0
+
+    def _run(self) -> None:
+        start = self.clock()
+        if self._stop.wait(self.after):
+            return
+        while not self._stop.is_set():
+            try:
+                self.say(WORDS["waiting"].format(host=self.host, seconds=int(self.clock() - start)))
+                self.said += 1
+            except Exception:
+                pass
+            if self._stop.wait(self.every):
+                return
+
+    def __enter__(self) -> "WaitLine":
+        if self.say is not None:
+            self._thread = threading.Thread(target=self._run, daemon=True, name=f"wait-{self.host}")
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(1.0)
+        return False
 
 def _bounded_getaddrinfo(host: str, port: int, limit: float) -> list:
     box: dict = {}
@@ -138,6 +263,52 @@ def _bounded_getaddrinfo(host: str, port: int, limit: float) -> list:
 
 def _numeric(timeout) -> float | None:
     return float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0 else None
+
+def create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *args, **kwargs):
+    limit = _numeric(timeout)
+    if limit is None:
+        return socket.create_connection(address, timeout, source_address)
+    deadline = time.monotonic() + limit
+    host, port = address[0], address[1]
+    infos = _bounded_getaddrinfo(host, port, limit)
+    last: BaseException | None = None
+    for af, socktype, proto, _canon, sa in infos:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            sock = socket.create_connection(sa[:2], left, source_address)
+            sock.settimeout(max(0.05, deadline - time.monotonic()))
+            return sock
+        except OSError as exc:
+            last = exc
+    if last is not None and not isinstance(last, (TimeoutError, socket.timeout)):
+        raise last
+    raise TimeoutError(f"{host} did not accept a connection within {limit:.0f} s")
+
+class _Bounded:
+    stall: float = STALL_S
+
+    def _bounded_init(self) -> None:
+        self._create_connection = create_connection
+        self._deadline = None
+
+    def connect(self):
+        limit = _numeric(self.timeout)
+        self._deadline = time.monotonic() + limit if limit else None
+        super().connect()
+        if self._deadline is not None and self.sock is not None:
+            self.sock.settimeout(max(0.05, self._deadline - time.monotonic()))
+
+    def getresponse(self):
+        sock = self.sock
+        response = super().getresponse()
+        if self._deadline is not None and sock is not None:
+            try:
+                sock.settimeout(self.stall)
+            except OSError:
+                pass
+        return response
 
 class BoundedHTTPConnection(_Bounded, http.client.HTTPConnection):
     def __init__(self, *a, **k):
@@ -182,3 +353,79 @@ def urlopen(request, timeout=None):
         return opener.open(request)
     return opener.open(request, timeout=timeout)
 
+def open_url(open_fn: Callable, request, *, host: str | None = None, say: Callable[[str], None] | None = None,
+             memory: HostMemory | None = None, limits: Iterable[float] | None = None, gap: float | None = None,
+             sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic, check_memory: bool = True,
+             wait_after: float | None = None, wait_every: float | None = None, automatic: bool = False,
+             refusals: RefusalNote | None = None):
+    url = getattr(request, "full_url", request)
+    host = host or host_of(str(url))
+    try:
+        key = (urllib.parse.urlsplit(str(url)).netloc or host).lower()
+    except ValueError:
+        key = host
+    memory = HOSTS if memory is None else memory
+    if check_memory and memory.failed_recently(key):
+        raise NetFailure(host, "again")
+    refusals = REFUSALS if refusals is None else refusals
+    if automatic and refusals.refused_recently(key):
+        raise NetFailure(host, "offline")
+    limits = tuple(CONNECT_LIMITS if limits is None else limits)
+
+    full = len(limits) >= len(CONNECT_LIMITS) and all(a >= b for a, b in zip(limits, CONNECT_LIMITS))
+    gap = RETRY_GAP_S if gap is None else gap
+    start = clock()
+    with WaitLine(host, say, wait_after, wait_every, clock):
+        for i, limit in enumerate(limits):
+            last = i + 1 >= len(limits)
+            try:
+                answer = open_fn(request, timeout=limit)
+            except urllib.error.HTTPError as exc:
+                if exc.code in RETRY_HTTP and not last:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                    sleep(gap)
+                    continue
+                refusals.forget(key)
+                raise
+            except (OSError, http.client.HTTPException) as exc:
+                k = kind(exc)
+                if k in ("no_answer", "retry") and not last:
+                    sleep(gap)
+                    continue
+                if k in ("no_answer", "retry"):
+                    if full:
+                        memory.remember(key)
+                    raise NetFailure(host, "no_answer", exc, clock() - start) from None
+                if k == "offline":
+                    if refused(exc):
+                        refusals.remember(key)
+                    raise NetFailure(host, "offline", exc, clock() - start) from None
+                raise
+            refusals.forget(key)
+            return answer
+    raise NetFailure(host, "no_answer", None, clock() - start)
+
+class StallClock:
+
+    def __init__(self, give_up: float | None = None, clock: Callable[[], float] = time.monotonic):
+        self.give_up = GIVE_UP_S if give_up is None else give_up
+        self.clock = clock
+        self.have = -1
+        self.since = clock()
+
+    def progress(self, have: int) -> None:
+        if have > self.have:
+            self.have, self.since = have, self.clock()
+
+    def idle(self) -> float:
+        return self.clock() - self.since
+
+    def expired(self) -> bool:
+        return self.idle() >= self.give_up
+
+    def words(self, what: str, have: int, total: int) -> tuple[str, str]:
+        pct = int(100 * have // total) if total else 0
+        return (WORDS["stalled"].format(minutes=max(1, int(self.give_up // 60)), what=what, percent=pct), WORDS["stalled_next"])

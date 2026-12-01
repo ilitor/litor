@@ -462,6 +462,7 @@ namespace
         stage("experts", stream);
         if (!fold)
             visit_finish(m, s, p, n_tok, stream);
+        stage("ffn conv, add", stream);
     }
 
     fn final_state(const model_t &m, state_t &s, const cursor &c, int n_tok,
@@ -475,6 +476,7 @@ namespace
             copy(g_feat + (size_t)3 * max_window * n, s.h, (size_t)n_tok * n,
                  stream);
         trace("result_norm", -1, s.h, (size_t)n_tok * n, stream);
+        stage("ffn conv, add, final mix", stream);
     }
 
     fn head(const model_t &m, state_t &s, const cursor &c, int n_tok,
@@ -484,6 +486,22 @@ namespace
         const int n = hp.n_embd;
         if (n_tok > logit_rows)
             throw std::runtime_error("a pass this long keeps no logits");
+        if (n_tok == 1 && !g_feat && !g_trace && !m.has_dense && m.has_native && !skipped('m') && !skipped('q') && fused('n') && n % 128 == 0 && n <= 4096)
+        {
+            ink_norms fnrm;
+            fnrm.gamma[0] = m.output_norm;
+            fnrm.out[0] = s.h;
+            fnrm.q[0] = s.xq;
+            fnrm.count = 1;
+            ink_mix_norm_q8_1(states(s.blocks, c.n_blocks, s.x), m.output_query, 1,
+                              fnrm, n, hp.eps, false, stream);
+            stage("ffn conv, add, final mix", stream);
+        }
+        else
+        {
+            final_state(m, s, c, n_tok, stream);
+            quantize(m, s, s.h, n, n_tok, stream);
+        }
         if (n_tok == 1 && m.head_proxy)
         {
             ink_head2(m.head_proxy, m.output.data, m.output.type, s.xq, s.h,

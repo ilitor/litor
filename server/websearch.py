@@ -10,6 +10,7 @@ import json
 import re
 import socket
 import ssl
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -576,6 +577,39 @@ def _rank_and_filter(items: list[dict], query: str, limit: int, strict: bool = T
     return out
 
 
+def _search_gnews(query: str, limit: int) -> tuple[list[dict], str]:
+    kq = _focused_query(query, 5)
+    is_es = bool(re.search(r"[áéíóúñ¿¡]|\b(hoy|argentina|precio|dólar|dolar|noticias|últimas|ultimas|cuándo|quién)\b", query, re.I))
+    loc = "hl=es-419&gl=AR&ceid=AR:es-419" if is_es else "hl=en-US&gl=US&ceid=US:en"
+    url = f"https://news.google.com/rss/search?q={urllib.parse.quote(kq)}&{loc}"
+    _, body, _ = _http_get(url, timeout=8.0)
+    root = ET.fromstring(body)
+    items = []
+    for it in root.findall(".//item"):
+        title = _clean_text(it.findtext("title") or "", 180)
+        link = (it.findtext("link") or "").strip()
+        pub = _clean_text(it.findtext("pubDate") or "", 40)
+        src_el = it.find("source")
+        src_name = _clean_text(src_el.text if src_el is not None and src_el.text else "", 60)
+        desc = _clean_text(it.findtext("description") or "", 320)
+        if pub and desc:
+            desc = f"({pub}) {desc}"
+        elif pub:
+            desc = pub
+        if not link or not title:
+            continue
+        items.append({
+            "title": title,
+            "url": link,
+            "snippet": desc,
+            "domain": src_name or _domain(link),
+            "provider": "gnews",
+        })
+        if len(items) >= limit:
+            break
+    return items, ""
+
+
 def _search_mdn(query: str, limit: int) -> tuple[list[dict], str]:
     tq = _topic_query(query, 3)
     url = f"https://developer.mozilla.org/api/v1/search?q={urllib.parse.quote(tq)}&size={min(limit + 2, 6)}"
@@ -1011,6 +1045,220 @@ def _enrich_pages(items: list[dict], focus_terms: list[str] | None = None, max_p
                     it["excerpt"] = ex
             except Exception:
                 pass
+
+
+def search(query: str, config: dict | None = None, provider: str | None = None,
+           max_results: int | None = None, fetch_pages: bool | None = None,
+           context_hint: str = "") -> dict:
+    t0 = time.monotonic()
+    cfg = dict(DEFAULT_CONFIG)
+    if config:
+        cfg.update(config)
+    raw_q = (query or "").strip()
+    direct_urls = _extract_direct_urls(raw_q)
+    q = clean_query(raw_q)
+    prov = (provider or cfg.get("provider") or "auto").strip().lower()
+    if prov not in PROVIDERS:
+        prov = "auto"
+    limit = max(1, min(10, int(max_results if max_results is not None else cfg.get("max_results", 5))))
+    do_fetch = bool(cfg.get("fetch_pages", True) if fetch_pages is None else fetch_pages)
+    if not q and not direct_urls:
+        return {"query": "", "provider": prov, "used": [], "results": [], "note": "", "error": "Consulta vacía", "elapsed_ms": 0}
+
+    focus_terms = _extract_terms((context_hint + " " + q).strip())
+    used: list[str] = []
+    notes: list[str] = []
+    results: list[dict] = []
+    err = ""
+    display_q = (direct_urls[0].replace("https://", "").replace("http://", "").rstrip("/") if direct_urls and len(q.split()) <= 2 else (_focused_query(q, 6) or q))
+
+    direct_items: list[dict] = []
+    if direct_urls:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(direct_urls)) as pool:
+            for fut in [pool.submit(_fetch_direct_url_item, u, focus_terms) for u in direct_urls]:
+                try:
+                    it = fut.result(timeout=12.0)
+                    if it:
+                        direct_items.append(it)
+                except Exception:
+                    pass
+
+    def run_one(name: str):
+        try:
+            if name == "brave":
+                return _search_brave(q, limit, cfg.get("brave_api_key", ""))
+            if name == "tavily":
+                return _search_tavily(q, limit, cfg.get("tavily_api_key", ""))
+            if name == "searxng":
+                return _search_searxng(q, limit, cfg.get("searxng_url", ""))
+            if name == "bing":
+                return _search_bing_html(q, limit)
+            if name == "gnews":
+                return _search_gnews(q, limit + 2)
+            if name == "wikipedia":
+                return _search_wikipedia(q, limit + 2)
+            if name == "duckduckgo":
+                ia, _ = _search_ddg_ia(q, limit)
+                ht, note = _search_ddg_html_clean(q, limit)
+                return _dedupe(ht + ia, limit), note
+        except Exception as e:
+            return [], str(e)
+        return [], ""
+
+    if direct_items and len(_extract_terms(FULL_URL_RE.sub(" ", BARE_DOMAIN_RE.sub(" ", q)))) == 0:
+        results = direct_items[:limit]
+        used = ["direct"]
+    elif prov == "auto":
+        if cfg.get("brave_api_key"):
+            r, n = run_one("brave")
+            if r:
+                results = _dedupe(direct_items + r, limit)
+                used = list(dict.fromkeys(x.get("provider", "") for x in results))
+            elif n:
+                notes.append(f"Brave: {n}")
+        if not results and cfg.get("tavily_api_key"):
+            r, n = run_one("tavily")
+            if r:
+                results = _dedupe(direct_items + r, limit)
+                used = list(dict.fromkeys(x.get("provider", "") for x in results))
+            elif n:
+                notes.append(f"Tavily: {n}")
+        if not results and cfg.get("searxng_url"):
+            r, n = run_one("searxng")
+            if r:
+                results = _dedupe(direct_items + r, limit)
+                used = list(dict.fromkeys(x.get("provider", "") for x in results))
+            elif n:
+                notes.append(f"SearXNG: {n}")
+        if not results:
+            tech = _is_tech_query(q)
+            pool_items = list(direct_items)
+            if tech:
+                jobs = (
+                    ("bing", lambda: _search_bing_html(q, 4)),
+                    ("mdn", lambda: _search_mdn(q, 3)),
+                    ("stackoverflow", lambda: _search_stackoverflow(q, 3)),
+                    ("github", lambda: _search_github(q, 3)),
+                    ("wikipedia", lambda: _search_wikipedia(q, 3)),
+                    ("hn", lambda: _search_hn(q, 2)),
+                    ("duckduckgo", lambda: _search_ddg_ia(q, 2)),
+                )
+            else:
+                jobs = (
+                    ("bing", lambda: _search_bing_html(q, limit + 2)),
+                    ("gnews", lambda: _search_gnews(q, limit + 2)),
+                    ("wikipedia", lambda: _search_wikipedia(q, 4)),
+                    ("duckduckgo", lambda: _search_ddg_ia(q, 3)),
+                    ("hn", lambda: _search_hn(q, 2)),
+                )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                futs = [(tag, pool.submit(fn)) for tag, fn in jobs]
+                for tag, fut in futs:
+                    try:
+                        r, _ = fut.result(timeout=9.0)
+                        if r:
+                            pool_items.extend(r)
+                    except Exception:
+                        pass
+            results = _rank_and_filter(pool_items, q, limit, strict=True)
+            used = list(dict.fromkeys(r.get("provider", "") for r in results if r.get("provider")))
+    elif prov == "dev":
+        pool_items, _ = _search_dev(q, limit)
+        results = _rank_and_filter(direct_items + pool_items, q, limit, strict=True)
+        used = list(dict.fromkeys(r.get("provider", "") for r in results if r.get("provider")))
+    elif prov == "duckduckgo":
+        r, n = run_one("duckduckgo")
+        results = _rank_and_filter(direct_items + r, q, limit, strict=True)
+        if len(results) < min(3, limit):
+            extra = []
+            bg, _ = run_one("bing")
+            extra.extend(bg)
+            if _is_tech_query(q):
+                dev_items, _ = _search_dev(q, limit)
+                extra.extend(dev_items)
+            else:
+                gn, _ = run_one("gnews")
+                extra.extend(gn)
+            wk, _ = run_one("wikipedia")
+            extra.extend(wk)
+            results = _rank_and_filter(results + extra, q, limit, strict=True)
+            if n and results:
+                notes.append(f"{n}; completado con fuentes relevantes")
+        elif n:
+            notes.append(n)
+        used = list(dict.fromkeys(r.get("provider", "") for r in results if r.get("provider")))
+    else:
+        r, n = run_one(prov)
+        strict_mode = prov not in ("brave", "tavily", "searxng")
+        results = _rank_and_filter(direct_items + r, q, limit, strict=strict_mode) if strict_mode else _dedupe(direct_items + r, limit)
+        if results:
+            used = list(dict.fromkeys(x.get("provider", "") for x in results if x.get("provider")))
+        elif n:
+            err = n
+
+    if results and do_fetch:
+        _enrich_pages(results, focus_terms=focus_terms, max_pages=2)
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    return {
+        "query": display_q or q,
+        "provider": prov,
+        "used": used,
+        "results": results,
+        "note": "; ".join(notes),
+        "error": err if not results else "",
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def fetch_url(url: str, max_chars: int = 3200) -> dict:
+    t0 = time.monotonic()
+    u = (url or "").strip()
+    if u and not u.startswith(("http://", "https://")) and "." in u and " " not in u:
+        u = "https://" + u
+    if not is_safe_public_url(u):
+        return {
+            "url": u,
+            "title": "",
+            "domain": _domain(u),
+            "snippet": "",
+            "excerpt": "",
+            "error": "URL bloqueada o inválida (solo http/https públicos)",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+    if "news.google.com/rss/" in u.lower():
+        return {
+            "url": u,
+            "title": "",
+            "domain": "news.google.com",
+            "snippet": "",
+            "excerpt": "",
+            "error": "Enlace de redirección de Google News; usá el resumen o buscá el artículo directo",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+    title, excerpt = _fetch_page_excerpt(u, None, max_chars=max_chars, allow_reader=True)
+    dom = _domain(u)
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    if not title and not excerpt:
+        return {
+            "url": u,
+            "title": dom or u,
+            "domain": dom,
+            "snippet": "",
+            "excerpt": "",
+            "error": "No se pudo leer el contenido de la página",
+            "elapsed_ms": elapsed_ms,
+        }
+    return {
+        "url": u,
+        "title": title or dom or u,
+        "domain": dom,
+        "snippet": _clean_text(excerpt, 340) if excerpt else "",
+        "excerpt": excerpt,
+        "provider": "direct",
+        "error": "",
+        "elapsed_ms": elapsed_ms,
+    }
 
 
 WEB_TOOLS = [

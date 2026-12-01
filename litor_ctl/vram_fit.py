@@ -120,6 +120,54 @@ class Fit:
     kv_resident: int | None = None
     slots: int = 0
 
+def plan(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: int = 300, prefill="auto", vendor: str = "intel",
+         title: str = "", ctx_fixed: bool = False, reserve_fixed: bool = False, prefill_fixed: bool = False, slots: int = 0, kv_resident: int = 0,
+         drafter: str = "mtp", kv_fixed: bool = False) -> Fit:
+    ctx = int(ctx)
+    reserve_mib = int(reserve_mib)
+    slots = int(slots) if slots and int(slots) >= 2 else 0
+    keep = Fit(ctx, reserve_mib, None, False, True, 0.0, slots=slots)
+    if not vram_gb or vram_gb < MIN_CARD_GB:
+        return keep
+    if (slots or str(vendor or "").lower() in SINGLE_MEASURED_VENDORS) and not measured(model, slots, vendor, drafter):
+        return keep
+    need = needed_mib(model, slots, vendor, drafter)
+    keep.slack_mib = slack_mib(model, vram_gb, ctx, kv, reserve_mib, prefill, vendor, slots, kv_resident, drafter)
+    if keep.slack_mib >= need:
+        return keep
+    knobs = KNOBS.get(str(vendor or "").lower(), KNOBS["other"])
+    kvr, chunk, res = int(kv_resident or 0), prefill, reserve_mib
+
+    def now():
+        return slack_mib(model, vram_gb, ctx, kv, res, chunk, vendor, slots, kvr, drafter)
+
+    for knob in knobs:
+        if knob == "kv_resident":
+
+            cur = kvr if kvr else ctx
+            steps = [w for w in KV_RESIDENT_STEPS if w < cur and w < ctx]
+            if kv_fixed or not steps or not measured(model, slots, vendor, drafter):
+                continue
+        elif knob == "chunk":
+            steps = [] if prefill_fixed else [c for c in CHUNK_STEPS if c < chunk_of(chunk)]
+        else:
+            steps = [] if reserve_fixed or res <= RESERVE_FLOOR_MIB else [RESERVE_FLOOR_MIB]
+        for step in steps:
+            if knob == "kv_resident":
+                kvr = step
+            elif knob == "chunk":
+                chunk = step
+            else:
+                res = step
+            if now() >= need:
+                break
+        if now() >= need:
+            break
+    s = now()
+    out = _result(title, vram_gb, ctx, reserve_mib, prefill, kv_resident, res, chunk, kvr, s, s >= need)
+    out.slots = slots
+    return out
+
 def _result(title, vram_gb, ctx, reserve0, prefill0, kvr0, reserve, chunk, kvr, slack, ok) -> Fit:
     changes = []
     if int(kvr or 0) != int(kvr0 or 0):

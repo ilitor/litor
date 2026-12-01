@@ -227,6 +227,10 @@ namespace litor::kernels
                       const float *w, float *out, int n, int rows, void *stream)
         -> void;
 
+    fn ink_draft_norm_rope(const float *x, const float *gamma, float *out,
+                           int heads, int rows, int head_dim, int pos0, float eps,
+                           float theta, void *stream) -> void;
+
     fn ink_draft_attn(const float *q, const float *k, const float *v,
                       const float *ctx_k, const float *ctx_v, int lo, int hi,
                       float *out, float *scores, int block_n, int n_head, int n_kv,

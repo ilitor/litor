@@ -70,6 +70,30 @@ def refresh_cache(check: Callable[[], object], root=None, *, max_age_hours: floa
         return False
     return True
 
+def start_daily_check(on_done: Callable[[], None] | None = None, root=None, *, feed: str | None = None) -> "threading.Thread | None":
+    import threading
+    from litor_ctl import acquisition
+    if acquisition.is_forbidden():
+        return None
+
+    def work() -> None:
+        try:
+            def check():
+                import argparse
+                from litor_cli import update_cmd
+                from litor_ctl import signing
+                base = Path(root) if root else ec.components_dir()
+                ctx = updater.Context(components=base, source=update_cmd._feed_source(argparse.Namespace(feed=feed), base), trusted=signing.load_trusted_keys(),
+                                      hardware=updater.detect_hardware(), feed_timeout=CHECK_TIMEOUT_S, serving=lambda: [])
+                return updater.check(ctx)
+            if refresh_cache(check, root) and on_done is not None:
+                on_done()
+        except BaseException:
+            pass
+    thread = threading.Thread(target=work, name="litor-daily-check", daemon=True)
+    thread.start()
+    return thread
+
 def monitor_note(root=None) -> str | None:
     found = notice(root)
     if found is None:
@@ -199,6 +223,116 @@ class Declined(updater.UpdateError):
     def __init__(self, message: str):
         super().__init__(message, 0)
 
+class ModelGate:
+
+    def __init__(self, *, ask: Callable[[str, bool], bool] | None = None, say: Callable[[str], None] = lambda text: None,
+                 emit: Callable[[dict], None] = lambda event: None, allow_stop: bool = False, start_again: bool = False, settle_s: float = 120.0,
+                 stop: Callable[[RunningModel], None] | None = None, start: Callable[[RunningModel], tuple[bool, str]] | None = None):
+        self.ask, self.say, self.emit = ask, say, emit
+        self.allow_stop, self.start_again, self.settle_s = allow_stop, start_again, settle_s
+        self._stop, self._start = stop or stop_model, start or start_model
+        self.consented: dict[str, RunningModel] = {}
+        self.stopped: list[RunningModel] = []
+        self.restarts: list[dict] = []
+
+    def consent(self, serving: list[dict], plan: str) -> None:
+        models = running_models(serving)
+        loose = [m for m in models if not m.can_stop]
+        if loose:
+            raise updater.UpdateError(
+                f"{_names(loose)} is serving, and Litor did not start it from here (a service, `litor serve` or another program), so it cannot be "
+                f"stopped for you. Stop it yourself, then run {NEXT_STEP} again. Nothing was changed.", EXIT_BUSY)
+        names = _names(models)
+        self.emit({"event": "models", "phase": "consent", "models": [m.to_dict() for m in models], "message": f"{names} is running"})
+        if not self.allow_stop:
+            if self.ask is None:
+                raise updater.UpdateError(
+                    f"{names} {'is' if len(models) == 1 else 'are'} running, and the update needs "
+                    f"{'it' if len(models) == 1 else 'them'} stopped, so nothing was changed. To let the update stop "
+                    f"{'it' if len(models) == 1 else 'them'}: run {NEXT_STEP} again with --stop-model (add --start-again to start "
+                    f"{'it' if len(models) == 1 else 'them'} again afterwards). Or stop {'it' if len(models) == 1 else 'them'} yourself first "
+                    f"(`litor launch --stop`).", EXIT_BUSY)
+            self.say(f"{names} {'is' if len(models) == 1 else 'are'} running. {plan} The new engine is downloaded while "
+                     f"{'it keeps' if len(models) == 1 else 'they keep'} serving; then {'it is' if len(models) == 1 else 'they are'} stopped "
+                     f"(answers in progress end), the engine is updated, and you choose whether to start "
+                     f"{'it' if len(models) == 1 else 'them'} again with the same settings.")
+            if not self.ask(f"Stop {names} for the update?", False):
+                raise Declined("Nothing was changed. The model keeps running.")
+        for m in models:
+            self.consented[m.profile] = m
+
+    def release(self, serving_now: Callable[[], list[dict]]) -> None:
+        serving = serving_now()
+        if not serving:
+            return
+        models = running_models(serving)
+        new = [m for m in models if m.profile not in self.consented]
+        if new:
+            names = _names(new)
+            if self.ask is not None and not self.allow_stop:
+                self.say(f"{names} started while the update was downloading.")
+                if self.ask(f"Stop {names} too?", False):
+                    for m in new:
+                        self.consented[m.profile] = m
+                    new = []
+            if new:
+                raise updater.UpdateError(
+                    f"{names} started while the update was running, and nobody agreed to stop it, so nothing more was changed. "
+                    f"Stop it, then run {NEXT_STEP} again (the download is kept).", EXIT_BUSY)
+        for m in models:
+            self.emit({"event": "models", "phase": "stopping", "models": [m.to_dict()], "message": f"Stopping {m.label}"})
+            self.say(f"Stopping {m.label} (answers in progress end first)...")
+            try:
+                self._stop(m)
+            except Exception as exc:
+                raise updater.UpdateError(f"{m.label} could not be stopped ({exc}). Nothing was changed; it may still be running.", EXIT_BUSY) from None
+            if m.profile not in {s.profile for s in self.stopped}:
+                self.stopped.append(m)
+            self.emit({"event": "models", "phase": "stopped", "models": [m.to_dict()], "message": f"{m.label} is stopped"})
+        self._settle(serving_now)
+
+    def _settle(self, serving_now: Callable[[], list[dict]]) -> None:
+        import time
+        deadline = time.monotonic() + self.settle_s
+        while serving_now():
+            if time.monotonic() >= deadline:
+                raise updater.UpdateError("The model was stopped but its engine has not let go of the graphics card yet, so nothing more was changed. "
+                                          f"Wait a minute and run {NEXT_STEP} again.", EXIT_BUSY)
+            time.sleep(min(1.0, self.settle_s / 10 or 0.1))
+
+    def finish(self, update_ok: bool, changed: bool | None = None) -> bool:
+        everyone = True
+        for m in self.stopped:
+            if update_ok or changed:
+                question = f"Start {m.label} again with the same settings?"
+            else:
+                question = f"The old engine is unchanged. Start {m.label} again on it?"
+            if self.start_again:
+                yes = True
+            elif self.ask is not None:
+                yes = self.ask(question, True)
+            else:
+                yes = False
+            if not yes:
+                hint = start_hint(m)
+                self.say(f"{m.label} is stopped. Start it when you want with {hint}")
+                self.restarts.append({**m.to_dict(), "restarted": False, "asked": self.ask is not None or self.start_again})
+                self.emit({"event": "models", "phase": "left-stopped", "models": [m.to_dict()], "message": f"{m.label} stays stopped", "start": hint})
+                continue
+            self.emit({"event": "models", "phase": "restarting", "models": [m.to_dict()], "message": f"Starting {m.label} again"})
+            self.say(f"Starting {m.label} again (loading can take a few minutes)...")
+            ok, text = self._start(m)
+            self.say(text)
+            if not ok:
+                everyone = False
+                self.say(f"The engine is not the problem if this is a one-off: start it with {start_hint(m)}")
+            self.restarts.append({**m.to_dict(), "restarted": ok, "asked": True, "message": text})
+            self.emit({"event": "models", "phase": "restarted" if ok else "restart-failed", "models": [m.to_dict()], "message": text})
+        return everyone
+
+    def report(self) -> dict:
+        return {"stopped": [m.to_dict() for m in self.stopped], "restarts": list(self.restarts)}
+
 def update_with_models(ctx: "updater.Context", gate: ModelGate, show: Callable[[dict], None] | None = None, **kwargs) -> dict:
     ctx.gate = gate
     ok, out, error, changed = False, None, None, False
@@ -217,6 +351,14 @@ def update_with_models(ctx: "updater.Context", gate: ModelGate, show: Callable[[
     if not restarted and out["exit_code"] in (0, 6):
         out["exit_code"] = EXIT_NOT_RESTARTED if out["exit_code"] == 0 else out["exit_code"]
     return out
+
+def build_context(root=None, feed: str | None = None, emit: Callable[[dict], None] = lambda event: None) -> "updater.Context":
+    import argparse
+    from litor_cli import update_cmd
+    from litor_ctl import signing
+    base = Path(root) if root else ec.components_dir()
+    return updater.Context(components=base, source=update_cmd._feed_source(argparse.Namespace(feed=feed), base), trusted=signing.load_trusted_keys(),
+                           hardware=updater.detect_hardware(), emit=emit)
 
 def summary(out: dict) -> str:
     parts = []

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from litor_ctl import vram_fit
 from litor_ctl.childenv import quiet_crash_env
 from litor_ctl import reader_room
@@ -22,6 +23,21 @@ from litor_cli.launch.catalog import Catalog, CatalogUnavailable
 
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = os.name == "nt"
+
+def install_isolation_words(catalog, data_dir: str | os.PathLike | None = None) -> list[str]:
+    chosen = data_dir or os.environ.get("LITOR_DATA_DIR")
+    places = getattr(catalog, "places", None) or []
+    if not chosen or not places or places[0].source == "explicit":
+        return []
+    main = Path(places[0].path)
+    try:
+        inside = os.path.commonpath([os.path.abspath(main), os.path.abspath(chosen)]) == os.path.abspath(chosen)
+    except ValueError:
+        inside = False
+    if inside:
+        return []
+    return [f"Litor is using the earlier install in {main} ({places[0].configs} saved model setting(s) and its engine settings), not a clean one in "
+            f"{chosen}: the data folder only says where model files are kept. To test from scratch, use a new user account or remove the earlier install first."]
 
 GYRO_METAL_ENGINE = (0, 1, 47)
 
@@ -64,6 +80,32 @@ MAC_FIRST_ANSWER = " The first answer on this Mac takes about 10 seconds longer,
 
 PICTURES_WAY_ON = (" To start now without it, turn pictures off (the Pictures step, or --vision off). "
                    "Or put the picture reader file (mmproj) next to your model files.")
+
+def setup_failure(lines: list[str], err: str, hint: str, details: str | None, own_files: bool) -> LaunchError:
+    err = err or argparse_failure(lines)
+    crashed = python_failure(lines) if not err else None
+    if crashed:
+        where = f" The whole setup output is in {details}." if details else ""
+        if missing_file(crashed):
+            return LaunchError(f"The model could not be installed. A file that setup needs is missing from this Litor install ({crashed}).",
+                               "Update Litor (`litor update`) and run it again." + where, 6)
+        if crashed.startswith("PermissionError"):
+            folder = re.findall(r"'([^']+)'", crashed)
+            shown = folder[-1] if folder else None
+            try:
+                shown = str(Path(shown).parent) if shown and Path(shown).name in ("models", "packs", "mtp") else shown
+            except (OSError, ValueError):
+                pass
+            return LaunchError("The model could not be installed. " + (f"Windows would not let Litor write to {shown}" if shown else
+                               "Windows would not let Litor write to a folder") + " (access denied).",
+                               "Pick a folder you own for the model files (the Folder step, or --data-dir D:\\Litor-models) and start again. "
+                               "Nothing was downloaded." + where, 6)
+        return LaunchError(f"The model could not be installed. Setup stopped with an error ({crashed}).", "Run it again." + where, 6)
+    way_on = PICTURES_WAY_ON if "picture reader" in err.lower() else ""
+    return LaunchError("The model could not be installed." + (f" {capital(err.rstrip('.'))}." if err else ""),
+                       (hint or ("Run it again: finished steps are skipped." if own_files else
+                                 "Run it again: finished steps are skipped and a download continues where it stopped."))
+                       + way_on + (f" Details: {details}" if details else ""), 6)
 
 class Cancelled(LaunchError):
     def __init__(self):
@@ -577,6 +619,39 @@ def download_text(dl: dict, already: bool, label: str | None = None) -> str:
         return f"The model files are already on this computer ({dl['total_gb']:.1f} GB); checking them"
     return f"{label}: {dl['done_gb']:.1f} of {dl['total_gb']:.1f} GB" if label else f"Downloading {dl['done_gb']:.1f} of {dl['total_gb']:.1f} GB"
 
+class DownloadPace:
+
+    WINDOW_S = 90.0
+    END_GB = 1.0
+    END_FRACTION = 0.05
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.samples: list[tuple[float, float]] = []
+
+    def add(self, done_gb: float) -> None:
+        now = self.clock()
+        self.samples.append((now, float(done_gb)))
+        self.samples = [s for s in self.samples if now - s[0] <= self.WINDOW_S]
+
+    def mb_per_s(self) -> float | None:
+        now = self.clock()
+        recent = [s for s in self.samples if now - s[0] <= self.WINDOW_S]
+        if not recent or now - recent[0][0] < 5.0:
+            return None
+        (t0, d0), d1 = recent[0], recent[-1][1]
+        return max(0.0, (d1 - d0) * 1000.0 / (now - t0))
+
+    def finishing(self, dl: dict) -> str:
+        total, done = float(dl.get("total_gb") or 0), float(dl.get("done_gb") or 0)
+        left = total - done
+        if total <= 0 or left <= 0 or not (left <= self.END_GB or left <= total * self.END_FRACTION) or float(dl.get("percent") or 0) < 90:
+            return ""
+        speed = self.mb_per_s()
+        pace = "" if speed is None else (f", {speed:.1f} MB/s" if speed >= 0.05 else ", waiting for data")
+        size = f"{left * 1000:.0f} MB" if left < 10 else f"{left:.1f} GB"
+        return f" Finishing the last pieces ({size} left{pace})."
+
 class SteadyBar:
 
     def __init__(self) -> None:
@@ -698,6 +773,67 @@ def _reader_room_facts(config: Path | None, room: reader_room.NoRoom) -> tuple[i
         except Exception:
             free = None
     return card, free
+
+def explain_engine_exit(result: dict, config: Path | None, marks: dict | None = None, server_log: Path | None = None,
+                        shared_memory: bool = False) -> tuple[str, str]:
+    server_lines = _lines_since(server_log, (marks or {}).get(str(server_log))) if (server_log and marks is not None) else []
+    for x in server_lines:
+        busy = re.search(r"port (\d+) is already in use", x)
+        if busy:
+            return (f"Port {busy.group(1)} is already in use by another program.",
+                    f"Close it, or start with a different port (for example --port {int(busy.group(1)) + 1}). The server's log: {server_log}")
+    lines, log = engine_log_tail(config, since=marks)
+    if marks is not None and not lines:
+        own = [x for x in server_lines if re.search(r"server\.py: error:|error:", x, re.I)]
+        if own:
+            lines, log = own, str(server_log)
+    lines = lines or [x.strip() for x in str(result.get("log_tail") or "").split(" | ") if x.strip()]
+
+    vram_cause = vram_fit.engine_stop_reason(lines)
+    reader = None if vram_cause else reader_room.find(lines)
+    cause = vram_cause or next((x for x in reversed(lines) if CAUSE_LINE.search(x) and not x.lstrip().startswith(("litor generate: ", "litor serve: expert"))), None)
+    cause = (cause or (lines[-1] if lines else "")).strip()
+    cause = re.sub(r"^(\[litor\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?", "", cause)[:240]
+    state, why = result.get("state"), result.get("error") or result.get("message")
+    if why == "startup_wait_expired":
+        stage = "The model did not finish loading in time"
+    elif why == "server_exited" or result.get("engine_exit_code") is not None:
+        code = result.get("engine_exit_code")
+        stage = "The engine stopped while it was loading the model" + (f" (exit code {code})" if code not in (None, 0) else "")
+    else:
+        stage = f"The server did not become ready ({state}: {why or 'see the engine log'})"
+    hsa = HSA_START.search(" ".join(lines + [str(why or "")]))
+    if hsa:
+
+        real = next((x for x in reversed(lines) if any(p.search(x) for p, _ in KNOWN_CAUSES)), None)
+        if real:
+            hsa = None
+            cause = re.sub(r"^(\[litor\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?", "", real.strip())[:240]
+        else:
+            cause = ""
+    if reader is not None and not hsa:
+        card, free = _reader_room_facts(config, reader)
+        said, nxt = reader_room.could_not_start(card, reader_room.whole_need_mib(reader.need_mib, _reader_token_limit(config)), free)
+        return said, nxt + _log_sentence(log)
+    text = stage + (f": {cause}" if cause else ".")
+    if not text.endswith((".", "!")):
+        text += "."
+    step = HSA_START_NEXT if hsa else (VRAM_STOP_NEXT if vram_cause else next((words for pattern, words in KNOWN_CAUSES if pattern.search(" ".join([cause, str(why or "")]))), "Run it again; if it repeats, report the log."))
+    if shared_memory and not hsa and not any(p.search(" ".join([cause, str(why or "")])) for p, _ in (*KNOWN_CAUSES[:2], KNOWN_CAUSES[-1])):
+
+        try:
+            from litor_ctl import uma_pool, user_args as _ua
+            cfg = read_config(config) if config else {}
+            effective = {"args": list(cfg.get("args") or []), _ua.USER_KEY: cfg.get(_ua.USER_KEY)}
+            _ua.apply(effective)
+            advice = uma_pool.stop_advice(effective["args"])
+        except Exception:
+            advice = None
+        if advice:
+            if cause and not CAUSE_LINE.search(cause):
+                text = stage + "."
+            return text, advice + _log_sentence(log)
+    return text, step + _log_sentence(log)
 
 def _log_sentence(log: str | None) -> str:
     if log and os.path.isfile(log):

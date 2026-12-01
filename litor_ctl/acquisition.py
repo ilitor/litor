@@ -22,6 +22,11 @@ class AcquisitionRefused(RuntimeError):
             f"{what} is missing or out of date. Starting and serving never install or download "
             f"anything. Run: {self.command}")
 
+def explicit_commands() -> str:
+    if os.name == "nt":
+        return "START-HERE.bat (first-time setup), START-HERE.bat --update (update) or `litor install`"
+    return "./setup.sh (first-time setup), ./setup.sh --update (update) or `litor install`"
+
 def is_forbidden() -> bool:
     return _depth > 0 or os.environ.get(ENV, "").strip().lower() in ("1", "true", "yes", "on")
 

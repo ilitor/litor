@@ -226,6 +226,34 @@ namespace
     {
         const hparams &hp = m.hp;
         const int n = hp.n_embd, kv = hp.kv_dim();
+        for (int at = 0, n_tok; at < count; at += n_tok)
+        {
+            n_tok = std::min(count - at, max_window);
+            const float *f = feat + (size_t)at * t_stride;
+            const int pos = first + at;
+
+            const bool blas = g_mma && n_tok >= g_mma_min;
+            for (size_t b = 0; b < d.blocks.size(); ++b)
+            {
+                const drafter::block_t &lay = d.blocks[b];
+                ink_draft_fuse(f, k_stride, t_stride, d.fuse + 4 * b, d.mix, n,
+                               n_tok, stream);
+                ink_rms_norm(d.mix, lay.ctx_norm, d.mix, n, n_tok, n, n, d.eps,
+                             stream);
+                if (!blas)
+                    quantize(m, s, d.mix, n, n_tok, stream);
+                draft_product(m, s, lay.k_ctx, d.mix, d.kq, n_tok, !blas, stream);
+                ink_draft_norm_rope(
+                    d.kq, lay.k_ctx_norm, d.ctx_k[b] + (size_t)pos * kv,
+                    hp.n_head_kv, n_tok, hp.head_dim, pos, d.eps, d.theta, stream);
+                draft_product(m, s, lay.v_ctx, d.mix,
+                              d.ctx_v[b] + (size_t)pos * kv, n_tok, !blas, stream);
+            }
+            ink_draft_fuse(f, k_stride, t_stride, d.fuse + 12, d.mix, n, n_tok,
+                           stream);
+            ink_rms_norm(d.mix, d.rnn_norm, d.rnn + (size_t)pos * n, n, n_tok, n,
+                         n, d.eps, stream);
+        }
     }
 
     fn draft_flush(const model_t &m, state_t &s, drafter &d, cudaStream_t stream)
