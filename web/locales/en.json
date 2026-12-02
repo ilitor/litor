@@ -55,7 +55,7 @@
   "welcome.hw_fallback": "Local CUDA engine · 100% private",
   "welcome.hw_fmt": "{gpu} · {vram}100% local",
   "welcome.title": "What are we building today?",
-  "welcome.sub_html": "Switch model, resource profile, or context window live from the <strong>Engine</strong> button or the <strong>Panel</strong> tab.",
+  "welcome.sub_html": "Switch model, resource profile, or context window live from the <strong>top engine bar</strong> or the <strong>Panel</strong> tab.",
   "starter.1.k": "Architecture",
   "starter.1.t": "Looped MoE vs dense at 64K",
   "starter.1.p": "Compare looped-layer MoE architectures vs dense transformers in decode latency, VRAM bandwidth, and context retention at 64K.",
@@ -434,5 +434,7 @@
   "common.models": "Models",
   "embed.demo_q1": "A dog running on the beach at sunset",
   "embed.demo_q2": "CUDA kernel optimization on RTX GPUs",
-  "embed.demo_c3": "Classic handmade empanadas recipe"
+  "embed.demo_c3": "Classic handmade empanadas recipe",
+  "common.all": "All",
+  "runtime.gpu_short": "{pct}% · {mib} MiB"
 }

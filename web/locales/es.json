@@ -55,7 +55,7 @@
   "welcome.hw_fallback": "Motor CUDA local · 100% privado",
   "welcome.hw_fmt": "{gpu} · {vram}100% local",
   "welcome.title": "¿Qué construimos hoy?",
-  "welcome.sub_html": "Cambiá modelo, perfil de recursos o ventana de contexto en vivo desde el botón <strong>Motor</strong> o la pestaña <strong>Panel</strong>.",
+  "welcome.sub_html": "Cambiá modelo, perfil de recursos o ventana de contexto en vivo desde la <strong>barra superior</strong> o la pestaña <strong>Panel</strong>.",
   "starter.1.k": "Arquitectura",
   "starter.1.t": "MoE en loop vs denso a 64K",
   "starter.1.p": "Compará arquitecturas MoE con capas en loop vs transformers densos en latencia de decode, ancho de banda VRAM y retención de contexto a 64K.",
@@ -434,5 +434,7 @@
   "common.models": "Modelos",
   "embed.demo_q1": "Un perro corriendo por la playa al atardecer",
   "embed.demo_q2": "Optimización de kernels CUDA en tarjetas RTX",
-  "embed.demo_c3": "Receta clásica de empanadas salteñas cortadas a cuchillo"
+  "embed.demo_c3": "Receta clásica de empanadas salteñas cortadas a cuchillo",
+  "common.all": "Todos",
+  "runtime.gpu_short": "{pct}% · {mib} MiB"
 }

@@ -6,7 +6,7 @@
 <title>LITOR Studio</title>
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="web/vendor/katex/dist/katex.min.css">
-<link rel="stylesheet" href="web/styles.css?v=13">
+<link rel="stylesheet" href="web/styles.css?v=14">
 <script src="web/theme.js?v=2"></script>
 </head>
 <body>
@@ -46,12 +46,15 @@
     </div>
 
     <div class="topbar__center">
-      <button class="runtime-pill" id="top-runtime-pill" type="button" data-tip="Abrir control de modelo, perfil y contexto" data-i18n-tip="top.runtime_tip">
+      <button class="runtime-pill" id="top-runtime-pill" type="button" aria-expanded="false" data-tip="Abrir control de modelo, perfil y contexto" data-i18n-tip="top.runtime_tip" data-tip-sub="Ctrl+,">
         <span class="status-dot" id="status-dot" data-state="wait"></span>
         <span class="runtime-pill__model" id="top-model-name" data-i18n="top.connecting">Conectando...</span>
         <span class="runtime-pill__tag" id="top-model-quant" hidden>GGUF</span>
-        <span class="runtime-pill__sep">·</span>
+        <span class="runtime-pill__sep" aria-hidden="true">·</span>
         <span class="runtime-pill__meta mono" id="top-tier-ctx">-</span>
+        <span class="runtime-pill__ctrl" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6h12M4 10h12M4 14h12"/><circle cx="7" cy="6" r="1.5" fill="currentColor"/><circle cx="13" cy="10" r="1.5" fill="currentColor"/><circle cx="9" cy="14" r="1.5" fill="currentColor"/></svg>
+        </span>
       </button>
     </div>
 
@@ -69,10 +72,6 @@
       </button>
       <button class="btn-icon" id="theme-btn" type="button" aria-label="Cambiar tema" data-i18n-aria="top.theme_aria" data-tip="Cambiar tema claro / oscuro" data-i18n-tip="top.theme_tip">
         <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M16.5 11.8A6.8 6.8 0 0 1 8.2 3.5a7 7 0 1 0 8.3 8.3Z"/></svg>
-      </button>
-      <button class="btn-pill" id="drawer-btn" type="button" aria-expanded="false" data-tip="Control rápido del motor" data-i18n-tip="top.motor_tip" data-tip-sub="Ctrl+,">
-        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6h12M4 10h12M4 14h12"/><circle cx="7" cy="6" r="1.6" fill="currentColor"/><circle cx="13" cy="10" r="1.6" fill="currentColor"/><circle cx="9" cy="14" r="1.6" fill="currentColor"/></svg>
-        <span data-i18n="top.motor">Motor</span>
       </button>
     </div>
   </header>
@@ -138,11 +137,6 @@
             <span class="session-chip__k" data-i18n="session.label">Sesión</span>
             <span id="session-id-val">-</span>
           </button>
-          <button class="session-ctx mono" id="session-ctx-btn" type="button" data-tip="Desglose del context window" data-i18n-tip="session.ctx_tip" data-tip-sub="Click para inspeccionar tokens" data-i18n-tip-sub="session.ctx_sub" data-tone="ok">
-            <span class="session-ctx__dot"></span>
-            <span id="session-ctx-val">0 / 64K</span>
-            <span class="session-ctx__pct" id="session-ctx-pct">0%</span>
-          </button>
         </div>
         <div class="session-bar__acts">
           <div class="layout-seg" id="chat-layout-seg" role="group" aria-label="Ancho de vista del chat" data-i18n-aria="layout.aria">
@@ -173,7 +167,7 @@
           <span id="welcome-hw" data-i18n="welcome.hw_fallback">Motor CUDA local · 100% privado</span>
         </div>
         <h1 data-i18n="welcome.title">¿Qué construimos hoy?</h1>
-        <p class="welcome__sub" data-i18n-html="welcome.sub_html">Cambiá modelo, perfil de recursos o ventana de contexto en vivo desde el botón <strong>Motor</strong> o la pestaña <strong>Panel</strong>.</p>
+        <p class="welcome__sub" data-i18n-html="welcome.sub_html">Cambiá modelo, perfil de recursos o ventana de contexto en vivo desde la <strong>barra superior</strong> o la pestaña <strong>Panel</strong>.</p>
         <div class="starters" id="starters">
           <button type="button" data-i18n-prompt="starter.1.p" data-prompt="Compará arquitecturas MoE con capas en loop vs transformers densos en latencia de decode, ancho de banda VRAM y retención de contexto a 64K.">
             <span class="starter__k" data-i18n="starter.1.k">Arquitectura</span>
@@ -387,7 +381,7 @@
               </div>
 
               <button class="btn-icon btn-icon--sm" id="sampling-btn" type="button" aria-label="Parámetros de generación" data-i18n-aria="composer.samp_aria" data-tip="Parámetros de generación" data-i18n-tip="composer.samp_tip" data-tip-sub="Temperatura, Top-P, System prompt" data-i18n-tip-sub="composer.samp_sub">
-                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="10" r="2.6"/><path d="M10 3.2v1.6M10 15.2v1.6M3.2 10h1.6M15.2 10h1.6M5.2 5.2l1.1 1.1M13.7 13.7l1.1 1.1M14.8 5.2l-1.1 1.1M6.3 13.7l-1.1 1.1"/></svg>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 6h12M4 10h12M4 14h12"/><circle cx="7.5" cy="6" r="1.6" fill="var(--surface)"/><circle cx="13" cy="10" r="1.6" fill="var(--surface)"/><circle cx="9" cy="14" r="1.6" fill="var(--surface)"/></svg>
               </button>
             </div>
             <div class="composer__right">
@@ -450,6 +444,8 @@
             </span>
           </label>
         </div>
+      </div>
+      <div class="quick-drawer__foot">
         <button class="btn-primary" id="qd-apply" type="button" disabled data-i18n="drawer.apply">Aplicar y recargar motor</button>
         <div class="qd-row">
           <button class="btn-ghost" id="qd-unload" type="button" data-i18n="drawer.unload">Liberar VRAM</button>
@@ -890,6 +886,6 @@
 
 <script src="web/vendor/katex/dist/katex.min.js" defer></script>
 <script src="web/i18n.js?v=1" defer></script>
-<script src="web/app.js?v=15" defer></script>
+<script src="web/app.js?v=16" defer></script>
 </body>
 </html>

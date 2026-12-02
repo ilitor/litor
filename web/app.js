@@ -283,14 +283,15 @@ function isHtmlCode(code, lang) {
 }
 
 function renderCodeCard(code, lang) {
-  const canPreview = isHtmlCode(code, lang);
+  const cleanCode = String(code || "").replace(/^\n+|\n+$/g, "");
+  const canPreview = isHtmlCode(cleanCode, lang);
   const hlLang = lang || (canPreview ? "html" : "");
-  const linesN = code.split("\n").length;
+  const linesN = cleanCode ? cleanCode.split("\n").length : 0;
   const previewBtn = canPreview
     ? `<button type="button" class="code-card__preview" data-preview-html data-tip="${esc(t("code.preview_tip"))}"><svg viewBox="0 0 20 20" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M6.5 4.8a.9.9 0 0 1 1.36-.77l8.2 5.2a.9.9 0 0 1 0 1.54l-8.2 5.2a.9.9 0 0 1-1.36-.77V4.8Z"/></svg>${esc(t("code.preview"))}</button>`
     : "";
   const copyBtn = `<button type="button" data-copy-code aria-label="${esc(t("code.copy"))}" data-tip="${esc(t("code.copy"))}"><svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.8"/><path d="M5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5V5"/></svg></button>`;
-  return `<div class="code-card"><div class="code-card__head"><span>${esc(hlLang || t("code.label"))} · ${linesN} ln</span><div class="code-card__actions">${previewBtn}${copyBtn}</div></div><pre><code>${highlightCode(code, hlLang)}</code></pre></div>`;
+  return `<div class="code-card"><div class="code-card__head"><span>${esc(hlLang || t("code.label"))} · ${linesN} ln</span><div class="code-card__actions">${previewBtn}${copyBtn}</div></div><pre><code>${highlightCode(cleanCode, hlLang)}</code></pre></div>`;
 }
 
 function markdown(text, sources = null) {
@@ -337,7 +338,7 @@ function drawSpark(el, rawVals, color, maxHint = null) {
 
 function chatTitle(c) {
   const first = (c.messages || []).find((m) => m.role === "user" && m.text);
-  return first ? first.text.trim().slice(0, 44) : "Nuevo chat";
+  return first ? first.text.trim().slice(0, 44) : t("rail.new_chat");
 }
 
 function newChatObj() {
@@ -369,7 +370,11 @@ function setView(v) {
   $("tab-embed").setAttribute("aria-selected", String(activeView === "embed"));
   $("tab-panel").classList.toggle("is-active", activeView === "panel");
   $("tab-panel").setAttribute("aria-selected", String(activeView === "panel"));
-  $("drawer-btn").hidden = activeView !== "chat";
+  if ($("drawer-btn")) $("drawer-btn").hidden = activeView !== "chat";
+  if ($("top-runtime-pill")) {
+    const isOpen = activeView === "chat" && $("view-chat").classList.contains("drawer-open");
+    $("top-runtime-pill").setAttribute("aria-expanded", String(isOpen));
+  }
   if (activeView === "panel") fetchPanel(false);
   if (activeView === "embed") fetchEmbedStatus();
   if (activeView === "hub") openHubView();
@@ -377,7 +382,8 @@ function setView(v) {
 
 function setDrawer(open) {
   $("view-chat").classList.toggle("drawer-open", open);
-  $("drawer-btn").setAttribute("aria-expanded", String(open));
+  if ($("drawer-btn")) $("drawer-btn").setAttribute("aria-expanded", String(open));
+  if ($("top-runtime-pill")) $("top-runtime-pill").setAttribute("aria-expanded", String(open));
   pref.set("drawer", open ? "1" : "0");
 }
 
@@ -470,7 +476,7 @@ function renderCatPills() {
     b.onclick = () => { chatCatFilter = id; renderCatPills(); renderList(); };
     bar.appendChild(b);
   };
-  makePill("all", `Todos (${chats.length})`);
+  makePill("all", `${t("common.all")} (${chats.length})`);
   for (const item of counts.values()) makePill(item.id, `${item.label} (${item.count})`);
 }
 
@@ -504,16 +510,17 @@ function renderList() {
     const semPill = (chatSemMode && chatSemScores && chatSemScores.has(c.id))
       ? `<span class="chat-item__cat" data-tone="ok">${Math.round((chatSemScores.get(c.id) || 0) * 100)}%</span>`
       : "";
+    const badgesHtml = (catPill || semPill) ? `<span class="chat-item__badges">${catPill}${semPill}</span>` : "";
     const leftMeta = live
       ? `<span class="chat-item__live"><span class="status-dot" data-state="busy"></span>${esc(t("rail.generating"))}</span>`
-      : `<span>${fmtRelTime(c.time)} · ${(c.messages || []).length} msg</span>`;
+      : `<span class="chat-item__time">${fmtRelTime(c.time)} · ${(c.messages || []).length} msg</span>`;
     const ctxPill = est.total > 0
       ? `<span class="chat-item__ctx" data-tone="${tone}" title="${fmt(est.total)} / ${fmt(est.max)} tokens (${fmt(est.pct || 0, 1)}%)">${fmtK(est.total)} · ${pctInt}%</span>`
       : "";
     const barHtml = est.total > 0
       ? `<span class="chat-item__bar"><span class="chat-item__bar-fill" data-tone="${tone}" style="width:${Math.max(2, pctInt)}%"></span></span>`
       : "";
-    open.innerHTML = `<span class="chat-item__title">${esc(title)}</span><span class="chat-item__meta">${catPill}${semPill}${leftMeta}${ctxPill}</span>${barHtml}`;
+    open.innerHTML = `<span class="chat-item__title">${esc(title)}</span>${badgesHtml}<span class="chat-item__meta">${leftMeta}${ctxPill}</span>${barHtml}`;
     open.onclick = () => selectChat(c);
     const del = document.createElement("button");
     del.type = "button";
@@ -965,7 +972,10 @@ function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, count
     tierBox.appendChild(btn);
   }
   const activeP = (runtime.profiles || []).find((p) => p.id === draft.profile);
-  if (profEl) profEl.textContent = activeP ? t("runtime.gpu_reserve", { pct: activeP.pct, mib: activeP.vram_reserve_mib }) : "-";
+  if (profEl) {
+    const k = profEl.id === "qd-prof-pct" ? "runtime.gpu_short" : "runtime.gpu_reserve";
+    profEl.textContent = activeP ? t(k, { pct: activeP.pct, mib: activeP.vram_reserve_mib }) : "-";
+  }
   ctxBox.innerHTML = "";
   for (const c of (runtime.contexts || [32768, 65536, 131072, 262144])) {
     const btn = document.createElement("button");
@@ -1089,6 +1099,12 @@ function renderAllRuntime() {
   renderRuntimeWidgets($("qd-models"), $("qd-tiers"), $("qd-ctx"), $("qd-par"), $("qd-apply"), $("qd-models-n"), $("qd-prof-pct"), $("qd-ctx-lbl"), $("qd-par-lbl"));
   renderRuntimeWidgets($("p-models"), $("p-tiers"), $("p-ctx"), $("p-par"), $("p-apply"), $("p-models-n"), $("p-prof-note"), $("p-ctx-lbl"), $("p-par-lbl"));
   renderModelDirs();
+  const loaded = Boolean(runtime && runtime.loaded);
+  const busy = anyBusy();
+  if ($("qd-unload")) $("qd-unload").disabled = !loaded || busy;
+  if ($("qd-load")) $("qd-load").disabled = loaded || busy;
+  if ($("p-unload-btn")) $("p-unload-btn").disabled = !loaded || busy;
+  if ($("p-load-btn")) $("p-load-btn").disabled = loaded || busy;
   $("p-runtime-status").textContent = runtimeDirty() ? t("runtime.pending") : t("runtime.synced");
   syncSamplingInputs();
 }
@@ -1112,7 +1128,9 @@ function paintTopBar() {
   const pObj = (runtime.profiles || []).find((p) => p.id === runtime.profile);
   const pKey = pObj ? `profile.${pObj.id}.label` : "";
   const pLbl = pKey && t(pKey) !== pKey ? t(pKey) : (pObj ? pObj.label : runtime.profile);
-  $("top-model-name").textContent = runtime.model || "LITOR";
+  const topName = shortModelName(runtime.model, curModel ? curModel.file : "");
+  $("top-model-name").textContent = topName || "LITOR";
+  $("top-model-name").title = runtime.model || "";
   const q = quantBadge(curModel ? curModel.file : runtime.model);
   $("top-model-quant").textContent = q;
   $("top-model-quant").hidden = q === "GGUF";
@@ -3502,7 +3520,7 @@ function bindEvents() {
     if (activeView === "chat") setDrawer(!$("view-chat").classList.contains("drawer-open"));
     else setView("panel");
   };
-  $("drawer-btn").onclick = () => setDrawer(!$("view-chat").classList.contains("drawer-open"));
+  if ($("drawer-btn")) $("drawer-btn").onclick = () => setDrawer(!$("view-chat").classList.contains("drawer-open"));
   $("drawer-close").onclick = () => setDrawer(false);
 
   $("new-chat").onclick = () => selectChat(newChatObj());
@@ -3574,7 +3592,7 @@ function bindEvents() {
   $("ws-save-btn").onclick = () => saveSearchConfig(true);
   $("search-test-btn").onclick = testWebSearch;
   $("ctx-meter-btn").onclick = () => togglePopover("ctx-pop");
-  $("session-ctx-btn").onclick = () => togglePopover("ctx-pop");
+  if ($("session-ctx-btn")) $("session-ctx-btn").onclick = () => togglePopover("ctx-pop");
   $("ctx-new-chat").onclick = () => { closePopovers(); selectChat(newChatObj()); };
 
   $("sampling-btn").onclick = () => togglePopover("sampling-pop");
