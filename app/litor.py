@@ -187,10 +187,11 @@ def ggufs(root: Path, depth: int = 5):
     if not root.is_dir():
         return
     base = len(root.parts)
+    skip = {"node_modules", "__pycache__", "venv", "llama.cpp", "build", "dist", "blobs"}
     for d, dirs, files in os.walk(root):
         if len(Path(d).parts) - base >= depth:
             dirs[:] = []
-        dirs[:] = [x for x in dirs if not x.startswith((".", "$")) and x != "node_modules"]
+        dirs[:] = [x for x in dirs if not x.startswith((".", "$")) and x.lower() not in skip]
         for f in files:
             if f.lower().endswith(".gguf"):
                 yield Path(d) / f
@@ -614,7 +615,7 @@ def choose_interactive(card: dict, saved: dict, argv: list[str]):
             break
 
     saved_prof = rp.normalize_profile(saved.get("profile"))
-    if "--rapido" in argv and saved.get("profile"):
+    if "--rapido" in argv:
         profile = saved_prof
     else:
         prof_items = [
@@ -654,11 +655,20 @@ def choose_interactive(card: dict, saved: dict, argv: list[str]):
 
 
 def main(argv: list[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
+    if "-h" in argv or "--help" in argv:
+        print("Usage: LITOR.bat [model.gguf] [--models-dir <dir>] [--rapido] [--red] [--turbo | --lossless] [--no-browser]")
+        return 0
     enable_ansi()
+    no_browser = bool(os.environ.get("LITOR_NO_BROWSER")) or ("--no-browser" in argv)
     DATA.mkdir(parents=True, exist_ok=True)
     if port := running_port():
         print(f"\n  {OK}LITOR ya está corriendo en http://127.0.0.1:{port}/{RST}")
-        if not os.environ.get("LITOR_NO_BROWSER"):
+        if not no_browser:
             webbrowser.open(f"http://127.0.0.1:{port}/")
         return 0
     cards = gpus()
@@ -725,7 +735,7 @@ def main(argv: list[str]) -> int:
         "--config", str(CONFIG),
         "--port", str(port),
         "--host", host,
-    ] + ([] if os.environ.get("LITOR_NO_BROWSER") else ["--open"])
+    ] + ([] if no_browser else ["--open"])
     try:
         return subprocess.call(cmd, cwd=str(HOME), env=env)
     except KeyboardInterrupt:

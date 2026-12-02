@@ -363,7 +363,10 @@ class Catalog:
             for root, subdirs, files in os.walk(d):
                 if len(Path(root).relative_to(d).parts) >= DEPTH:
                     subdirs[:] = []
-                subdirs[:] = [x for x in subdirs if x not in (".git", "node_modules", ".internal")]
+                subdirs[:] = [
+                    x for x in subdirs
+                    if x.lower() not in (".git", "node_modules", ".internal", "__pycache__", ".venv", "venv", "llama.cpp", "build", "blobs")
+                ]
                 for f in files:
                     if not f.lower().endswith(".gguf") or f.lower().startswith("mmproj"):
                         continue
