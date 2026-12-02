@@ -47,10 +47,15 @@ const pref = {
   set(k, v) { try { localStorage.setItem("litor." + k, String(v)); } catch {} },
 };
 
+const t = (key, vars = null) => (window.LitorI18n ? window.LitorI18n.t(key, vars) : key);
+const localeTag = () => (window.LitorI18n ? window.LitorI18n.localeTag() : "en-US");
+
 let panelData = null;
 let runtime = null;
 let draft = { model: null, profile: null, ctx: null, parallel: 1, turbo: false };
 let activeView = pref.get("view", "chat");
+let chatLayout = pref.get("chatLayout", "comfortable");
+if (!["centered", "comfortable", "wide"].includes(chatLayout)) chatLayout = "comfortable";
 let showAllReqs = false;
 let chats = [];
 let chat = null;
@@ -97,7 +102,7 @@ function safeHttpUrl(raw) {
     return "";
   }
 }
-const fmt = (n, d = 0) => Number(n || 0).toLocaleString("es-AR", { maximumFractionDigits: d, minimumFractionDigits: d });
+const fmt = (n, d = 0) => Number(n || 0).toLocaleString(localeTag(), { maximumFractionDigits: d, minimumFractionDigits: d });
 const fmtK = (n) => {
   const v = Number(n || 0);
   if (v >= 1024) return `${(v / 1024).toFixed(v >= 10240 ? 0 : 1)}K`;
@@ -115,17 +120,32 @@ function fmtRelTime(ts) {
   if (!ts) return "";
   const d = new Date(ts);
   const diff = (Date.now() - ts) / 1000;
-  if (diff < 60) return "ahora";
+  if (diff < 60) return t("rail.now");
   if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  if (diff < 86400) return d.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" });
-  return d.toLocaleDateString("es-AR", { day: "2-digit", month: "short" });
+  if (diff < 86400) return d.toLocaleTimeString(localeTag(), { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleDateString(localeTag(), { day: "2-digit", month: "short" });
 }
 
 function fmtUptime(s) {
   if (s == null) return "-";
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
-  return h ? `activo ${h}h ${m}m` : `activo ${m}m`;
+  return h ? t("panel.uptime_hm", { h, m }) : t("panel.uptime_m", { m });
+}
+
+function setChatLayout(mode, persist = true) {
+  const next = ["centered", "comfortable", "wide"].includes(mode) ? mode : "comfortable";
+  chatLayout = next;
+  document.documentElement.dataset.chatLayout = next;
+  if (persist) pref.set("chatLayout", next);
+  const seg = $("chat-layout-seg");
+  if (seg) {
+    seg.querySelectorAll("[data-chat-layout]").forEach((btn) => {
+      const on = btn.dataset.chatLayout === next;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", String(on));
+    });
+  }
 }
 
 function toast(msg, ms = 4200) {
@@ -485,7 +505,7 @@ function renderList() {
       ? `<span class="chat-item__cat" data-tone="ok">${Math.round((chatSemScores.get(c.id) || 0) * 100)}%</span>`
       : "";
     const leftMeta = live
-      ? `<span class="chat-item__live"><span class="status-dot" data-state="busy"></span>generando…</span>`
+      ? `<span class="chat-item__live"><span class="status-dot" data-state="busy"></span>${esc(t("rail.generating"))}</span>`
       : `<span>${fmtRelTime(c.time)} · ${(c.messages || []).length} msg</span>`;
     const ctxPill = est.total > 0
       ? `<span class="chat-item__ctx" data-tone="${tone}" title="${fmt(est.total)} / ${fmt(est.max)} tokens (${fmt(est.pct || 0, 1)}%)">${fmtK(est.total)} · ${pctInt}%</span>`
@@ -498,7 +518,7 @@ function renderList() {
     const del = document.createElement("button");
     del.type = "button";
     del.className = "chat-item__del";
-    del.setAttribute("aria-label", "Borrar chat");
+    del.setAttribute("aria-label", t("rail.delete_chat"));
     del.innerHTML = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 6h10M8 6V4h4v2M7 6v10h6V6"/></svg>';
     del.onclick = () => removeChat(c);
     row.append(open, del);
@@ -607,13 +627,13 @@ function paintAssistant(el, m, live) {
       p.searchDot.dataset.state = searchingNow ? "busy" : (srcs.length ? "ok" : "wait");
       const usedLbl = (ws.used && ws.used.length ? ws.used : [ws.provider || "auto"]).map((k) => PROV_SHORT[k] || k).join(" · ");
       if (searchingNow) {
-        p.searchTitle.textContent = "Buscando en la web…";
+        p.searchTitle.textContent = t("msg.searching");
         p.searchStat.textContent = usedLbl;
       } else if (srcs.length) {
-        p.searchTitle.textContent = `${srcs.length} ${srcs.length === 1 ? "fuente" : "fuentes"}`;
+        p.searchTitle.textContent = srcs.length === 1 ? t("msg.source_one", { n: 1 }) : t("msg.source_many", { n: srcs.length });
         p.searchStat.textContent = `${usedLbl}${ws.elapsed_ms ? ` · ${fmt(ws.elapsed_ms / 1000, 1)} s` : ""}`;
       } else {
-        p.searchTitle.textContent = "Sin resultados web";
+        p.searchTitle.textContent = t("msg.no_web");
         p.searchStat.textContent = usedLbl;
       }
       p.searchQ.textContent = ws.query ? `“${ws.query}”` : "";
@@ -639,7 +659,7 @@ function paintAssistant(el, m, live) {
           + (s.snippet ? `<div class="source-row__snip">${esc(s.snippet)}</div>` : "")
           + `</${tag}>`;
       }).join("");
-      p.searchBody.innerHTML = noteHtml + (rowsHtml || (searchingNow ? '<div class="muted mono">Consultando buscador…</div>' : ""));
+      p.searchBody.innerHTML = noteHtml + (rowsHtml || (searchingNow ? `<div class="muted mono">${esc(t("msg.querying"))}</div>` : ""));
       el._lastSearchKey = skey;
     }
   }
@@ -654,13 +674,13 @@ function paintAssistant(el, m, live) {
     const words = m.reasoning.trim().split(/\s+/).filter(Boolean).length;
     if (thinkingNow) {
       const secs = m._thinkStart ? (performance.now() - m._thinkStart) / 1000 : 0;
-      p.title.textContent = "Razonando…";
-      p.stat.textContent = `${fmt(secs, 1)} s · ${fmt(words)} pal.`;
+      p.title.textContent = t("msg.thinking");
+      p.stat.textContent = `${fmt(secs, 1)} s · ${fmt(words)} ${t("msg.words")}`;
     } else {
       p.title.textContent = m.thinkSecs != null
-        ? `Razonó ${fmt(Math.max(1, Math.round(m.thinkSecs)))} s`
-        : "Razonamiento";
-      p.stat.textContent = `${fmt(words)} pal.`;
+        ? t("msg.thought_s", { s: fmt(Math.max(1, Math.round(m.thinkSecs))) })
+        : t("msg.thought");
+      p.stat.textContent = `${fmt(words)} ${t("msg.words")}`;
     }
     const lastLine = m.reasoning.trim().split("\n").pop() || "";
     p.peek.textContent = lastLine.slice(-110);
@@ -685,9 +705,9 @@ function paintAssistant(el, m, live) {
     const pp = m._promptProg;
     if (pp && pp.total > 0) {
       const pct = Math.min(100, Math.round(((pp.processed || 0) / pp.total) * 100));
-      p.waitP.textContent = `Leyendo prompt: ${fmt(pp.processed || 0)} / ${fmt(pp.total)} tokens (${pct}%)`;
+      p.waitP.textContent = t("panel.act.reading", { read: fmt(pp.processed || 0), total: fmt(pp.total), pct });
     } else {
-      p.waitP.textContent = "Procesando prompt en GPU…";
+      p.waitP.textContent = t("msg.gpu_wait");
     }
   }
 
@@ -708,7 +728,8 @@ function paintAssistant(el, m, live) {
   p.meta.hidden = !showMeta;
   if (showMeta) {
     const isLast = chat.messages[chat.messages.length - 1] === m;
-    const key = `${m.meta || ""}|${m.reqId || ""}|${m.autoWrap ? 1 : 0}|${m.text ? 1 : 0}|${hasThink ? 1 : 0}|${isLast ? 1 : 0}`;
+    const langKey = window.LitorI18n ? window.LitorI18n.lang() : "es";
+    const key = `${langKey}|${m.meta || ""}|${m.reqId || ""}|${m.autoWrap ? 1 : 0}|${m.text ? 1 : 0}|${hasThink ? 1 : 0}|${isLast ? 1 : 0}`;
     if (el._lastMetaKey !== key) {
       const reqShort = m.reqId ? String(m.reqId).slice(0, 12) : "";
       const icoCopy = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.8"/><path d="M5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5V5"/></svg>';
@@ -717,14 +738,14 @@ function paintAssistant(el, m, live) {
       const icoSid = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M7.5 4.5 6 15.5M14 4.5l-1.5 11M4 8h12.5M3.5 12.5H16"/></svg>';
       const icoRegen = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.5-4"/><path d="M16 4v3.2h-3.2"/></svg>';
       p.meta.innerHTML = `<span class="mono">${esc(m.meta || "")}</span>`
-        + (m.autoWrap ? '<span class="wrap-badge" data-tip="Razonamiento cerrado automáticamente">Auto-wrap</span>' : "")
-        + (reqShort ? `<button type="button" class="req-id-btn" data-copy-req data-tip="Copiar Request ID" data-tip-sub="${esc(m.reqId)}">req:${esc(reqShort)}</button>` : "")
+        + (m.autoWrap ? `<span class="wrap-badge" data-tip="${esc(t("msg.auto_wrap"))}">Auto-wrap</span>` : "")
+        + (reqShort ? `<button type="button" class="req-id-btn" data-copy-req data-tip="${esc(t("msg.copy_req"))}" data-tip-sub="${esc(m.reqId)}">req:${esc(reqShort)}</button>` : "")
         + '<span class="msg-meta__acts">'
-        + (m.text || hasThink ? `<button type="button" class="msg-act-btn" data-copy-msg aria-label="Copiar respuesta" data-tip="Copiar respuesta">${icoCopy}</button>` : "")
-        + (hasThink ? `<button type="button" class="msg-act-btn" data-copy-think aria-label="Copiar razonamiento" data-tip="Copiar razonamiento">${icoThink}</button>` : "")
-        + `<button type="button" class="msg-act-btn" data-copy-diag aria-label="Copiar diagnóstico completo" data-tip="Copiar todo" data-tip-sub="Sesión, thinking, respuesta y métricas">${icoDiag}</button>`
-        + `<button type="button" class="msg-act-btn" data-copy-sid aria-label="Copiar Session ID" data-tip="Copiar Session ID">${icoSid}</button>`
-        + (isLast ? `<button type="button" class="msg-act-btn" data-regen aria-label="Regenerar respuesta" data-tip="Regenerar respuesta">${icoRegen}</button>` : "")
+        + (m.text || hasThink ? `<button type="button" class="msg-act-btn" data-copy-msg aria-label="${esc(t("msg.copy_reply"))}" data-tip="${esc(t("msg.copy_reply"))}">${icoCopy}</button>` : "")
+        + (hasThink ? `<button type="button" class="msg-act-btn" data-copy-think aria-label="${esc(t("msg.copy_think"))}" data-tip="${esc(t("msg.copy_think"))}">${icoThink}</button>` : "")
+        + `<button type="button" class="msg-act-btn" data-copy-diag aria-label="${esc(t("msg.copy_all"))}" data-tip="${esc(t("msg.copy_all"))}" data-tip-sub="${esc(t("msg.copy_all_sub"))}">${icoDiag}</button>`
+        + `<button type="button" class="msg-act-btn" data-copy-sid aria-label="${esc(t("session.copy_id"))}" data-tip="${esc(t("session.copy_id"))}">${icoSid}</button>`
+        + (isLast ? `<button type="button" class="msg-act-btn" data-regen aria-label="${esc(t("msg.regen"))}" data-tip="${esc(t("msg.regen"))}">${icoRegen}</button>` : "")
         + "</span>";
       el._lastMetaKey = key;
     }
@@ -895,7 +916,7 @@ function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, count
   if (!runtime || !modelBox) return;
   const list = runtime.models || [];
   const validN = list.filter((m) => !m.why).length;
-  if (countEl) countEl.textContent = countEl.id === "p-models-n" ? `${validN} compatibles` : String(validN);
+  if (countEl) countEl.textContent = countEl.id === "p-models-n" ? t("runtime.compatible", { n: validN }) : String(validN);
   modelBox.innerHTML = "";
   for (const m of list) {
     const isEmbed = m.kind === "embed" || m.arch === "mistral_contrastive";
@@ -909,7 +930,7 @@ function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, count
     const szTxt = m.size < (1 << 30) ? `${Math.round(m.size / 1048576)} MB` : `${fmt(m.size / (1 << 30), 1)} GB`;
     const tagTxt = isEmbed ? `EMBED · ${quantBadge(m.file)}` : quantBadge(m.file);
     const subTxt = m.why ? esc(m.why) : (isEmbed
-      ? `${szTxt} · Multimodal 1024d · ${m.embed_loaded ? "Activo en VRAM" : "Abrir Embeddings"}`
+      ? `${szTxt} · Multimodal 1024d · ${m.embed_loaded ? t("runtime.embed_active") : t("runtime.embed_open")}`
       : szTxt);
     btn.innerHTML = `<div class="model-opt__top"><span class="model-opt__name" title="${esc(m.file)}">${esc(m.id)}</span>`
       + `<span class="model-opt__tag${isEmbed ? " model-opt__tag--embed" : ""}">${esc(tagTxt)}</span></div>`
@@ -929,11 +950,13 @@ function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, count
   }
   tierBox.innerHTML = "";
   for (const p of (runtime.profiles || [])) {
+    const pLabel = t(`profile.${p.id}.label`);
+    const pTag = t(`profile.${p.id}.tag`);
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "tier-opt" + (draft.profile === p.id ? " is-selected" : "");
-    btn.innerHTML = `<div class="tier-opt__top"><span class="tier-opt__title">${esc(p.label)}</span><span class="tier-opt__pct">${p.pct}%</span></div>`
-      + `<div class="tier-opt__desc">${esc(p.tag)} · reserva ${p.vram_reserve_mib} MiB</div>`;
+    btn.innerHTML = `<div class="tier-opt__top"><span class="tier-opt__title">${esc(pLabel !== `profile.${p.id}.label` ? pLabel : p.label)}</span><span class="tier-opt__pct">${p.pct}%</span></div>`
+      + `<div class="tier-opt__desc">${esc(pTag !== `profile.${p.id}.tag` ? pTag : p.tag)} · ${esc(t("runtime.reserve", { mib: p.vram_reserve_mib }))}</div>`;
     btn.onclick = () => {
       draft.profile = p.id;
       draft.ctx = p.default_ctx;
@@ -942,7 +965,7 @@ function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, count
     tierBox.appendChild(btn);
   }
   const activeP = (runtime.profiles || []).find((p) => p.id === draft.profile);
-  if (profEl) profEl.textContent = activeP ? `${activeP.pct}% GPU · reserva ${activeP.vram_reserve_mib} MiB` : "-";
+  if (profEl) profEl.textContent = activeP ? t("runtime.gpu_reserve", { pct: activeP.pct, mib: activeP.vram_reserve_mib }) : "-";
   ctxBox.innerHTML = "";
   for (const c of (runtime.contexts || [32768, 65536, 131072, 262144])) {
     const btn = document.createElement("button");
@@ -964,7 +987,7 @@ function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, count
       btn.onclick = () => { draft.parallel = n; renderAllRuntime(); };
       parBox.appendChild(btn);
     }
-    if (parEl) parEl.textContent = curPar > 1 ? `${curPar} slots` : "1 (solo)";
+    if (parEl) parEl.textContent = curPar > 1 ? t("runtime.slots", { n: curPar }) : t("runtime.solo");
   }
   if (applyBtn) applyBtn.disabled = !runtimeDirty() || anyBusy();
 }
@@ -974,7 +997,7 @@ function renderAllRuntime() {
   if ($("p-turbo")) $("p-turbo").checked = Boolean(draft.turbo);
   renderRuntimeWidgets($("qd-models"), $("qd-tiers"), $("qd-ctx"), $("qd-par"), $("qd-apply"), $("qd-models-n"), $("qd-prof-pct"), $("qd-ctx-lbl"), $("qd-par-lbl"));
   renderRuntimeWidgets($("p-models"), $("p-tiers"), $("p-ctx"), $("p-par"), $("p-apply"), $("p-models-n"), $("p-prof-note"), $("p-ctx-lbl"), $("p-par-lbl"));
-  $("p-runtime-status").textContent = runtimeDirty() ? "Cambios pendientes" : "Sincronizado";
+  $("p-runtime-status").textContent = runtimeDirty() ? t("runtime.pending") : t("runtime.synced");
 }
 
 function paintTopBar() {
@@ -983,9 +1006,9 @@ function paintTopBar() {
     dot.dataset.state = "busy";
   } else if (!runtime) {
     dot.dataset.state = "down";
-    $("top-model-name").textContent = "Sin conexión";
+    $("top-model-name").textContent = t("top.offline");
     $("top-model-quant").hidden = true;
-    $("top-tier-ctx").textContent = "Abrí LITOR.bat";
+    $("top-tier-ctx").textContent = t("top.open_bat");
     return;
   } else if (!runtime.loaded) {
     dot.dataset.state = "wait";
@@ -994,6 +1017,8 @@ function paintTopBar() {
   }
   const curModel = (runtime.models || []).find((m) => m.id === runtime.model);
   const pObj = (runtime.profiles || []).find((p) => p.id === runtime.profile);
+  const pKey = pObj ? `profile.${pObj.id}.label` : "";
+  const pLbl = pKey && t(pKey) !== pKey ? t(pKey) : (pObj ? pObj.label : runtime.profile);
   $("top-model-name").textContent = runtime.model || "LITOR";
   const q = quantBadge(curModel ? curModel.file : runtime.model);
   $("top-model-quant").textContent = q;
@@ -1001,8 +1026,8 @@ function paintTopBar() {
   const parTag = Number(runtime.parallel || 1) > 1 ? ` · ${runtime.parallel}×` : "";
   const turboTag = runtime.turbo ? " · Turbo" : "";
   $("top-tier-ctx").textContent = runtime.loaded
-    ? `${pObj ? pObj.label : runtime.profile} · ${fmtCtx(runtime.ctx || 0)}${parTag}${turboTag}`
-    : "Descargado";
+    ? `${pLbl} · ${fmtCtx(runtime.ctx || 0)}${parTag}${turboTag}`
+    : t("top.unloaded");
   paintComposerModel();
 }
 
@@ -1040,7 +1065,8 @@ function togglePopover(id) {
 }
 
 function syncEffortUI() {
-  const lbl = EFFORT_LABELS[effort] || "Medio";
+  const k = `effort.${effort}`;
+  const lbl = t(k) !== k ? t(k) : (EFFORT_LABELS[effort] || "Medium");
   if ($("composer-effort-lbl")) $("composer-effort-lbl").textContent = lbl;
   if ($("pop-effort-cur")) $("pop-effort-cur").textContent = lbl;
   if ($("dock-effort-bars")) $("dock-effort-bars").dataset.level = effort;
@@ -1249,9 +1275,9 @@ function paintContextMeter(info) {
   const cchT = Number(info.cached_tokens || 0);
   const freeT = Math.max(0, Number(info.free_tokens != null ? info.free_tokens : (maxCtx - tot)));
 
-  if ($("ctx-pop-mode")) $("ctx-pop-mode").textContent = info.exact ? "Exacto" : "Estimado";
+  if ($("ctx-pop-mode")) $("ctx-pop-mode").textContent = info.exact ? t("pop.ctx.exact") : t("pop.ctx.estimated");
   if ($("ctx-pop-pct")) $("ctx-pop-pct").textContent = `${fmt(pct, 1)}%`;
-  if ($("ctx-pop-sub")) $("ctx-pop-sub").textContent = `${fmt(tot)} / ${fmt(maxCtx)} tokens · ${fmt(freeT)} libres`;
+  if ($("ctx-pop-sub")) $("ctx-pop-sub").textContent = t("pop.ctx.sub", { tot: fmt(tot), max: fmt(maxCtx), free: fmt(freeT) });
   const wPct = (v) => `${Math.min(100, (v / maxCtx) * 100).toFixed(2)}%`;
   if ($("ctx-bar-sys")) $("ctx-bar-sys").style.width = wPct(sysT);
   if ($("ctx-bar-user")) $("ctx-bar-user").style.width = wPct(usrT);
@@ -1272,7 +1298,7 @@ function paintContextMeter(info) {
   const turns = chat ? (chat.messages || []).filter((x) => x.role === "user").length : 0;
   if ($("ctx-pop-meta")) {
     const mLbl = runtime ? shortModelName(runtime.model, "") : "LITOR";
-    $("ctx-pop-meta").textContent = `${turns} ${turns === 1 ? "turno" : "turnos"} · ${mLbl}`;
+    $("ctx-pop-meta").textContent = `${turns} ${turns === 1 ? t("pop.ctx.turn") : t("pop.ctx.turns")} · ${mLbl}`;
   }
 }
 
@@ -1348,12 +1374,12 @@ function renderPanel() {
   const st = panelData.status || {};
 
   const stateMap = {
-    idle: ["Inactivo", "ok"],
-    reading: ["Leyendo prompt", "busy"],
-    generating: ["Generando", "busy"],
-    unloaded: ["Descargado", "wait"],
+    idle: [t("panel.state.idle"), "ok"],
+    reading: [t("panel.state.reading"), "busy"],
+    generating: [t("panel.state.generating"), "busy"],
+    unloaded: [t("panel.state.unloaded"), "wait"],
   };
-  const [stLabel, stDot] = stateMap[live.state] || ["Listo", "ok"];
+  const [stLabel, stDot] = stateMap[live.state] || [t("panel.state.ready"), "ok"];
   $("p-state-text").textContent = stLabel;
   $("p-state-dot").dataset.state = stDot;
   $("p-uptime").textContent = fmtUptime(st.uptime_s);
@@ -1363,22 +1389,22 @@ function renderPanel() {
 
   if (live.state === "reading" && live.prompt_total) {
     const pct = Math.min(100, Math.round(((live.prompt_read || 0) / live.prompt_total) * 100));
-    $("p-activity").textContent = `Leyendo prompt: ${fmt(live.prompt_read || 0)} / ${fmt(live.prompt_total)} tokens (${pct}%)`;
+    $("p-activity").textContent = t("panel.act.reading", { read: fmt(live.prompt_read || 0), total: fmt(live.prompt_total), pct });
     $("p-progress-bar").style.width = pct + "%";
   } else if (live.state === "generating") {
-    $("p-activity").textContent = `Generando: ${fmt(live.generated || 0)} tokens · ${fmt(live.tok_s || 0, 1)} tok/s · ${fmt(live.elapsed_s || 0, 1)} s`;
+    $("p-activity").textContent = t("panel.act.generating", { gen: fmt(live.generated || 0), tps: fmt(live.tok_s || 0, 1), secs: fmt(live.elapsed_s || 0, 1) });
     $("p-progress-bar").style.width = "100%";
   } else {
     $("p-activity").textContent = runtime?.loaded
-      ? `Motor residente · contexto máximo ${fmtCtx(eng.max_context || runtime?.ctx || 0)} tokens`
-      : "Modelo descargado de la VRAM (se recarga en la próxima solicitud).";
+      ? t("panel.act.resident", { ctx: fmtCtx(eng.max_context || runtime?.ctx || 0) })
+      : t("panel.act.unloaded");
     $("p-progress-bar").style.width = "0%";
   }
 
   const lastTps = reqs.length && reqs[0].decode_tok_s ? reqs[0].decode_tok_s : 0;
   const curTps = live.tok_s || lastTps || 0;
   $("kpi-tps").textContent = curTps ? `${fmt(curTps, 1)} t/s` : "-";
-  $("kpi-tps-sub").textContent = live.tok_s ? "en vivo" : "último turno";
+  $("kpi-tps-sub").textContent = live.tok_s ? t("panel.kpi.live") : t("panel.kpi.last_turn");
   drawSpark($("spark-tps"), hist.tok_s, "#ea7c3c");
 
   const gpuName = hs.gpu_name || "NVIDIA GPU";
@@ -1397,8 +1423,8 @@ function renderPanel() {
   $("gpu-mini-temp").textContent = hw.gpu_temp != null ? `${Math.round(hw.gpu_temp)}°C` : "-";
   $("gpu-mini-bar").style.width = vPct + "%";
   $("gpu-mini-vram").textContent = vTot ? `VRAM ${fmt(vUsed / (1 << 30), 1)}/${fmt(vTot / (1 << 30), 0)}G` : "VRAM -";
-  $("gpu-mini-tps").textContent = curTps ? `${fmt(curTps, 1)} t/s` : "Listo";
-  $("welcome-hw").textContent = `${gpuName} · ${vTot ? `${fmt(vTot / (1 << 30), 0)} GB VRAM · ` : ""}100% local`;
+  $("gpu-mini-tps").textContent = curTps ? `${fmt(curTps, 1)} t/s` : t("rail.ready");
+  $("welcome-hw").textContent = t("welcome.hw_fmt", { gpu: gpuName, vram: vTot ? `${fmt(vTot / (1 << 30), 0)} GB VRAM · ` : "" });
 
   $("kpi-temp").textContent = hw.gpu_temp != null ? `${Math.round(hw.gpu_temp)} °C` : "-";
   $("kpi-power").textContent = hw.gpu_power != null ? `${Math.round(hw.gpu_power)} W` : "-";
@@ -1429,7 +1455,7 @@ function renderPanel() {
   const free = Math.max(0, maxCtx - usedTot);
   const pctCtx = Math.round((usedTot / maxCtx) * 100);
 
-  $("p-ctx-cap").textContent = `Máx. ${fmtCtx(maxCtx)}`;
+  $("p-ctx-cap").textContent = t("panel.ctx.max", { v: fmtCtx(maxCtx) });
   $("p-ctx-pct").textContent = `${pctCtx}%`;
   $("p-ctx-used").textContent = `${fmtK(usedTot)} / ${fmtCtx(maxCtx)}`;
   $("leg-cached").textContent = fmtK(cached);
@@ -1453,7 +1479,7 @@ function renderPanel() {
   const hitTxt = latest.hit_rate != null ? ` · ${Math.round(latest.hit_rate * 100)}% hit` : "";
   $("h-experts").textContent = slots
     ? `${fmt(slots)} / ${fmt(slotsTot)}${expGb ? ` · ${fmt(expGb, 1)} GB` : ""}${hitTxt}`
-    : (runtime?.loaded ? "En VRAM" : "Descargado");
+    : (runtime?.loaded ? t("panel.health.in_vram") : t("top.unloaded"));
   $("h-experts-bar").style.width = `${slots ? Math.min(100, Math.round((slots / slotsTot) * 100)) : (runtime?.loaded ? 100 : 0)}%`;
 
   const ramPct = rTot ? Math.round((rUsed / rTot) * 100) : 0;
@@ -1466,7 +1492,7 @@ function renderPanel() {
 
   const parked = cc.parked || 0;
   const parkCap = cc.slots || eng.conversation_cache_slots || 8;
-  $("h-park").textContent = `${parked} / ${parkCap} (${cc.restores || 0} restaurados)`;
+  $("h-park").textContent = `${parked} / ${parkCap} (${t("panel.health.restored", { n: cc.restores || 0 })})`;
   $("h-park-bar").style.width = `${parkCap ? Math.min(100, Math.round((parked / parkCap) * 100)) : 0}%`;
 
   const baseOrigin = location.origin;
@@ -1475,24 +1501,24 @@ function renderPanel() {
 
   const kept = m.requests_kept || reqs.length;
   $("p-req-all").hidden = kept <= 12;
-  $("p-req-all").textContent = showAllReqs ? "Mostrar últimos 12" : `Mostrar todos (${kept})`;
+  $("p-req-all").textContent = showAllReqs ? t("panel.reqs.show_12") : t("panel.reqs.show_all", { n: kept });
   const tot = m.totals || {};
   const avgDec = tot.decode_ms > 0 ? (tot.output_tokens / (tot.decode_ms / 1000)) : 0;
   $("p-req-totals").textContent = tot.requests
-    ? `${fmt(tot.requests)} solicitudes · ${fmt(tot.output_tokens || 0)} tokens generados · promedio ${fmt(avgDec, 1)} tok/s`
-    : "Sin solicitudes completadas todavía";
+    ? t("panel.reqs.totals", { reqs: fmt(tot.requests), toks: fmt(tot.output_tokens || 0), tps: fmt(avgDec, 1) })
+    : t("panel.reqs.none");
 
   const tb = $("p-req-body");
   if (!reqs.length) {
-    tb.innerHTML = '<tr><td colspan="9" class="muted">Sin solicitudes aún</td></tr>';
+    tb.innerHTML = `<tr><td colspan="9" class="muted">${esc(t("panel.reqs.empty"))}</td></tr>`;
   } else {
     tb.innerHTML = reqs.map((r) => {
-      const ts = r.time ? new Date(r.time * 1000).toLocaleTimeString("es-AR") : "-";
+      const ts = r.time ? new Date(r.time * 1000).toLocaleTimeString(localeTag()) : "-";
       const fin = r.finish || r.status || "stop";
       const stKey = fin === "stop" || fin === "length" || fin === "ok" || fin === "done"
         ? "done"
         : (fin === "cancel" || fin === "disconnect" || fin === "aborted" || fin === "closed" ? "closed" : "error");
-      const stTxt = stKey === "done" ? "Listo" : stKey === "closed" ? "Cortado" : "Error";
+      const stTxt = stKey === "done" ? t("panel.reqs.st_done") : stKey === "closed" ? t("panel.reqs.st_closed") : t("panel.reqs.st_err");
       const wrapPill = r.reasoning_recoveries ? '<span class="wrap-badge">Auto-wrap</span>' : "";
       const copyId = r.session_id || r.id || "";
       const idLbl = r.session_id ? r.session_id : (r.id ? `req:${r.id}` : "-");
@@ -1537,10 +1563,10 @@ async function fetchPanel(syncDraft = false) {
 }
 
 async function applyRuntime() {
-  if (anyBusy()) { toast("Frená las respuestas activas antes de recargar el motor."); return; }
+  if (anyBusy()) { toast(t("toast.busy_reload")); return; }
   for (const id of ["qd-apply", "p-apply"]) {
     const b = $(id);
-    if (b) { b.disabled = true; b.textContent = "Recargando motor…"; }
+    if (b) { b.disabled = true; b.textContent = t("drawer.applying"); }
   }
   $("status-dot").dataset.state = "wait";
   try {
@@ -1555,30 +1581,36 @@ async function applyRuntime() {
     if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
     runtime = j;
     draft = { model: runtime.model, profile: runtime.profile, ctx: runtime.ctx, parallel: runtime.parallel || 1, turbo: Boolean(runtime.turbo) };
-    toast(`Motor listo: ${runtime.model} (${runtime.profile} · ${fmtCtx(runtime.ctx)} · ${runtime.parallel || 1}×${runtime.turbo ? " · Turbo" : ""})`);
+    toast(t("toast.engine_ready", {
+      model: runtime.model,
+      profile: runtime.profile,
+      ctx: fmtCtx(runtime.ctx),
+      par: runtime.parallel || 1,
+      turbo: runtime.turbo ? " · Turbo" : "",
+    }));
     await fetchPanel(true);
     refreshContextExact(true);
   } catch (e) {
-    toast("No se pudo aplicar: " + e.message, 6500);
+    toast(t("toast.apply_fail", { msg: e.message }), 6500);
     await fetchPanel(true);
   } finally {
     for (const id of ["qd-apply", "p-apply"]) {
       const b = $(id);
-      if (b) { b.textContent = "Aplicar y recargar motor"; b.disabled = !runtimeDirty(); }
+      if (b) { b.textContent = t("drawer.apply"); b.disabled = !runtimeDirty(); }
     }
   }
 }
 
 async function unloadEngine() {
   const r = await fetch("unload", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-  toast(r.ok ? "VRAM liberada." : "No se pudo liberar (¿solicitud activa?).");
+  toast(r.ok ? t("toast.vram_freed") : t("toast.vram_fail"));
   fetchPanel(false);
 }
 
 async function loadEngine() {
-  toast("Cargando motor en GPU…");
+  toast(t("toast.loading_gpu"));
   const r = await fetch("load", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-  toast(r.ok ? "Motor cargado." : "Error al cargar el motor.");
+  toast(r.ok ? t("toast.loaded") : t("toast.load_err"));
   fetchPanel(true);
 }
 
@@ -1627,9 +1659,9 @@ function formatJobMeta(m, info) {
   const n = (info.usage && info.usage.completion_tokens) || info.pieces || 0;
   const rate = (info.timings && info.timings.predicted_per_second) || info.tok_s || 0;
   if (n) {
-    m.meta = `${fmt(n)} tokens` + (rate ? ` · ${fmt(rate, 1)} tok/s` : "") + (m.stopped ? " · detenido" : "");
+    m.meta = `${fmt(n)} tokens` + (rate ? ` · ${fmt(rate, 1)} tok/s` : "") + (m.stopped ? ` · ${t("msg.stopped")}` : "");
   } else if (m.stopped) {
-    m.meta = "Detenido";
+    m.meta = t("msg.stopped_cap");
   }
 }
 
@@ -3547,9 +3579,22 @@ function bindEvents() {
   document.querySelectorAll("[data-copy-el]").forEach((btn) => {
     btn.onclick = () => {
       const txt = $(btn.dataset.copyEl).textContent;
-      navigator.clipboard.writeText(txt).then(() => toast("Copiado al portapapeles."));
+      navigator.clipboard.writeText(txt).then(() => toast(t("toast.copied")));
     };
   });
+
+  if ($("chat-layout-seg")) {
+    $("chat-layout-seg").querySelectorAll("[data-chat-layout]").forEach((btn) => {
+      btn.onclick = () => setChatLayout(btn.dataset.chatLayout);
+    });
+  }
+  if ($("lang-seg")) {
+    $("lang-seg").querySelectorAll("[data-lang-pick]").forEach((btn) => {
+      btn.onclick = () => {
+        if (window.LitorI18n) window.LitorI18n.setLang(btn.dataset.langPick, true);
+      };
+    });
+  }
 
   $("lightbox").onclick = () => $("lightbox").close();
   $("preview-close").onclick = () => $("preview-modal").close();
@@ -3594,10 +3639,10 @@ function bindEvents() {
     });
     if (r.ok) {
       const d = await r.json();
-      $("words-rows").textContent = `${d.rows || 0} tokens activos`;
-      toast("Sustituciones aplicadas.");
+      $("words-rows").textContent = t("toast.swaps_rows", { n: d.rows || 0 });
+      toast(t("toast.swaps_ok"));
     } else {
-      toast("Error al aplicar sustituciones.");
+      toast(t("toast.swaps_err"));
     }
   };
 
@@ -3613,7 +3658,20 @@ function bindEvents() {
 }
 
 async function boot() {
+  if (window.LitorI18n) {
+    await window.LitorI18n.init();
+    window.LitorI18n.onChange(() => {
+      syncEffortUI();
+      paintTopBar();
+      renderAllRuntime();
+      renderPanel();
+      renderList();
+      renderChat();
+      if (ctxInfo) paintContextMeter(ctxInfo);
+    });
+  }
   bindEvents();
+  setChatLayout(chatLayout, false);
   syncSamplingInputs();
   syncEffortUI();
   syncWebSearchUI();
