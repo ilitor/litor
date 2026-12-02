@@ -19,15 +19,6 @@ try
         if (const char *v = std::getenv("LITOR_INK_MMA_MIN"))
             g_mma_min = std::clamp(std::atoi(v), 2, 1024);
 
-        const char *em = std::getenv("LITOR_INK_EXPERT_MIN");
-        if (em)
-            g_expert_min = (float)std::atof(em);
-        if (g_expert_min > 0.0f)
-        {
-            const char *r = std::getenv("LITOR_INK_EXPERT_RENORM");
-            ink_set_route_min(g_expert_min, r && *r == '1');
-        }
-
         const char *win = std::getenv("LITOR_INK_WINDOW");
         g_window = g_mma ? (win ? std::clamp(std::atoi(win), 16, max_window)
                                 : (prop.major >= 8 ? 1024 : 512))
@@ -47,6 +38,17 @@ try
 #else
     setenv("LITOR_Q8_SM60", "1", 0);
 #endif
+    if (const char *em = std::getenv("LITOR_INK_EXPERT_MIN"))
+        g_expert_min = (float)std::atof(em);
+    if (const char *cm = std::getenv("LITOR_INK_CORE_MIN"))
+        g_core_min = (float)std::atof(cm);
+    if (g_expert_min > 0.0f || g_core_min > 0.0f)
+    {
+        const char *r = std::getenv("LITOR_INK_EXPERT_RENORM");
+        const char *md = std::getenv("LITOR_INK_ROUTE_MASS");
+        const float max_drop = md ? (float)std::atof(md) : 1.0f;
+        ink_set_route_min(g_expert_min, r ? std::atoi(r) : 0, g_core_min, max_drop);
+    }
     const auto t_load = steady::now();
     GgufFile file(o.model);
     if (const MetaValue *av = file.get("general.architecture"); av)

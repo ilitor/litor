@@ -28,17 +28,23 @@ def gpu_total_mib() -> int:
     return _GPU_VRAM_MIB
 
 
-def qwen35_ctx_limit(model_bytes: int = 0, gpu_mib: int | None = None) -> int:
+def qwen35_ctx_limit(model_bytes: int = 0, gpu_mib: int | None = None, parallel: int = 1) -> int:
     vram_mib = int(gpu_mib) if (isinstance(gpu_mib, (int, float)) and gpu_mib > 0) else gpu_total_mib()
     weights_mib = (int(model_bytes) // MIB) if model_bytes > 0 else 7600
-    avail_mib = vram_mib - weights_mib - 2400
-    if avail_mib >= 6800:
+    slots = max(1, min(int(parallel or 1), 8))
+    kv_avail = vram_mib - weights_mib - 2200 - slots * 165
+    per_slot = kv_avail // slots
+    if per_slot >= 5200:
         return 131072
-    if avail_mib >= 3100:
+    if per_slot >= 2950:
         return 65536
-    if avail_mib >= 1300:
+    if per_slot >= 1400:
         return 32768
-    return 16384
+    if per_slot >= 620:
+        return 16384
+    if per_slot >= 300:
+        return 8192
+    return 4096
 
 PROFILES = {
     "basico": {
@@ -77,9 +83,25 @@ PROFILE_ORDER = ("basico", "mediano", "alto")
 CONTEXT_OPTIONS = (32768, 65536, 131072, 262144)
 PARALLEL_OPTIONS = (1, 2, 4, 8)
 DEFAULT_PARALLEL = 4
-TURBO_INKLING_ARGS = ("--attn-quant", "q4_k", "--expert-min", "0.075")
-TURBO_INKLING_ENV = {"LITOR_INK_COLD_MIN": "0.12", "LITOR_INK_EXP_NVFP4": "1"}
-LOSSLESS_INKLING_ENV = {"LITOR_INK_COLD_MIN": "0.0", "LITOR_INK_EXP_NVFP4": "0"}
+TURBO_INKLING_ARGS = ("--attn-quant", "q4_k", "--expert-min", "0.085")
+TURBO_INKLING_ENV = {
+    "LITOR_INK_CORE_MIN": "0.075",
+    "LITOR_INK_EXPERT_RENORM": "2",
+    "LITOR_INK_ROUTE_MASS": "0.45",
+    "LITOR_INK_COLD_MIN": "0.14",
+    "LITOR_INK_COLD_CAP": "1",
+    "LITOR_INK_COLD_MASS": "0.30",
+    "LITOR_INK_EXP_NVFP4": "1",
+}
+LOSSLESS_INKLING_ENV = {
+    "LITOR_INK_CORE_MIN": "0.0",
+    "LITOR_INK_EXPERT_RENORM": "0",
+    "LITOR_INK_ROUTE_MASS": "1.0",
+    "LITOR_INK_COLD_MIN": "0.0",
+    "LITOR_INK_COLD_CAP": "0",
+    "LITOR_INK_COLD_MASS": "0.0",
+    "LITOR_INK_EXP_NVFP4": "0",
+}
 
 
 def normalize_profile(name: str | None) -> str:
@@ -96,8 +118,9 @@ def normalize_ctx(
     is_qwen35: bool = False,
     model_bytes: int = 0,
     gpu_mib: int | None = None,
+    parallel: int = 1,
 ) -> int:
-    limit = qwen35_ctx_limit(model_bytes, gpu_mib) if is_qwen35 else (128000 if is_lfm2 else (262144 if fast_gpu else 172032))
+    limit = qwen35_ctx_limit(model_bytes, gpu_mib, parallel=parallel) if is_qwen35 else (128000 if is_lfm2 else (262144 if fast_gpu else 172032))
     if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) and int(ctx) >= 4096:
         return min(int(ctx), limit)
     default_ctx = min(32768, limit) if is_qwen35 else PROFILES[normalize_profile(profile)]["default_ctx"]
@@ -105,10 +128,11 @@ def normalize_ctx(
 
 
 def normalize_parallel(parallel, is_lfm2: bool = False, is_qwen35: bool = False) -> int:
-    if is_lfm2 or is_qwen35:
+    if is_lfm2:
         return 1
+    cap = 8 if is_qwen35 else 16
     if isinstance(parallel, (int, float)) and not isinstance(parallel, bool) and int(parallel) >= 1:
-        return max(1, min(int(parallel), 16))
+        return max(1, min(int(parallel), cap))
     return 1
 
 
@@ -171,6 +195,9 @@ def apply_runtime_args(
     args = ["-m", str(model_path), "--ctx", str(int(ctx))]
     if is_qwen35:
         args += ["--spec", "5" if turbo else "4", "--kv", "q8", "--prefill", "1024"]
+        par = normalize_parallel(parallel, is_lfm2=False, is_qwen35=True)
+        if par > 1:
+            args += ["--batch", str(par)]
         args += kept
         return args
     if not is_lfm2:

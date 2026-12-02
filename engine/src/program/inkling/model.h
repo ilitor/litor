@@ -142,6 +142,7 @@ namespace
     }
 
     float g_expert_min = 0.0f;
+    float g_core_min = -1.0f;
 
     int g_attn_quant = 0;
 
@@ -199,11 +200,19 @@ namespace
                 native_mmvq_supported(m.type)
                     ? native_mmvq_weight_bytes(m.type, m.n_in, m.n_out)
                     : iq_row_bytes(m.type, m.n_in) * (size_t)m.n_out;
-            if (g_attn_quant && name != "output.weight" && quant_bits(m.type) > quant_bits(g_attn_quant) && m.n_in % (g_attn_quant >= 12 && g_attn_quant <= 14 ? 256 : 32) == 0)
+            int target_q = g_attn_quant;
+            if (g_attn_quant == 100 || g_attn_quant == 101)
+            {
+                const bool keep_hi = name.find("attn_k.weight") != std::string::npos ||
+                                     name.find("attn_v.weight") != std::string::npos ||
+                                     name.find("attn_rel.weight") != std::string::npos;
+                target_q = keep_hi ? 14 : (g_attn_quant == 100 ? 12 : 13);
+            }
+            if (target_q && name != "output.weight" && quant_bits(m.type) > quant_bits(target_q) && m.n_in % (target_q >= 12 && target_q <= 14 ? 256 : 32) == 0)
             {
                 void *raw = nullptr, *f32 = nullptr, *out = nullptr;
                 const size_t want =
-                    native_mmvq_weight_bytes(g_attn_quant, m.n_in, m.n_out);
+                    native_mmvq_weight_bytes(target_q, m.n_in, m.n_out);
                 cuda_ok(cudaMalloc(&raw, bytes), "cudaMalloc " + name);
                 cuda_ok(cudaMalloc(&f32, (size_t)m.n_in * m.n_out * sizeof(float)),
                         "cudaMalloc " + name);
@@ -213,7 +222,7 @@ namespace
                         "upload " + name);
                 dequant_f32(m.type, raw, 0, m.n_out, m.n_in,
                             static_cast<float *>(f32), nullptr);
-                ink_requant(g_attn_quant, static_cast<const float *>(f32), out,
+                ink_requant(target_q, static_cast<const float *>(f32), out,
                             m.n_in, m.n_out, nullptr);
                 cuda_ok(cudaDeviceSynchronize(), "re-quantize " + name);
                 static const bool check = []
@@ -229,7 +238,7 @@ namespace
                     cuda_ok(cudaMemcpy(r.data(), f32, count * sizeof(float),
                                        cudaMemcpyDeviceToHost),
                             name);
-                    dequant_f32(g_attn_quant, out, 0, m.n_out, m.n_in,
+                    dequant_f32(target_q, out, 0, m.n_out, m.n_in,
                                 static_cast<float *>(f32), nullptr);
                     cuda_ok(cudaDeviceSynchronize(), name);
                     cuda_ok(cudaMemcpy(a.data(), f32, count * sizeof(float),
@@ -244,12 +253,12 @@ namespace
                     std::fprintf(stderr,
                                  "requant %s type %d -> %d: rel rms %.4f (mean of "
                                  "%d: %.4f)\n",
-                                 name.c_str(), (int)t.type, g_attn_quant, e,
+                                 name.c_str(), (int)t.type, target_q, e,
                                  g_requant_n, g_requant_err / g_requant_n);
                 }
                 cudaFree(raw);
                 cudaFree(f32);
-                m.type = g_attn_quant;
+                m.type = target_q;
 
                 if (dense_repackable(m.type) && !native_path(m.type))
                 {

@@ -3713,11 +3713,13 @@ namespace litor::kernels
         }
 
         __constant__ float c_route_min = 0.0f;
+        __constant__ float c_route_min_core = 0.0f;
+        __constant__ float c_route_max_drop = 1.0f;
         __constant__ int c_route_renorm = 0;
         __device__ fn route_token(const float *logits, const float *__restrict__ bias,
                                   i32 *__restrict__ ids, float *__restrict__ weights,
                                   int n_expert, int n_used, float w_scale, int t,
-                                  float *part, float *score) -> void
+                                  float *part, float *score, bool core = false) -> void
         {
             const int e = threadIdx.x;
             const bool live = e < n_expert;
@@ -3773,19 +3775,58 @@ namespace litor::kernels
                     float sum = 0.0f;
                     for (int r = 0; r < n_used; ++r)
                         sum += s_ps[r];
-                    const float ms = s_ps[e];
-                    const bool kept = !(ms < c_route_min * sum);
+                    const float rmin = core ? c_route_min_core : c_route_min;
+                    const unsigned full_mask = (1u << n_used) - 1u;
+                    unsigned keep_mask = full_mask;
                     float norm = sum;
-                    if (c_route_renorm)
+                    if (rmin > 0.0f)
                     {
-                        norm = 0.0f;
-                        for (int r = 0; r < n_used; ++r)
-                            if (!(s_ps[r] < c_route_min * sum))
-                                norm += s_ps[r];
+                        if (e == 0)
+                        {
+                            const float thr = rmin * sum;
+                            const float max_drop = c_route_max_drop * sum;
+                            float dropped = 0.0f;
+                            unsigned km = full_mask;
+                            for (int step = 0; step < n_used; ++step)
+                            {
+                                int wi = -1;
+                                float wv = thr;
+                                for (int r = 2; r < n_used; ++r)
+                                    if (((km >> r) & 1u) && s_ps[r] < wv)
+                                        wv = s_ps[r], wi = r;
+                                if (wi < 0 || dropped + wv > max_drop)
+                                    break;
+                                km &= ~(1u << wi);
+                                dropped += wv;
+                            }
+                            keep_mask = km;
+                        }
+                        keep_mask = __shfl_sync(full_mask, keep_mask, 0);
+                        if (c_route_renorm == 1)
+                        {
+                            norm = 0.0f;
+                            for (int r = 0; r < n_used; ++r)
+                                if ((keep_mask >> r) & 1u)
+                                    norm += s_ps[r];
+                        }
+                        else if (c_route_renorm == 2 && keep_mask != full_mask)
+                        {
+                            float sq_all = 0.0f, sq_kept = 0.0f;
+                            for (int r = 0; r < n_used; ++r)
+                            {
+                                const float s2 = s_ps[r] * s_ps[r];
+                                sq_all += s2;
+                                if ((keep_mask >> r) & 1u)
+                                    sq_kept += s2;
+                            }
+                            if (sq_kept > 0.0f)
+                                norm = sum * sqrtf(sq_kept / sq_all);
+                        }
                     }
+                    const bool kept = ((keep_mask >> e) & 1u) != 0;
                     ids[(size_t)t * n_used + e] = s_pe[e];
                     weights[(size_t)t * n_used + e] =
-                        kept ? ms * w_scale / (norm + 1e-20f) : 0.0f;
+                        kept ? s_ps[e] * w_scale / (norm + 1e-20f) : 0.0f;
                 }
                 return;
             }
@@ -3796,10 +3837,16 @@ namespace litor::kernels
             for (int o = 0; live && o < n_expert; ++o)
                 rank += score[o] > score[e] || (score[o] == score[e] && o < e);
             const bool picked = live && rank < n_used;
+            const float rmin = core ? c_route_min_core : c_route_min;
             const float sum = block_fold(picked ? sig : 0.0f, part, false);
-            const bool kept = picked && !(sig < c_route_min * sum);
+            const bool kept = picked && (rank < 2 || !(sig < rmin * sum));
             const float norm =
-                c_route_renorm ? block_fold(kept ? sig : 0.0f, part, false) : sum;
+                c_route_renorm == 1
+                    ? block_fold(kept ? sig : 0.0f, part, false)
+                : c_route_renorm == 2
+                    ? sum * sqrtf(block_fold(kept ? sig * sig : 0.0f, part, false) /
+                                  (block_fold(picked ? sig * sig : 0.0f, part, false) + 1e-20f))
+                    : sum;
             if (!picked)
                 return;
             ids[(size_t)t * n_used + rank] = e;
@@ -3810,12 +3857,13 @@ namespace litor::kernels
         __global__ fn route_kernel(const float *__restrict__ logits,
                                    const float *__restrict__ bias,
                                    i32 *__restrict__ ids, float *__restrict__ weights,
-                                   int n_expert, int n_used, float w_scale) -> void
+                                   int n_expert, int n_used, float w_scale,
+                                   bool core) -> void
         {
             __shared__ float part[33];
             __shared__ float score[block_threads];
             route_token(logits + (size_t)blockIdx.x * n_expert, bias, ids, weights,
-                        n_expert, n_used, w_scale, blockIdx.x, part, score);
+                        n_expert, n_used, w_scale, blockIdx.x, part, score, core);
         }
 
         __global__ fn router_kernel(const float *__restrict__ w,
@@ -3823,7 +3871,7 @@ namespace litor::kernels
                                     const float *__restrict__ bias,
                                     i32 *__restrict__ ids, float *__restrict__ weights,
                                     int n_in, int n_expert, int n_used, float w_scale,
-                                    unsigned *done) -> void
+                                    unsigned *done, bool core) -> void
         {
             __shared__ float part[33], score[row_block];
             __shared__ bool last;
@@ -3844,7 +3892,7 @@ namespace litor::kernels
             if (!last)
                 return;
             route_token(logits, bias, ids, weights, n_expert, n_used, w_scale, 0, part,
-                        score);
+                        score, core);
             if (threadIdx.x == 0)
                 *done = 0;
         }
@@ -3854,7 +3902,7 @@ namespace litor::kernels
             const float *__restrict__ gamma, float eps, q81 *__restrict__ xq,
             float *logits, const float *__restrict__ bias, i32 *__restrict__ ids,
             float *__restrict__ weights, int n_in, int n_expert, int n_used,
-            float w_scale, unsigned *done) -> void
+            float w_scale, unsigned *done, bool core) -> void
         {
             __shared__ float part[33], score[row_block];
             __shared__ bool last;
@@ -3902,7 +3950,7 @@ namespace litor::kernels
             if (!last)
                 return;
             route_token(logits, bias, ids, weights, n_expert, n_used, w_scale, 0, part,
-                        score);
+                        score, core);
             if (threadIdx.x == 0)
                 *done = 0;
         }
@@ -3914,7 +3962,8 @@ namespace litor::kernels
                                  q81 *__restrict__ xq, float *logits,
                                  const float *__restrict__ bias, i32 *__restrict__ ids,
                                  float *__restrict__ weights, int n_in, int n_expert,
-                                 int n_used, float w_scale, unsigned *done) -> void
+                                 int n_used, float w_scale, unsigned *done,
+                                 bool core) -> void
         {
             extern __shared__ float4 s_x[];
             __shared__ float part[33], score[row_block], wsum[4];
@@ -3983,7 +4032,7 @@ namespace litor::kernels
             if (!last)
                 return;
             route_token(logits, bias, ids, weights, n_expert, n_used, w_scale, 0, part,
-                        score);
+                        score, core);
             if (tid == 0)
                 *done = 0;
         }
@@ -3993,7 +4042,7 @@ namespace litor::kernels
                               float *logits, const float *__restrict__ bias,
                               i32 *__restrict__ ids, float *__restrict__ weights,
                               int n_in, int n_expert, int n_used, float w_scale,
-                              unsigned *done) -> void
+                              unsigned *done, bool core) -> void
         {
             __shared__ int4 sx[256];
             __shared__ float sd[128], part[33], score[row_block];
@@ -4043,7 +4092,7 @@ namespace litor::kernels
             if (!last)
                 return;
             route_token(logits, bias, ids, weights, n_expert, n_used, w_scale, 0, part,
-                        score);
+                        score, core);
             if (tid == 0)
                 *done = 0;
         }
@@ -4419,7 +4468,7 @@ namespace litor::kernels
                 if (!last)
                     return;
                 route_token(f.logits, f.bias, f.ids, f.weights, f.n_expert, f.n_used,
-                            f.w_scale, 0, rpart, score);
+                            f.w_scale, 0, rpart, score, f.core);
                 if (tid == 0)
                     *f.done = 0;
             }
@@ -4955,12 +5004,12 @@ namespace litor::kernels
             control_h8_kernel<<<c.n * n_tokens * rank, row_block, 0,
             (cudaStream_t)stream>>>(c, h, n, rank, n_tokens);
             if (n_tokens == 1)
-                control_apply8q_dp4a_kernel << <
+                control_apply8q_dp4a_kernel<<<
                     blocks((size_t)c.n * n * apply_lanes),
                 block_threads, 0,
                 (cudaStream_t)stream>>>(c, h, n);
             else
-                control_apply8q_kernel << <
+                control_apply8q_kernel<<<
                     blocks((size_t)c.n * n_tokens * n * apply_lanes),
                 block_threads, 0, (cudaStream_t)stream>>>(c, h, n, rank, n_tokens);
             check("ink_control");
@@ -5244,44 +5293,45 @@ namespace litor::kernels
 
     fn ink_route(const float *logits, const float *bias, i32 *ids, float *weights,
                  int n_expert, int n_used, int n_tokens, float w_scale,
-                 void *stream) -> void
+                 void *stream, bool core) -> void
     {
         if (n_expert > block_threads || n_used > n_expert)
             throw std::runtime_error("ink_route: at most 256 experts");
         route_kernel<<<n_tokens, (n_expert + 31) / 32 * 32, 0,
         (cudaStream_t)stream>>>(logits, bias, ids, weights,
-                                  n_expert, n_used, w_scale);
+                                  n_expert, n_used, w_scale, core);
         check("ink_route");
     }
 
     fn ink_router(const float *w, const float *x, float *logits, const float *bias,
                   i32 *ids, float *weights, int n_in, int n_expert, int n_used,
-                  float w_scale, unsigned *done, void *stream) -> void
+                  float w_scale, unsigned *done, void *stream, bool core) -> void
     {
         if (n_expert > row_block || n_used > n_expert || n_in % 4 != 0)
             throw std::runtime_error(
                 "ink_router: at most 128 experts, rows of a multiple of 4");
-        router_kernel<<<n_expert, row_block, 0, (cudaStream_t)stream>>>(w, x, logits, bias, ids, weights, n_in, n_expert, n_used, w_scale, done);
+        router_kernel<<<n_expert, row_block, 0, (cudaStream_t)stream>>>(w, x, logits, bias, ids, weights, n_in, n_expert, n_used, w_scale, done, core);
         check("ink_router");
     }
 
     fn ink_router_norm(const float *w, const float *x, const float *gamma,
                        float eps, void *xq, float *logits, const float *bias,
                        i32 *ids, float *weights, int n_in, int n_expert, int n_used,
-                       float w_scale, unsigned *done, void *stream) -> void
+                       float w_scale, unsigned *done, void *stream,
+                       bool core) -> void
     {
         if (n_expert > row_block || n_used > n_expert || n_in % 32 != 0 || n_expert < n_in / 32 || !gamma)
             throw std::runtime_error("ink_router_norm: at most 128 experts, at "
                                      "least a row's q8_1 blocks of them");
-        router_norm_kernel<<<n_expert, row_block, 0, (cudaStream_t)stream>>>(w, x, gamma, eps, (q81 *)xq, logits, bias, ids, weights, n_in, n_expert, n_used, w_scale, done);
+        router_norm_kernel<<<n_expert, row_block, 0, (cudaStream_t)stream>>>(w, x, gamma, eps, (q81 *)xq, logits, bias, ids, weights, n_in, n_expert, n_used, w_scale, done, core);
         check("ink_router_norm");
     }
 
     fn ink_router_norm16(const void *w16, const float *x, const float *gamma,
                          float eps, void *xq, float *logits, const float *bias,
                          i32 *ids, float *weights, int n_in, int n_expert,
-                         int n_used, float w_scale, unsigned *done, void *stream)
-        -> void
+                         int n_used, float w_scale, unsigned *done, void *stream,
+                         bool core) -> void
     {
         if (n_expert > row_block || n_used > n_expert || n_in % 32 != 0 || n_expert < n_in / 32 || !gamma)
             throw std::runtime_error("ink_router_norm16: at most 128 experts, at "
@@ -5289,28 +5339,33 @@ namespace litor::kernels
         const int grid = (n_expert + 1) / 2;
         router_norm16_kernel<<<grid, row_block, (size_t)n_in * sizeof(float),
         (cudaStream_t)stream>>>((const __half *)w16, x, gamma, eps, (q81 *)xq, logits, bias, ids,
-                                  weights, n_in, n_expert, n_used, w_scale, done);
+                                  weights, n_in, n_expert, n_used, w_scale, done, core);
         check("ink_router_norm16");
     }
 
     fn ink_router8_q8(const void *w8, const void *xq, float *logits,
                       const float *bias, i32 *ids, float *weights, int n_in,
                       int n_expert, int n_used, float w_scale, unsigned *done,
-                      void *stream) -> void
+                      void *stream, bool core) -> void
     {
         if (n_expert > row_block || n_used > n_expert || n_in % 32 != 0 || n_in > 4096)
             throw std::runtime_error("ink_router8_q8: at most 128 experts, "
                                      "n_in <= 4096 in 32s");
         router8_q8_kernel<<<(n_expert + 3) / 4, row_block, 0,
         (cudaStream_t)stream>>>((const i8 *)w8, (const q81 *)xq, logits, bias, ids, weights, n_in,
-                                  n_expert, n_used, w_scale, done);
+                                  n_expert, n_used, w_scale, done, core);
         check("ink_router8_q8");
     }
 
-    fn ink_set_route_min(float share, bool renorm) -> void
+    fn ink_set_route_min(float share, int renorm, float core_share,
+                         float max_drop) -> void
     {
         const int r = renorm;
+        const float cs = core_share >= 0.0f ? core_share : share;
+        const float md = max_drop > 0.0f ? max_drop : 1.0f;
         cudaMemcpyToSymbol(c_route_min, &share, sizeof(float));
+        cudaMemcpyToSymbol(c_route_min_core, &cs, sizeof(float));
+        cudaMemcpyToSymbol(c_route_max_drop, &md, sizeof(float));
         cudaMemcpyToSymbol(c_route_renorm, &r, sizeof(int));
         check("ink_set_route_min");
     }
@@ -6464,15 +6519,9 @@ namespace litor::kernels
             const void *dpl = nullptr;
             int pn_in = 0, pn_out = 0;
             if (native_q8_0_packed_lookup(head, &qs, &dpl, &pn_in, &pn_out) && pn_in == n_in)
-                head_exact_q8_packed_kernel
-                        << <
-                    ink_head_cap / hp_warps,
-                hp_warps * 32, 0, st>>>((const i8 *)qs, (const __half *)dpl, h, aux, logits, n_in, cap);
+                head_exact_q8_packed_kernel<<<ink_head_cap / hp_warps, hp_warps * 32, 0, st>>>((const i8 *)qs, (const __half *)dpl, h, aux, logits, n_in, cap);
             else
-                head_exact_q8_0_kernel
-                        << <
-                    ink_head_cap / hp_warps,
-                hp_warps * 32, 0, st>>>((const u8 *)head, h, aux, logits, n_in, cap);
+                head_exact_q8_0_kernel<<<ink_head_cap / hp_warps, hp_warps * 32, 0, st>>>((const u8 *)head, h, aux, logits, n_in, cap);
         }
         else if (head_type == 12)
             head_exact_kernel<12><<<ink_head_cap / hp_warps, hp_warps * 32, 0, st>>>((const u8 *)head, h, aux, logits, n_in, cap);

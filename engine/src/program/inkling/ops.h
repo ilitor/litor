@@ -605,7 +605,8 @@ namespace
     }
 
     fn route(const model_t &m, const layer_t &lay, state_t &s, const float *f,
-             int n_tok, bool readback, cudaStream_t stream) -> void
+             int n_tok, bool readback, cudaStream_t stream,
+             bool core = false) -> void
     {
         const hparams &hp = m.hp;
         const size_t picks = (size_t)n_tok * hp.n_used;
@@ -613,7 +614,7 @@ namespace
         {
             ink_router(lay.router, f, s.route, lay.router_bias, s.ids_dev,
                        s.weights_dev, hp.n_embd, hp.n_expert, hp.n_used, hp.w_scale,
-                       s.done, stream);
+                       s.done, stream, core);
         }
         else if (n_tok >= 16 && g_mma && lay.router16)
         {
@@ -627,13 +628,13 @@ namespace
                              CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("cublasGemmEx router16");
             ink_route(s.route, lay.router_bias, s.ids_dev, s.weights_dev,
-                      hp.n_expert, hp.n_used, n_tok, hp.w_scale, stream);
+                      hp.n_expert, hp.n_used, n_tok, hp.w_scale, stream, core);
         }
         else
         {
             fgemv(lay.router, f, s.route, hp.n_embd, hp.n_expert, n_tok, stream);
             ink_route(s.route, lay.router_bias, s.ids_dev, s.weights_dev,
-                      hp.n_expert, hp.n_used, n_tok, hp.w_scale, stream);
+                      hp.n_expert, hp.n_used, n_tok, hp.w_scale, stream, core);
         }
         if (!readback)
             return;
@@ -731,7 +732,7 @@ namespace
             ink_expert_gate_up(r.dev, ids, fq, gu, count, hp.n_used, s.miss, stream,
                                s.weights_dev + pair);
             ink_expert_situ(r.dev, ids, gu, actq, pairs, hp.situ_beta, hp.situ_lb,
-                            stream);
+                            stream, s.weights_dev + pair);
             ink_expert_down(r.dev, ids, s.weights_dev + pair, actq, to, count,
                             hp.n_used, stream, tail);
             return;
@@ -739,13 +740,16 @@ namespace
 
         if (g_mma && (r.full || r.staged_dev) && count >= g_mma_min)
         {
-            ink_expert_sort(ids, s.order, s.bounds, pairs, hp.n_expert, stream);
+            const float *w_prune =
+                (g_expert_min > 0.0f || g_core_min > 0.0f) ? (s.weights_dev + pair) : nullptr;
+            ink_expert_sort(ids, s.order, s.bounds, pairs, hp.n_expert, stream,
+                            w_prune);
 
             if (ink_expert_mmq(r.dev, false, s.order, s.bounds, fq, hp.n_used, gu,
                                hp.n_expert, pairs, s.mmq_x, stream))
             {
                 ink_expert_situ(r.dev, ids, gu, actq, pairs, hp.situ_beta,
-                                hp.situ_lb, stream);
+                                hp.situ_lb, stream, w_prune);
                 if (!ink_expert_mmq(r.dev, true, s.order, s.bounds, actq, 1, gu,
                                     hp.n_expert, pairs, s.mmq_x, stream))
                     throw std::runtime_error("ink_expert_mmq: the down matrices' "
@@ -760,7 +764,7 @@ namespace
                                gu, hp.n_expert, count, stream))
             {
                 ink_expert_situ_f16(r.dev, ids, gu, s.act16, pairs, hp.situ_beta,
-                                    hp.situ_lb, stream);
+                                    hp.situ_lb, stream, w_prune);
                 if (ink_expert_mma(r.dev, true, s.order, s.bounds, s.act16, 1, gu,
                                    hp.n_expert, count, stream))
                 {

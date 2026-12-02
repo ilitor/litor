@@ -76,7 +76,9 @@ namespace
             else if (a == "--attn-quant")
             {
                 const std::string v = value();
-                g_attn_quant = v == "iq4nl"  ? 20
+                g_attn_quant = v == "smart"  ? 100
+                               : v == "smart5" ? 101
+                               : v == "iq4nl"  ? 20
                                : v == "q5_0" ? 6
                                : v == "q6_k" ? 14
                                : v == "q5_k" ? 13
@@ -85,7 +87,7 @@ namespace
                                              : -1;
                 if (g_attn_quant < 0)
                     throw std::runtime_error(
-                        "--attn-quant q6_k, q5_k, q4_k, iq4nl, q5_0 or off");
+                        "--attn-quant smart, smart5, q6_k, q5_k, q4_k, iq4nl, q5_0 or off");
             }
             else if (a == "--expert-min")
                 g_expert_min = std::stof(value());

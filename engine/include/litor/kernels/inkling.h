@@ -165,27 +165,29 @@ namespace litor::kernels
 
     fn ink_route(const float *logits, const float *bias, i32 *ids, float *weights,
                  int n_expert, int n_used, int n_tokens, float w_scale,
-                 void *stream) -> void;
+                 void *stream, bool core = false) -> void;
 
     fn ink_router(const float *w, const float *x, float *logits, const float *bias,
                   i32 *ids, float *weights, int n_in, int n_expert, int n_used,
-                  float w_scale, unsigned *done, void *stream) -> void;
+                  float w_scale, unsigned *done, void *stream,
+                  bool core = false) -> void;
 
     fn ink_router_norm(const float *w, const float *x, const float *gamma,
                        float eps, void *xq, float *logits, const float *bias,
                        i32 *ids, float *weights, int n_in, int n_expert, int n_used,
-                       float w_scale, unsigned *done, void *stream) -> void;
+                       float w_scale, unsigned *done, void *stream,
+                       bool core = false) -> void;
 
     fn ink_router_norm16(const void *w16, const float *x, const float *gamma,
                          float eps, void *xq, float *logits, const float *bias,
                          i32 *ids, float *weights, int n_in, int n_expert,
-                         int n_used, float w_scale, unsigned *done, void *stream)
-        -> void;
+                         int n_used, float w_scale, unsigned *done, void *stream,
+                         bool core = false) -> void;
 
     fn ink_router8_q8(const void *w8, const void *xq, float *logits,
                       const float *bias, i32 *ids, float *weights, int n_in,
                       int n_expert, int n_used, float w_scale, unsigned *done,
-                      void *stream) -> void;
+                      void *stream, bool core = false) -> void;
 
     struct ink_front_t
     {
@@ -208,6 +210,7 @@ namespace litor::kernels
         float *weights = nullptr;
         int n_expert = 0, n_used = 0;
         float w_scale = 1.0f;
+        bool core = false;
         unsigned *done = nullptr;
         unsigned *bar = nullptr;
 
@@ -295,7 +298,8 @@ namespace litor::kernels
                           float *gu, int n_tokens, int n_used, i32 *miss,
                           void *stream, const float *weights = nullptr) -> void;
 
-    fn ink_set_route_min(float share, bool renorm = false) -> void;
+    fn ink_set_route_min(float share, int renorm = 0,
+                         float core_share = -1.0f, float max_drop = 1.0f) -> void;
 
     il cx int ink_group = 4;
 
@@ -312,7 +316,7 @@ namespace litor::kernels
 
     fn ink_expert_situ(const ink_expert_layer &e, const i32 *ids, const float *gu,
                        void *act, int n_pairs, float beta, float linear_beta,
-                       void *stream) -> void;
+                       void *stream, const float *weights = nullptr) -> void;
 
     fn ink_expert_down(const ink_expert_layer &e, const i32 *ids,
                        const float *weights, const void *act, float *out,
@@ -341,7 +345,8 @@ namespace litor::kernels
         -> void;
 
     fn ink_expert_sort(const i32 *ids, i32 *order, i32 *bounds, int n_pairs,
-                       int n_expert, void *stream) -> void;
+                       int n_expert, void *stream,
+                       const float *weights = nullptr) -> void;
 
     fn ink_mmq_scratch(int rows, int n_in) -> size_t;
     fn ink_expert_mmq(const ink_expert_layer &e, bool down, const i32 *order,
@@ -357,7 +362,8 @@ namespace litor::kernels
                      void *stream) -> bool;
     fn ink_expert_situ_f16(const ink_expert_layer &e, const i32 *ids,
                            const float *gu, void *act16, int n_pairs, float beta,
-                           float linear_beta, void *stream) -> void;
+                           float linear_beta, void *stream,
+                           const float *weights = nullptr) -> void;
 
     fn ink_requant(int to_type, const float *x, void *out, int n_in, int n_out,
                    void *stream) -> void;

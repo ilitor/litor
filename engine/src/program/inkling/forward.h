@@ -275,7 +275,7 @@ namespace
             ff.router_w = lay.router, ff.router16 = lay.router16,
             ff.logits = s.route, ff.bias = lay.router_bias, ff.ids = s.ids_dev;
             ff.weights = s.weights_dev, ff.n_expert = hp.n_expert,
-            ff.n_used = hp.n_used, ff.w_scale = hp.w_scale;
+            ff.n_used = hp.n_used, ff.w_scale = hp.w_scale, ff.core = p.core;
             ff.done = s.done, ff.bar = s.front_bar;
             ink_front(ff, n, stream);
             stage("ffn mix, control, norm, router", stream);
@@ -306,7 +306,7 @@ namespace
             stage("ffn mix, norm", stream);
             ink_router8_q8(lay.router8, s.fq, s.route, lay.router_bias, s.ids_dev,
                            s.weights_dev, n, hp.n_expert, hp.n_used, hp.w_scale,
-                           s.done, stream);
+                           s.done, stream, p.core);
             if (readback)
             {
                 const size_t picks = (size_t)n_tok * hp.n_used;
@@ -340,7 +340,7 @@ namespace
             stage("ffn mix, control, norm", stream);
             ink_router8_q8(lay.router8, s.fq, s.route, lay.router_bias, s.ids_dev,
                            s.weights_dev, n, hp.n_expert, hp.n_used, hp.w_scale,
-                           s.done, stream);
+                           s.done, stream, p.core);
             if (readback)
             {
                 const size_t picks = (size_t)n_tok * hp.n_used;
@@ -362,12 +362,12 @@ namespace
                 ink_router_norm16(lay.router16, s.f, lay.ffn_norm, hp.eps, s.fq,
                                   s.route, lay.router_bias, s.ids_dev,
                                   s.weights_dev, n, hp.n_expert, hp.n_used,
-                                  hp.w_scale, s.done, stream);
+                                  hp.w_scale, s.done, stream, p.core);
             else
                 ink_router_norm(lay.router, s.f, lay.ffn_norm, hp.eps, s.fq,
                                 s.route, lay.router_bias, s.ids_dev, s.weights_dev,
                                 n, hp.n_expert, hp.n_used, hp.w_scale, s.done,
-                                stream);
+                                stream, p.core);
             if (readback)
             {
                 const size_t picks = (size_t)n_tok * hp.n_used;
@@ -387,7 +387,7 @@ namespace
                           stream);
         trace("ffn_norm", slot, s.f, row, stream);
         stage("ffn mix, control, norm", stream);
-        route(m, lay, s, s.f, n_tok, readback, stream);
+        route(m, lay, s, s.f, n_tok, readback, stream, p.core);
         stage("router", stream);
     }
 

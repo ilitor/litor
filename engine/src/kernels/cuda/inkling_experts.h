@@ -1221,12 +1221,13 @@ namespace litor::kernels
         __global__ fn situ_quantize_kernel(const float *__restrict__ gu,
                                            const float *__restrict__ scale,
                                            const i32 *__restrict__ ids,
+                                           const float *__restrict__ weights,
                                            block_q8_1 *__restrict__ act, int n_ff,
                                            float beta, float inv_beta, float lb,
                                            float inv_lb) -> void
         {
             const int pair = blockIdx.y, ib = blockIdx.x * blockDim.y + threadIdx.y;
-            if (ib >= n_ff / QK8_1)
+            if (ib >= n_ff / QK8_1 || (weights && weights[pair] == 0.0f))
                 return;
             const int i = ib * QK8_1 + threadIdx.x;
             const float *row = gu + (size_t)pair * 2 * n_ff;
@@ -1850,7 +1851,9 @@ namespace litor::kernels
             for (int k = 0; k < n_used; ++k)
             {
                 const size_t pair = token * n_used + k;
-                a += weights[pair] * scale[ids[pair]] * rows[pair * n_out + row];
+                const float wp = weights[pair];
+                if (wp != 0.0f)
+                    a += wp * scale[ids[pair]] * rows[pair * n_out + row];
             }
             out[i] = a;
         }
@@ -1879,6 +1882,8 @@ namespace litor::kernels
             for (int k = 0; k < n_used; ++k)
             {
                 const float w = s_w[k];
+                if (w == 0.0f)
+                    continue;
                 const float4 v = r4[(size_t)k * n_out4];
                 a.x = fmaf(w, v.x, a.x);
                 a.y = fmaf(w, v.y, a.y);
@@ -1902,7 +1907,9 @@ namespace litor::kernels
                max_experts = 256;
         cx int mq_n = 64;
 
-        __global__ fn sort_kernel(const i32 *__restrict__ ids, i32 *__restrict__ order,
+        __global__ fn sort_kernel(const i32 *__restrict__ ids,
+                                  const float *__restrict__ weights,
+                                  i32 *__restrict__ order,
                                   i32 *__restrict__ bounds, int pairs, int n_expert)
             -> void
         {
@@ -1911,7 +1918,8 @@ namespace litor::kernels
                 count[i] = 0;
             __syncthreads();
             for (int i = threadIdx.x; i < pairs; i += blockDim.x)
-                atomicAdd(&count[ids[i]], 1);
+                if (!weights || weights[i] != 0.0f)
+                    atomicAdd(&count[ids[i]], 1);
             __syncthreads();
 
             if (threadIdx.x == 0)
@@ -1928,7 +1936,8 @@ namespace litor::kernels
             }
             __syncthreads();
             for (int i = threadIdx.x; i < pairs; i += blockDim.x)
-                order[atomicAdd(&cursor[ids[i]], 1)] = i;
+                if (!weights || weights[i] != 0.0f)
+                    order[atomicAdd(&cursor[ids[i]], 1)] = i;
         }
 
         __device__ __forceinline__ fn situ_val(float g, float u, float beta,
@@ -1942,11 +1951,12 @@ namespace litor::kernels
         __global__ fn situ_f16_kernel(const float *__restrict__ gu,
                                       const float *__restrict__ scale,
                                       const i32 *__restrict__ ids,
+                                      const float *__restrict__ weights,
                                       __half *__restrict__ act, int n_ff, float beta,
                                       float inv_beta, float lb, float inv_lb) -> void
         {
             const int pair = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
-            if (i >= n_ff)
+            if (i >= n_ff || (weights && weights[pair] == 0.0f))
                 return;
             const float *row = gu + (size_t)pair * 2 * n_ff;
             const float s = scale[ids[pair]];
@@ -2070,14 +2080,19 @@ namespace litor::kernels
         };
 
         __global__ fn mmq_gather_kernel(const block_q8_1 *__restrict__ x,
-                                        const i32 *__restrict__ order, int x_div,
-                                        int rows, int row_parts, i8 *__restrict__ qs,
+                                        const i32 *__restrict__ order,
+                                        const i32 *__restrict__ bounds, int n_expert,
+                                        int x_div, int rows, int row_parts,
+                                        i8 *__restrict__ qs,
                                         __half2 *__restrict__ ds) -> void
         {
             __shared__ __half2 s_ds[2][65];
+            const int active = bounds ? bounds[n_expert] : rows;
             const int tid = threadIdx.x, r0 = blockIdx.x * 64, kb = blockIdx.y;
+            if (r0 >= active)
+                return;
             const int dr = tid >> 2, q4 = tid & 3, r = r0 + dr;
-            if (r < rows)
+            if (r < active)
             {
                 const int sr = order ? order[r] / x_div : r;
                 const int b = 2 * kb + (q4 >> 1);
@@ -2092,7 +2107,7 @@ namespace litor::kernels
             if (tid < 128)
             {
                 const int h = tid >> 6, d = tid & 63;
-                if (r0 + d < rows)
+                if (r0 + d < active)
                     ds[(size_t)(2 * kb + h) * rows + r0 + d] = s_ds[h][d];
             }
         }
@@ -2599,14 +2614,15 @@ namespace litor::kernels
 #endif
         }
 
-        fn mmq_gather(const void *xq, const i32 *order, int x_div, int rows, int n_in,
-                      void *scratch, cudaStream_t stream) -> mq_x
+        fn mmq_gather(const void *xq, const i32 *order, const i32 *bounds,
+                      int n_expert, int x_div, int rows, int n_in, void *scratch,
+                      cudaStream_t stream) -> mq_x
         {
             i8 *qs = (i8 *)scratch;
             __half2 *ds = (__half2 *)(qs + (size_t)rows * n_in);
             const int row_parts = n_in / QK8_1;
             const dim3 grid((unsigned)((rows + 63) / 64), (unsigned)(row_parts / 2));
-            mmq_gather_kernel<<<grid, 256, 0, stream>>>((const block_q8_1 *)xq, order, x_div, rows, row_parts, qs, ds);
+            mmq_gather_kernel<<<grid, 256, 0, stream>>>((const block_q8_1 *)xq, order, bounds, n_expert, x_div, rows, row_parts, qs, ds);
             return mq_x{qs, ds, rows};
         }
 
@@ -3241,7 +3257,7 @@ namespace litor::kernels
 
     fn ink_expert_situ(const ink_expert_layer &e, const i32 *ids, const float *gu,
                        void *act, int n_pairs, float beta, float linear_beta,
-                       void *stream) -> void
+                       void *stream, const float *weights) -> void
     {
         if (e.n_ff % QK8_1 != 0)
             throw std::runtime_error(
@@ -3250,7 +3266,7 @@ namespace litor::kernels
                     inv_lb = linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f;
         situ_quantize_kernel<<<dim3(row_blocks(e.n_ff / QK8_1), n_pairs),
         dim3(warp_size, quant_rows), 0,
-        (cudaStream_t)stream>>>(gu, e.scale_gu, ids, (block_q8_1 *)act, e.n_ff, beta, inv_beta,
+        (cudaStream_t)stream>>>(gu, e.scale_gu, ids, weights, (block_q8_1 *)act, e.n_ff, beta, inv_beta,
                                   linear_beta, inv_lb);
         check("ink_expert_situ");
     }
@@ -3329,13 +3345,14 @@ namespace litor::kernels
         int used = sp->used, count = 0;
         if (weights && (cold_min > 0.0f || cold_cap > 0) && cold_mass > 0.0f && n <= 16)
         {
-            float orig_sum = 0.0f;
+            float orig_sum = 0.0f, orig_sq = 0.0f;
             int order[16];
             int n_act = 0;
             for (int i = 0; i < n; ++i)
                 if (weights[i] > 0.0f)
                 {
                     orig_sum += weights[i];
+                    orig_sq += weights[i] * weights[i];
                     order[n_act++] = i;
                 }
             for (int a = 0; a < n_act; ++a)
@@ -3349,7 +3366,7 @@ namespace litor::kernels
             const float thresh = cold_min * orig_sum;
             const float max_single = 0.16f * orig_sum;
             const float max_drop = cold_mass * orig_sum;
-            float kept_sum = 0.0f, dropped_sum = 0.0f;
+            float kept_sq = 0.0f, dropped_sum = 0.0f;
             int cold_kept = 0;
             for (int r = 0; r < n_act; ++r)
             {
@@ -3359,12 +3376,12 @@ namespace litor::kernels
                 const bool hot = (u64)slot[e] - sp->arena < sp->arena_bytes;
                 if (hot)
                 {
-                    kept_sum += w;
+                    kept_sq += w * w;
                     continue;
                 }
                 if (r < 2)
                 {
-                    kept_sum += w;
+                    kept_sq += w * w;
                     ++cold_kept;
                     continue;
                 }
@@ -3379,13 +3396,13 @@ namespace litor::kernels
                 }
                 else
                 {
-                    kept_sum += w;
+                    kept_sq += w * w;
                     ++cold_kept;
                 }
             }
-            if (kept_sum > 0.0f && kept_sum < orig_sum)
+            if (kept_sq > 0.0f && kept_sq < orig_sq)
             {
-                const float gain = orig_sum / kept_sum;
+                const float gain = sqrtf(orig_sq / kept_sq);
                 for (int i = 0; i < n; ++i)
                     if (weights[i] > 0.0f)
                         weights[i] *= gain;
@@ -3478,22 +3495,23 @@ namespace litor::kernels
     }
 
     fn ink_expert_sort(const i32 *ids, i32 *order, i32 *bounds, int n_pairs,
-                       int n_expert, void *stream) -> void
+                       int n_expert, void *stream, const float *weights) -> void
     {
         if (n_expert > max_experts)
             throw std::runtime_error("ink_expert_sort: at most 256 experts");
-        sort_kernel<<<1, 1024, 0, (cudaStream_t)stream>>>(ids, order, bounds, n_pairs, n_expert);
+        sort_kernel<<<1, 1024, 0, (cudaStream_t)stream>>>(ids, weights, order, bounds, n_pairs, n_expert);
         check("ink_expert_sort");
     }
 
     fn ink_expert_situ_f16(const ink_expert_layer &e, const i32 *ids,
                            const float *gu, void *act16, int n_pairs, float beta,
-                           float linear_beta, void *stream) -> void
+                           float linear_beta, void *stream,
+                           const float *weights) -> void
     {
         const float inv_beta = 1.0f / beta,
                     inv_lb = linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f;
         situ_f16_kernel<<<dim3((e.n_ff + 255) / 256, n_pairs), 256, 0,
-        (cudaStream_t)stream>>>(gu, e.scale_gu, ids, (__half *)act16, e.n_ff, beta, inv_beta,
+        (cudaStream_t)stream>>>(gu, e.scale_gu, ids, weights, (__half *)act16, e.n_ff, beta, inv_beta,
                                   linear_beta, inv_lb);
         check("ink_expert_situ_f16");
     }
@@ -3523,7 +3541,8 @@ namespace litor::kernels
         if (!on || block == 0 || n_expert > mq_threads || n_in % mq_k != 0 || n_in % block != 0 || n_out % mq_m != 0)
             return false;
         cudaStream_t s = (cudaStream_t)stream;
-        const mq_x x = mmq_gather(xq, order, x_div, n_pairs, n_in, scratch, s);
+        const mq_x x = mmq_gather(xq, order, bounds, n_expert, x_div, n_pairs,
+                                  n_in, scratch, s);
         switch (type)
         {
         case 6:
@@ -3588,7 +3607,8 @@ namespace litor::kernels
         if (!on || ggml_type != 8 || n_tok <= 0 || n_in % mq_k != 0 || n_out % mq_m != 0)
             return false;
         cudaStream_t s = (cudaStream_t)stream;
-        const mq_x x = mmq_gather(xq, nullptr, 1, n_tok, n_in, scratch, s);
+        const mq_x x = mmq_gather(xq, nullptr, nullptr, 0, 1, n_tok, n_in,
+                                  scratch, s);
         const dim3 grid(n_out / mq_m, (n_tok + mq_n - 1) / mq_n);
         mmq_dense_kernel<dense_q8><<<grid, mq_threads, 0, s>>>(dense_q8{(const u8 *)w, n_in / QK8_1 * 34}, x, y, n_in, n_out);
         check("ink_dense_mmq");
