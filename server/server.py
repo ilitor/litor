@@ -18,6 +18,7 @@ import platform
 import queue
 import random
 import re
+import secrets
 import select
 import signal
 import socket
@@ -342,6 +343,60 @@ def popen(what: str, args: list, role: str = "engine", **kw):
         raise
 
 ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+
+PREVIEW_CSP = (
+    "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads; "
+    "default-src 'none'; "
+    "script-src 'unsafe-inline' 'unsafe-eval' blob: data: https:; "
+    "style-src 'unsafe-inline' blob: data: https:; "
+    "img-src data: blob: https: http:; "
+    "font-src data: blob: https:; "
+    "media-src data: blob: https:; "
+    "worker-src blob: data:; "
+    "connect-src 'none'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'self'"
+)
+PREVIEW_TTL_S = 900.0
+PREVIEW_MAX_ITEMS = 24
+PREVIEW_MAX_BYTES = 2 << 20
+_PREVIEW_LOCK = threading.Lock()
+_PREVIEW_STORE: collections.OrderedDict[str, tuple[float, bytes]] = collections.OrderedDict()
+
+def _prune_previews_locked(now: float):
+    cutoff = now - PREVIEW_TTL_S
+    expired = [k for k, (ts, _) in _PREVIEW_STORE.items() if ts < cutoff]
+    for k in expired:
+        _PREVIEW_STORE.pop(k, None)
+    while len(_PREVIEW_STORE) >= PREVIEW_MAX_ITEMS:
+        _PREVIEW_STORE.popitem(last=False)
+
+def store_preview_html(html: str) -> str:
+    if not isinstance(html, str):
+        raise ValueError("html must be a string")
+    raw = html.encode("utf-8")
+    if len(raw) > PREVIEW_MAX_BYTES:
+        raise ValueError("preview HTML exceeds 2 MiB limit")
+    pid = secrets.token_urlsafe(16)
+    now = time.monotonic()
+    with _PREVIEW_LOCK:
+        _prune_previews_locked(now)
+        _PREVIEW_STORE[pid] = (now, raw)
+    return pid
+
+def get_preview_html(pid: str) -> bytes | None:
+    now = time.monotonic()
+    with _PREVIEW_LOCK:
+        item = _PREVIEW_STORE.get(pid)
+        if item is None:
+            return None
+        ts, raw = item
+        if now - ts > PREVIEW_TTL_S:
+            _PREVIEW_STORE.pop(pid, None)
+            return None
+        _PREVIEW_STORE.move_to_end(pid)
+        return raw
 
 def end_leftover_engines(exe: str) -> None:
     if os.environ.get("LITOR_KEEP_LEFTOVERS") == "1":
@@ -7811,6 +7866,22 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.get_hub_downloader().status())
                 return
+            if path.startswith("/api/preview/"):
+                pid = path[len("/api/preview/"):].strip("/")
+                raw = get_preview_html(pid) if pid and "/" not in pid else None
+                if raw is None:
+                    self._json(404, {"error": {"message": "preview not found or expired"}})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Security-Policy", PREVIEW_CSP)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if path == "/api/panel":
                 if self._authorized():
                     qs = parse_qs(urlsplit(self.path).query)
@@ -8047,6 +8118,19 @@ def make_handler(svc: Service):
                     if not isinstance(body, dict):
                         raise ValueError("expected JSON object")
                     self._json(200, svc.count_chat_context(body))
+                except ValueError as e:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+
+            if path == "/api/preview":
+                if not self._own_page("HTML previews can be created"):
+                    return
+                try:
+                    body = json.loads(self._body() or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError("expected JSON object")
+                    pid = store_preview_html(body.get("html"))
+                    self._json(200, {"id": pid, "url": f"api/preview/{pid}"})
                 except ValueError as e:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return

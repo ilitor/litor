@@ -375,6 +375,7 @@ function setView(v) {
     const isOpen = activeView === "chat" && $("view-chat").classList.contains("drawer-open");
     $("top-runtime-pill").setAttribute("aria-expanded", String(isOpen));
   }
+  closeMobileRail();
   if (activeView === "panel") fetchPanel(false);
   if (activeView === "embed") fetchEmbedStatus();
   if (activeView === "hub") openHubView();
@@ -873,7 +874,8 @@ function saveChat(target = chat) {
 function selectChat(c) {
   chat = c;
   pref.set("open", c.id);
-  closeMobileRail();
+  if (activeView !== "chat") setView("chat");
+  else closeMobileRail();
   renderChat();
   syncComposerBusy();
   refreshContextExact(true);
@@ -905,6 +907,7 @@ async function importChatMd(file) {
   const c = newChatObj();
   c.messages.push({ role: "user", text: txt.slice(0, 64000), time: Date.now() });
   chat = c;
+  if (activeView !== "chat") setView("chat");
   saveChat();
   renderChat();
   toast(t("toast.imported"));
@@ -2185,7 +2188,7 @@ async function openWords() {
   } catch {}
 }
 
-const previewState = { raw: "", doc: "", name: "preview.html", blobUrl: "" };
+const previewState = { raw: "", doc: "", name: "preview.html", url: "", seq: 0 };
 
 function buildPreviewDoc(raw) {
   const s = (raw || "").trimStart();
@@ -2220,14 +2223,33 @@ function setPreviewViewport(vp) {
   });
 }
 
-function openHtmlPreview(raw, card) {
+async function openHtmlPreview(raw, card) {
   previewState.raw = raw || "";
   previewState.doc = buildPreviewDoc(previewState.raw);
   previewState.name = previewFileName(previewState.raw, card);
+  previewState.url = "";
+  const seq = ++previewState.seq;
   $("preview-title").textContent = previewState.name;
   setPreviewViewport("desktop");
-  $("preview-frame").srcdoc = previewState.doc;
-  $("preview-modal").showModal();
+  const frame = $("preview-frame");
+  frame.removeAttribute("srcdoc");
+  frame.src = "about:blank";
+  if (!$("preview-modal").open) $("preview-modal").showModal();
+  try {
+    const r = await fetch("api/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ html: previewState.doc }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (seq !== previewState.seq) return;
+    if (!r.ok || !d.url) throw new Error(d.error?.message || t("preview.err"));
+    previewState.url = d.url;
+    frame.src = d.url;
+  } catch (e) {
+    if (seq !== previewState.seq) return;
+    toast(e.message || t("preview.err"));
+  }
 }
 
 function initHoverTips() {
@@ -3718,10 +3740,14 @@ function bindEvents() {
       btn.onclick = () => setChatLayout(btn.dataset.chatLayout);
     });
   }
-  if ($("lang-seg")) {
-    $("lang-seg").querySelectorAll("[data-lang-pick]").forEach((btn) => {
+  if ($("lang-btn") && $("lang-modal")) {
+    $("lang-btn").onclick = () => $("lang-modal").showModal();
+    $("lang-close").onclick = () => $("lang-modal").close();
+    $("lang-modal").onclick = (e) => { if (e.target === $("lang-modal")) $("lang-modal").close(); };
+    $("lang-list").querySelectorAll("[data-lang-pick]").forEach((btn) => {
       btn.onclick = () => {
         if (window.LitorI18n) window.LitorI18n.setLang(btn.dataset.langPick, true);
+        $("lang-modal").close();
       };
     });
   }
@@ -3730,15 +3756,20 @@ function bindEvents() {
   $("preview-close").onclick = () => $("preview-modal").close();
   $("preview-modal").onclick = (e) => { if (e.target === $("preview-modal")) $("preview-modal").close(); };
   $("preview-modal").addEventListener("close", () => {
-    $("preview-frame").srcdoc = "";
+    previewState.seq += 1;
+    const f = $("preview-frame");
+    f.removeAttribute("srcdoc");
+    f.src = "about:blank";
   });
   $("preview-vp").querySelectorAll("button").forEach((b) => {
     b.onclick = () => setPreviewViewport(b.dataset.vp);
   });
   $("preview-reload").onclick = () => {
-    const f = $("preview-frame");
-    f.srcdoc = "";
-    requestAnimationFrame(() => { f.srcdoc = previewState.doc; });
+    if (previewState.url) {
+      $("preview-frame").src = `${previewState.url}?r=${Date.now()}`;
+    } else if (previewState.raw) {
+      openHtmlPreview(previewState.raw, null);
+    }
   };
   $("preview-download").onclick = () => {
     const mime = /\.svg$/i.test(previewState.name) ? "image/svg+xml;charset=utf-8" : "text/html;charset=utf-8";
@@ -3750,10 +3781,9 @@ function bindEvents() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   $("preview-tab").onclick = () => {
-    if (previewState.blobUrl) URL.revokeObjectURL(previewState.blobUrl);
-    const shell = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; frame-src 'self' data: blob:; script-src 'none'"><title>${esc(previewState.name || t("preview.title"))}</title><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;overflow:hidden}</style></head><body><iframe sandbox="allow-scripts allow-forms allow-modals" referrerpolicy="no-referrer" srcdoc="${esc(previewState.doc)}"></iframe></body></html>`;
-    previewState.blobUrl = URL.createObjectURL(new Blob([shell], { type: "text/html;charset=utf-8" }));
-    window.open(previewState.blobUrl, "_blank", "noopener,noreferrer");
+    if (previewState.url) {
+      window.open(previewState.url, "_blank", "noopener,noreferrer");
+    }
   };
   $("words-btn").onclick = openWords;
   $("pair-add").onclick = () => addPairRow();
@@ -3780,7 +3810,7 @@ function bindEvents() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); closePopovers(); setView("chat"); selectChat(newChatObj()); }
     if ((e.ctrlKey || e.metaKey) && e.key === ",") { e.preventDefault(); closePopovers(); if (activeView === "chat") setDrawer(!$("view-chat").classList.contains("drawer-open")); }
     if (e.key === "Escape") {
-      if ($("preview-modal").open || $("words-modal").open || $("lightbox").open) return;
+      if ($("preview-modal").open || $("words-modal").open || $("lightbox").open || ($("lang-modal") && $("lang-modal").open)) return;
       if (POPOVERS.some((id) => $(id) && !$(id).hidden)) { closePopovers(); return; }
       if (chatJob(chat)) stopChat(chat);
     }

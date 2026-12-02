@@ -6,7 +6,7 @@
 <title>LITOR Studio</title>
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="web/vendor/katex/dist/katex.min.css">
-<link rel="stylesheet" href="web/styles.css?v=14">
+<link rel="stylesheet" href="web/styles.css?v=15">
 <script src="web/theme.js?v=2"></script>
 </head>
 <body>
@@ -25,24 +25,6 @@
         </span>
         <span class="brand__name">LITOR</span>
       </div>
-      <nav class="nav-tabs" role="tablist" aria-label="Vistas" data-i18n-aria="nav.aria">
-        <button class="nav-tab is-active" id="tab-chat" role="tab" aria-selected="true" data-view="chat" type="button">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8l-4 3v-3.5Z"/></svg>
-          <span data-i18n="nav.chat">Chat</span>
-        </button>
-        <button class="nav-tab" id="tab-hub" role="tab" aria-selected="false" data-view="hub" type="button">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="6" height="6" rx="1.6"/><rect x="11" y="3" width="6" height="6" rx="1.6"/><rect x="3" y="11" width="6" height="6" rx="1.6"/><rect x="11" y="11" width="6" height="6" rx="1.6"/></svg>
-          <span data-i18n="nav.hub">Model hub</span>
-        </button>
-        <button class="nav-tab" id="tab-embed" role="tab" aria-selected="false" data-view="embed" type="button">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="5" cy="5.5" r="2.2"/><circle cx="15" cy="5.5" r="2.2"/><circle cx="10" cy="14.5" r="2.2"/><path d="M7 6.6 13 6.6M6.1 7.4l2.8 5.1M13.9 7.4l-2.8 5.1"/></svg>
-          <span data-i18n="nav.embed">Embeddings</span>
-        </button>
-        <button class="nav-tab" id="tab-panel" role="tab" aria-selected="false" data-view="panel" type="button">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 13.5 7 9.5l3 3 4.5-5.5L17 9.5"/><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/></svg>
-          <span data-i18n="nav.panel">Panel</span>
-        </button>
-      </nav>
     </div>
 
     <div class="topbar__center">
@@ -62,11 +44,11 @@
       <div class="live-speed" id="live-speed" hidden>
         <span class="mono" id="live-speed-val">0.0</span><span>tok/s</span>
       </div>
-      <div class="lang-seg" id="lang-seg" role="group" aria-label="Idioma" data-i18n-aria="top.lang_aria" data-tip="Idioma de la interfaz (EN / ES / PT)" data-i18n-tip="top.lang_tip">
-        <button class="lang-seg__btn" type="button" data-lang-pick="en" aria-pressed="false">EN</button>
-        <button class="lang-seg__btn" type="button" data-lang-pick="es" aria-pressed="false">ES</button>
-        <button class="lang-seg__btn" type="button" data-lang-pick="pt" aria-pressed="false">PT</button>
-      </div>
+      <button class="lang-btn" id="lang-btn" type="button" aria-haspopup="dialog" aria-controls="lang-modal" aria-label="Idioma" data-i18n-aria="top.lang_aria" data-tip="Idioma de la interfaz (EN / ES / PT)" data-i18n-tip="top.lang_tip">
+        <span class="lang-btn__flag" id="lang-btn-flag" aria-hidden="true"></span>
+        <span class="lang-btn__code mono" id="lang-btn-code">EN</span>
+        <svg class="lang-btn__chev" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
+      </button>
       <button class="btn-icon" id="words-btn" type="button" aria-label="Sustitución de palabras" data-i18n-aria="top.words_aria" data-tip="Sustitución de palabras (embed swap)" data-i18n-tip="top.words_tip" hidden>
         <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h12M12 4l4 3-4 3M16 13H4M8 10l-4 3 4 3"/></svg>
       </button>
@@ -76,8 +58,27 @@
     </div>
   </header>
 
-  <div class="view-chat is-active" id="view-chat">
+  <div class="app-body">
     <aside class="rail" id="rail" aria-label="Conversaciones" data-i18n-aria="rail.aria">
+      <nav class="rail-nav" role="tablist" aria-label="Vistas" data-i18n-aria="nav.aria">
+        <button class="rail-nav__item is-active" id="tab-chat" role="tab" aria-selected="true" data-view="chat" type="button">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v6A2.5 2.5 0 0 1 13.5 14H8l-4 3v-3.5Z"/></svg>
+          <span data-i18n="nav.chat">Chat</span>
+        </button>
+        <button class="rail-nav__item" id="tab-hub" role="tab" aria-selected="false" data-view="hub" type="button">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="6" height="6" rx="1.6"/><rect x="11" y="3" width="6" height="6" rx="1.6"/><rect x="3" y="11" width="6" height="6" rx="1.6"/><rect x="11" y="11" width="6" height="6" rx="1.6"/></svg>
+          <span data-i18n="nav.hub">Model hub</span>
+        </button>
+        <button class="rail-nav__item" id="tab-embed" role="tab" aria-selected="false" data-view="embed" type="button">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="5" cy="5.5" r="2.2"/><circle cx="15" cy="5.5" r="2.2"/><circle cx="10" cy="14.5" r="2.2"/><path d="M7 6.6 13 6.6M6.1 7.4l2.8 5.1M13.9 7.4l-2.8 5.1"/></svg>
+          <span data-i18n="nav.embed">Embeddings</span>
+        </button>
+        <button class="rail-nav__item" id="tab-panel" role="tab" aria-selected="false" data-view="panel" type="button">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 13.5 7 9.5l3 3 4.5-5.5L17 9.5"/><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/></svg>
+          <span data-i18n="nav.panel">Panel</span>
+        </button>
+      </nav>
+      <div class="rail__sep" aria-hidden="true"></div>
       <div class="rail__top">
         <button class="btn-new" id="new-chat" type="button">
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 4v12M4 10h12"/></svg>
@@ -130,7 +131,9 @@
 
     <div class="scrim" id="scrim" hidden></div>
 
-    <main class="stage" id="drop-zone">
+    <div class="app-main">
+      <div class="view-chat is-active" id="view-chat">
+        <main class="stage" id="drop-zone">
       <div class="session-bar" id="session-bar">
         <div class="session-bar__left">
           <button class="session-chip mono" id="session-id-btn" type="button" data-tip="Copiar Session ID" data-i18n-tip="session.copy_id">
@@ -827,7 +830,74 @@
       </article>
     </div>
   </section>
+    </div>
+  </div>
 </div>
+
+<dialog class="modal lang-modal" id="lang-modal" aria-labelledby="lang-modal-title">
+  <div class="modal__box">
+    <div class="modal__head">
+      <h3 id="lang-modal-title" data-i18n="lang.modal_title">Idioma</h3>
+      <button class="btn-icon btn-icon--sm" id="lang-close" type="button" aria-label="Cerrar" data-i18n-aria="drawer.close">
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l8 8M14 6l-8 8"/></svg>
+      </button>
+    </div>
+    <p class="modal__sub" data-i18n="lang.modal_sub">Elegí el idioma de la interfaz</p>
+    <div class="lang-list" id="lang-list">
+      <button class="lang-opt" type="button" data-lang-pick="en" aria-pressed="false">
+        <span class="lang-flag" aria-hidden="true">
+          <svg viewBox="0 0 24 16" width="28" height="19">
+            <rect width="24" height="16" rx="2.2" fill="#ffffff"/>
+            <path d="M0 0h24v2.3H0zm0 4.6h24v2.3H0zm0 4.6h24v2.3H0zm0 4.5h24V16H0z" fill="#b22234"/>
+            <rect width="10.5" height="9.2" fill="#3c3b6e"/>
+            <g fill="#ffffff"><circle cx="2.1" cy="2" r="0.65"/><circle cx="4.5" cy="2" r="0.65"/><circle cx="6.9" cy="2" r="0.65"/><circle cx="9" cy="2" r="0.65"/><circle cx="3.3" cy="4.6" r="0.65"/><circle cx="5.7" cy="4.6" r="0.65"/><circle cx="8.1" cy="4.6" r="0.65"/><circle cx="2.1" cy="7.2" r="0.65"/><circle cx="4.5" cy="7.2" r="0.65"/><circle cx="6.9" cy="7.2" r="0.65"/><circle cx="9" cy="7.2" r="0.65"/></g>
+          </svg>
+        </span>
+        <span class="lang-opt__body">
+          <strong>English</strong>
+          <span class="lang-opt__sub mono">United States · EN</span>
+        </span>
+        <span class="lang-opt__check" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m4.5 10.5 3.5 3.5 7.5-8"/></svg>
+        </span>
+      </button>
+      <button class="lang-opt" type="button" data-lang-pick="es" aria-pressed="false">
+        <span class="lang-flag" aria-hidden="true">
+          <svg viewBox="0 0 24 16" width="28" height="19">
+            <rect width="24" height="16" rx="2.2" fill="#aa151b"/>
+            <rect y="4" width="24" height="8" fill="#f1bf00"/>
+            <rect x="5.4" y="5.7" width="3.2" height="4.6" rx="0.8" fill="#aa151b" opacity="0.88"/>
+            <rect x="6.2" y="6.6" width="1.6" height="2.4" rx="0.4" fill="#f1bf00"/>
+          </svg>
+        </span>
+        <span class="lang-opt__body">
+          <strong>Español</strong>
+          <span class="lang-opt__sub mono">Español · ES</span>
+        </span>
+        <span class="lang-opt__check" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m4.5 10.5 3.5 3.5 7.5-8"/></svg>
+        </span>
+      </button>
+      <button class="lang-opt" type="button" data-lang-pick="pt" aria-pressed="false">
+        <span class="lang-flag" aria-hidden="true">
+          <svg viewBox="0 0 24 16" width="28" height="19">
+            <rect width="24" height="16" rx="2.2" fill="#009c3b"/>
+            <polygon points="12,2.1 21.3,8 12,13.9 2.7,8" fill="#ffdf00"/>
+            <circle cx="12" cy="8" r="3.4" fill="#002776"/>
+            <path d="M8.8 7.3c2.1-.6 4.4-.2 6.4 1.1" fill="none" stroke="#ffffff" stroke-width="0.9" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <span class="lang-opt__body">
+          <strong>Português</strong>
+          <span class="lang-opt__sub mono">Brasil · PT</span>
+        </span>
+        <span class="lang-opt__check" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m4.5 10.5 3.5 3.5 7.5-8"/></svg>
+        </span>
+      </button>
+    </div>
+  </div>
+</dialog>
 
 <dialog class="modal" id="words-modal" aria-labelledby="words-title">
   <form method="dialog" class="modal__box">
@@ -885,7 +955,7 @@
 <div class="toast" id="toast" role="status" hidden></div>
 
 <script src="web/vendor/katex/dist/katex.min.js" defer></script>
-<script src="web/i18n.js?v=1" defer></script>
-<script src="web/app.js?v=16" defer></script>
+<script src="web/i18n.js?v=2" defer></script>
+<script src="web/app.js?v=17" defer></script>
 </body>
 </html>

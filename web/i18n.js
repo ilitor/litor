@@ -87,7 +87,16 @@
       const active = btn.dataset.langPick === curLang;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-pressed", String(active));
+      if (active) {
+        const flagSlot = document.getElementById("lang-btn-flag");
+        const srcSvg = btn.querySelector(".lang-flag svg");
+        if (flagSlot && srcSvg) {
+          flagSlot.replaceChildren(srcSvg.cloneNode(true));
+        }
+      }
     });
+    const codeEl = document.getElementById("lang-btn-code");
+    if (codeEl) codeEl.textContent = curLang.toUpperCase();
   }
 
   async function setLang(lang, persist = true) {
