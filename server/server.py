@@ -5117,6 +5117,7 @@ class Service:
             is_lfm2 = arch in ("lfm2moe", "lfm2")
             is_qwen35 = arch == "qwen35"
             switching_model = m is not None and m.id not in self.model_names()
+            want_parallel = rp.normalize_parallel(parallel if parallel is not None else cur_parallel, is_lfm2=is_lfm2, is_qwen35=is_qwen35)
             raw_ctx = ctx
             if switching_model and (raw_ctx is None or (is_qwen35 and int(raw_ctx) == cur_ctx and self.model_arch != "qwen35")):
                 raw_ctx = None
@@ -5125,8 +5126,8 @@ class Service:
             want_ctx = rp.normalize_ctx(
                 raw_ctx,
                 want_profile, is_lfm2=is_lfm2, is_qwen35=is_qwen35, model_bytes=model_size,
+                parallel=want_parallel,
             )
-            want_parallel = rp.normalize_parallel(parallel if parallel is not None else cur_parallel, is_lfm2=is_lfm2, is_qwen35=is_qwen35)
             base_args = self.catalog.base_args if self.catalog is not None else cur_args
             new_args = rp.apply_runtime_args(
                 base_args, str(model_path), want_profile, want_ctx, model_size,

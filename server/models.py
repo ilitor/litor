@@ -201,7 +201,7 @@ class Catalog:
         if is_qwen35:
             drop += (
                 "--vram-reserve-mib", "--conversation-cache-mib", "--conversation-cache-slots",
-                "--batch", "--slots", "--parallel", "--embed-swap", "--spec", "--kv", "--prefill",
+                "--embed-swap", "--spec", "--kv", "--prefill",
             )
         drop_flags = ("--vision", "--vram-elastic") if (is_lfm2 or is_qwen35) else ()
         args, i = [], 0

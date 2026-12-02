@@ -549,10 +549,21 @@ namespace qwen35
         return m;
     }
 
+    struct slot_buf
+    {
+        u8 *rec_pool = nullptr;
+        std::vector<float *> ssm, conv_hist;
+        std::vector<u8 *> k_cache, v_cache;
+        u8 *mtp_k = nullptr, *mtp_v = nullptr;
+        i32 *window = nullptr, *pos0 = nullptr, *last_pos = nullptr;
+    };
+
     struct state
     {
         int n_ctx = 0;
         bool kv_q8 = true;
+        int batch_slots = 1;
+        int active_slot = 0;
         size_t vram_bytes = 0;
 
         u8 *rec_pool = nullptr;
@@ -560,6 +571,7 @@ namespace qwen35
         std::vector<float *> ssm, conv_hist;
         std::vector<u8 *> k_cache, v_cache;
         u8 *mtp_k = nullptr, *mtp_v = nullptr;
+        std::vector<slot_buf> slot_bufs;
 
         std::vector<float *> win_qkv, win_conv, win_alpha, win_beta;
 
@@ -584,14 +596,35 @@ namespace qwen35
         i32 *in_next = nullptr, *in_next_dev = nullptr;
         i32 *in_pos = nullptr, *in_pos_dev = nullptr;
         i32 *emitted = nullptr, *emitted_dev = nullptr;
+
+        fn bind_slot(int k) -> void
+        {
+            const slot_buf &b = slot_bufs[k];
+            active_slot = k;
+            rec_pool = b.rec_pool;
+            for (size_t i = 0; i < b.ssm.size(); ++i)
+            {
+                ssm[i] = b.ssm[i];
+                conv_hist[i] = b.conv_hist[i];
+                k_cache[i] = b.k_cache[i];
+                v_cache[i] = b.v_cache[i];
+            }
+            mtp_k = b.mtp_k;
+            mtp_v = b.mtp_v;
+            window = b.window;
+            pos0 = b.pos0;
+            last_pos = b.last_pos;
+        }
     };
 
-    il fn make_state(const model &m, int n_ctx, bool kv_q8) -> state
+    il fn make_state(const model &m, int n_ctx, bool kv_q8,
+                     int batch_slots = 1) -> state
     {
         const hparams &hp = m.hp;
         state s;
         s.n_ctx = (n_ctx + 255) & ~255;
         s.kv_q8 = kv_q8;
+        s.batch_slots = std::clamp(batch_slots, 1, logit_rows);
 
         auto take_f = [&](size_t n) -> float *
         {
@@ -625,35 +658,53 @@ namespace qwen35
             if (hp.recurrent(l))
                 ++n_rec;
         s.rec_pool_bytes = n_rec * (ssm_b + conv_b);
-        if (s.rec_pool_bytes > 0)
-            s.rec_pool = take_b(s.rec_pool_bytes);
-        size_t rec_at = 0;
         for (int l = 0; l < hp.n_layer; ++l)
-        {
             if (hp.recurrent(l))
             {
-                s.ssm[l] = reinterpret_cast<float *>(s.rec_pool + rec_at);
-                rec_at += ssm_b;
-                s.conv_hist[l] = reinterpret_cast<float *>(s.rec_pool + rec_at);
-                rec_at += conv_b;
                 s.win_qkv[l] = take_f((size_t)max_win * hp.conv_channels());
                 s.win_conv[l] = take_f((size_t)max_win * hp.conv_channels());
                 s.win_alpha[l] = take_f((size_t)max_win * hp.v_heads);
                 s.win_beta[l] = take_f((size_t)max_win * hp.v_heads);
             }
-            else
-            {
-                s.k_cache[l] = take_b(kv_bytes);
-                s.v_cache[l] = take_b(kv_bytes);
-            }
-        }
-        if (m.mtp.on)
-        {
-            s.mtp_k = take_b(kv_bytes);
-            s.mtp_v = take_b(kv_bytes);
-        }
 
         const size_t w = max_win;
+        s.slot_bufs.resize(s.batch_slots);
+        for (int k = 0; k < s.batch_slots; ++k)
+        {
+            slot_buf &b = s.slot_bufs[k];
+            b.ssm.resize(hp.n_layer, nullptr);
+            b.conv_hist.resize(hp.n_layer, nullptr);
+            b.k_cache.resize(hp.n_layer, nullptr);
+            b.v_cache.resize(hp.n_layer, nullptr);
+            if (s.rec_pool_bytes > 0)
+                b.rec_pool = take_b(s.rec_pool_bytes);
+            size_t rec_at = 0;
+            for (int l = 0; l < hp.n_layer; ++l)
+            {
+                if (hp.recurrent(l))
+                {
+                    b.ssm[l] = reinterpret_cast<float *>(b.rec_pool + rec_at);
+                    rec_at += ssm_b;
+                    b.conv_hist[l] = reinterpret_cast<float *>(b.rec_pool + rec_at);
+                    rec_at += conv_b;
+                }
+                else
+                {
+                    b.k_cache[l] = take_b(kv_bytes);
+                    b.v_cache[l] = take_b(kv_bytes);
+                }
+            }
+            if (m.mtp.on)
+            {
+                b.mtp_k = take_b(kv_bytes);
+                b.mtp_v = take_b(kv_bytes);
+            }
+            b.window = dev_alloc<i32>(w);
+            b.pos0 = dev_alloc<i32>(1);
+            b.last_pos = dev_alloc<i32>(1);
+        }
+        s.bind_slot(0);
+
         s.x = take_f(w * hp.n_embd);
         s.xn = take_f(w * hp.n_embd);
         s.a = take_f(w * hp.n_embd);
@@ -685,12 +736,9 @@ namespace qwen35
         s.pos = dev_alloc<i32>(w);
         s.q_rows = dev_alloc<i32>(w * hp.n_head);
         s.k_rows = dev_alloc<i32>(w * hp.n_head_kv);
-        s.window = dev_alloc<i32>(w);
         s.picks = dev_alloc<i32>(w);
-        s.pos0 = dev_alloc<i32>(1);
         s.cap = dev_alloc<i32>(1);
         s.n_keep = dev_alloc<i32>(1);
-        s.last_pos = dev_alloc<i32>(1);
         s.draft_idx = dev_alloc<i32>(1);
         s.in_tokens = mapped_alloc<i32>(w, &s.in_tokens_dev);
         s.in_next = mapped_alloc<i32>(w, &s.in_next_dev);
@@ -1483,23 +1531,36 @@ namespace qwen35
 
     struct engine
     {
+        struct slot_meta
+        {
+            core::CapturedGraph g_verify, g_rest;
+            std::vector<i32> held;
+            u8 *ckpt_host = nullptr;
+            std::vector<u8> ckpt_fallback;
+            bool ckpt_pinned = false;
+            bool ckpt_inflight = false;
+            cudaEvent_t ev_ckpt = nullptr;
+            int mark_len = 0;
+
+            bool active = false;
+            i32 last_tok = 0;
+            int pos = 0;
+            int generated = 0;
+            int max_new = 0;
+            sampling sp;
+            steady::time_point decode_t0;
+        };
+
         const model &m;
         state &s;
         prefill_buf *pf = nullptr;
         cudaStream_t stream = nullptr;
         cudaStream_t ckpt_stream = nullptr;
         cudaEvent_t ev_prefill = nullptr;
-        cudaEvent_t ev_ckpt = nullptr;
         int spec = 0;
         bool use_graphs = true;
-        core::CapturedGraph g_verify, g_rest;
         i32 *history = nullptr;
-        std::vector<i32> held;
-        u8 *ckpt_host = nullptr;
-        std::vector<u8> ckpt_fallback;
-        bool ckpt_pinned = false;
-        bool ckpt_inflight = false;
-        int mark_len = 0;
+        std::vector<slot_meta> slots;
         size_t state_bytes = 0;
         size_t park_budget = 0;
         int park_slots = 4;
@@ -1513,31 +1574,43 @@ namespace qwen35
                     "ckpt_stream");
             cuda_ok(cudaEventCreateWithFlags(&ev_prefill, cudaEventDisableTiming),
                     "ev_prefill");
-            cuda_ok(cudaEventCreateWithFlags(&ev_ckpt, cudaEventDisableTiming),
-                    "ev_ckpt");
-            if (state_bytes > 0)
+            slots.resize(s.batch_slots);
+            for (int i = 0; i < s.batch_slots; ++i)
             {
-                if (cudaHostAlloc(&ckpt_host, state_bytes, cudaHostAllocDefault) == cudaSuccess)
-                    ckpt_pinned = true;
-                else
+                slot_meta &sm = slots[i];
+                cuda_ok(cudaEventCreateWithFlags(&sm.ev_ckpt, cudaEventDisableTiming),
+                        "ev_ckpt");
+                if (state_bytes > 0)
                 {
-                    ckpt_fallback.resize(state_bytes);
-                    ckpt_host = ckpt_fallback.data();
+                    if (cudaHostAlloc(&sm.ckpt_host, state_bytes,
+                                      cudaHostAllocDefault) == cudaSuccess)
+                        sm.ckpt_pinned = true;
+                    else
+                    {
+                        cudaGetLastError();
+                        sm.ckpt_fallback.resize(state_bytes);
+                        sm.ckpt_host = sm.ckpt_fallback.data();
+                    }
                 }
             }
             history = dev_alloc<i32>((size_t)max_win * history_max);
             if (use_graphs)
-                capture_graphs();
+                for (int i = 0; i < s.batch_slots; ++i)
+                    capture_graphs(i);
+            slot_use(0);
         }
 
         ~engine()
         {
-            if (ckpt_inflight && ev_ckpt)
-                cudaEventSynchronize(ev_ckpt);
-            if (ckpt_pinned && ckpt_host)
-                cudaFreeHost(ckpt_host);
-            if (ev_ckpt)
-                cudaEventDestroy(ev_ckpt);
+            for (slot_meta &sm : slots)
+            {
+                if (sm.ckpt_inflight && sm.ev_ckpt)
+                    cudaEventSynchronize(sm.ev_ckpt);
+                if (sm.ckpt_pinned && sm.ckpt_host)
+                    cudaFreeHost(sm.ckpt_host);
+                if (sm.ev_ckpt)
+                    cudaEventDestroy(sm.ev_ckpt);
+            }
             if (ev_prefill)
                 cudaEventDestroy(ev_prefill);
             if (ckpt_stream)
@@ -1551,18 +1624,32 @@ namespace qwen35
         {
             cuda_ok(cudaStreamSynchronize(stream), "qwen35 sync");
         }
-        fn wait_ckpt_host() -> void
+        fn slot_use(int k) -> void
         {
-            if (!ckpt_inflight)
-                return;
-            cuda_ok(cudaEventSynchronize(ev_ckpt), "ckpt sync");
-            ckpt_inflight = false;
+            if (s.active_slot != k)
+                s.bind_slot(k);
         }
-        fn wait_ckpt_stream() -> void
+        fn active_count() const -> int
         {
-            if (!ckpt_inflight)
+            int n = 0;
+            for (const slot_meta &sm : slots)
+                n += sm.active ? 1 : 0;
+            return n;
+        }
+        fn wait_ckpt_host(int slot) -> void
+        {
+            slot_meta &sm = slots[slot];
+            if (!sm.ckpt_inflight)
                 return;
-            cuda_ok(cudaStreamWaitEvent(stream, ev_ckpt, 0), "ckpt stream wait");
+            cuda_ok(cudaEventSynchronize(sm.ev_ckpt), "ckpt sync");
+            sm.ckpt_inflight = false;
+        }
+        fn wait_ckpt_stream(int slot) -> void
+        {
+            slot_meta &sm = slots[slot];
+            if (!sm.ckpt_inflight)
+                return;
+            cuda_ok(cudaStreamWaitEvent(stream, sm.ev_ckpt, 0), "ckpt stream wait");
         }
         fn set_i32(i32 *dev, i32 val) const -> void
         {
@@ -1604,76 +1691,116 @@ namespace qwen35
             }
             dense_advance(s.window, s.picks, s.n_keep, s.pos0, stream);
         }
-        fn capture_graphs() -> void
+        fn capture_graphs(int slot) -> void
         {
+            slot_use(slot);
+            slot_meta &sm = slots[slot];
             set_i32(s.pos0, 0);
             set_i32(s.cap, 1);
             set_i32(s.n_keep, 1);
             set_i32(s.last_pos, 0);
             sync();
             std::string err;
-            if (!g_verify.begin(stream, err))
+            if (!sm.g_verify.begin(stream, err))
                 throw std::runtime_error("qwen35 capture verify begin: " + err);
             verify_window();
-            if (!g_verify.end(stream, err))
+            if (!sm.g_verify.end(stream, err))
                 throw std::runtime_error("qwen35 capture verify end: " + err);
-            if (!g_rest.begin(stream, err))
+            if (!sm.g_rest.begin(stream, err))
                 throw std::runtime_error("qwen35 capture rest begin: " + err);
             finish_window();
-            if (!g_rest.end(stream, err))
+            if (!sm.g_rest.end(stream, err))
                 throw std::runtime_error("qwen35 capture rest end: " + err);
-            reset();
+            reset_slot(slot);
         }
 
-        fn reset() -> void
+        fn reset_slot(int slot) -> void
         {
-            wait_ckpt_stream();
+            slot_use(slot);
+            wait_ckpt_stream(slot);
             if (state_bytes > 0)
                 cuda_ok(cudaMemsetAsync(s.rec_pool, 0, state_bytes, stream),
                         "reset");
-            held.clear();
-            mark_len = 0;
+            slots[slot].held.clear();
+            slots[slot].mark_len = 0;
         }
 
-        fn save_ckpt_async(int len) -> void
+        fn save_ckpt_async(int slot, int len) -> void
         {
-            if (state_bytes == 0 || !ckpt_host)
+            slot_meta &sm = slots[slot];
+            if (state_bytes == 0 || !sm.ckpt_host)
             {
-                mark_len = len;
+                sm.mark_len = len;
                 return;
             }
-            wait_ckpt_host();
+            wait_ckpt_host(slot);
             cuda_ok(cudaEventRecord(ev_prefill, stream), "ev_prefill");
             cuda_ok(cudaStreamWaitEvent(ckpt_stream, ev_prefill, 0), "ckpt wait");
-            cuda_ok(cudaMemcpyAsync(ckpt_host, s.rec_pool, state_bytes,
-                                    cudaMemcpyDeviceToHost, ckpt_stream),
+            cuda_ok(cudaMemcpyAsync(sm.ckpt_host, s.slot_bufs[slot].rec_pool,
+                                    state_bytes, cudaMemcpyDeviceToHost,
+                                    ckpt_stream),
                     "ckpt d2h");
-            cuda_ok(cudaEventRecord(ev_ckpt, ckpt_stream), "ev_ckpt");
-            ckpt_inflight = true;
-            mark_len = len;
+            cuda_ok(cudaEventRecord(sm.ev_ckpt, ckpt_stream), "ev_ckpt");
+            sm.ckpt_inflight = true;
+            sm.mark_len = len;
         }
 
-        fn resume(const std::vector<i32> &prompt) -> int
+        fn slot_prefix_len(int slot, const std::vector<i32> &prompt) const -> int
         {
+            const slot_meta &sm = slots[slot];
             const int live =
-                (int)(std::mismatch(held.begin(), held.end(), prompt.begin(),
+                (int)(std::mismatch(sm.held.begin(), sm.held.end(), prompt.begin(),
                                     prompt.end())
                           .first -
-                      held.begin());
+                      sm.held.begin());
             const int n = (int)prompt.size();
-            if (live == (int)held.size() && live < n && live > 0)
+            if (live == (int)sm.held.size() && live < n && live > 0)
                 return live;
-            if (mark_len > 0 && mark_len <= live && mark_len < n)
+            if (sm.mark_len > 0 && sm.mark_len <= live && sm.mark_len < n)
+                return sm.mark_len;
+            return 0;
+        }
+
+        fn slot_swap_cache(int a, int b) -> void
+        {
+            if (a == b)
+                return;
+            wait_ckpt_host(a);
+            wait_ckpt_host(b);
+            std::swap(s.slot_bufs[a], s.slot_bufs[b]);
+            std::swap(slots[a].g_verify, slots[b].g_verify);
+            std::swap(slots[a].g_rest, slots[b].g_rest);
+            std::swap(slots[a].held, slots[b].held);
+            std::swap(slots[a].ckpt_host, slots[b].ckpt_host);
+            std::swap(slots[a].ckpt_fallback, slots[b].ckpt_fallback);
+            std::swap(slots[a].ckpt_pinned, slots[b].ckpt_pinned);
+            std::swap(slots[a].mark_len, slots[b].mark_len);
+            s.bind_slot(s.active_slot);
+        }
+
+        fn resume_slot(int slot, const std::vector<i32> &prompt) -> int
+        {
+            slot_use(slot);
+            slot_meta &sm = slots[slot];
+            const int live =
+                (int)(std::mismatch(sm.held.begin(), sm.held.end(), prompt.begin(),
+                                    prompt.end())
+                          .first -
+                      sm.held.begin());
+            const int n = (int)prompt.size();
+            if (live == (int)sm.held.size() && live < n && live > 0)
+                return live;
+            if (sm.mark_len > 0 && sm.mark_len <= live && sm.mark_len < n)
             {
-                wait_ckpt_host();
+                wait_ckpt_host(slot);
                 if (state_bytes > 0)
-                    cuda_ok(cudaMemcpyAsync(s.rec_pool, ckpt_host, state_bytes,
+                    cuda_ok(cudaMemcpyAsync(s.rec_pool, sm.ckpt_host, state_bytes,
                                             cudaMemcpyHostToDevice, stream),
                             "ckpt h2d");
-                held.resize(mark_len);
-                return mark_len;
+                sm.held.resize(sm.mark_len);
+                return sm.mark_len;
             }
-            reset();
+            reset_slot(slot);
             return 0;
         }
 
@@ -1711,6 +1838,52 @@ namespace qwen35
                           stream);
         }
 
+        fn step_slot(int slot, int max_new, int generated, int pos,
+                     const sampling &sp, const std::vector<i32> &held_vec) -> int
+        {
+            slot_use(slot);
+            slot_meta &sm = slots[slot];
+            const int win_t = spec + 1;
+            i32 win_h[max_win] = {};
+            const bool pen =
+                sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+            if (pen)
+            {
+                cuda_ok(cudaMemcpyAsync(win_h, s.window, sizeof(i32) * win_t,
+                                        cudaMemcpyDeviceToHost, stream),
+                        "win_h");
+                sync();
+            }
+            set_i32(s.cap, std::max(1, max_new - generated));
+            if (use_graphs)
+            {
+                std::string err;
+                if (!sm.g_verify.launch(stream, err))
+                    throw std::runtime_error(err);
+                pick(win_t, pos, sp, held_vec.data(), held_vec.size(), win_h);
+                if (!sm.g_rest.launch(stream, err) || !sm.g_rest.wait_ms(60000))
+                    throw std::runtime_error("qwen35 step: " + err);
+            }
+            else
+            {
+                const auto tv0 = steady::now();
+                verify_window();
+                sync();
+                const auto tv1 = steady::now();
+                pick(win_t, pos, sp, held_vec.data(), held_vec.size(), win_h);
+                sync();
+                const auto tv2 = steady::now();
+                finish_window();
+                sync();
+                const auto tv3 = steady::now();
+                g_q35_prof.dec_verify += 1e3 * seconds(tv0, tv1);
+                g_q35_prof.dec_pick += 1e3 * seconds(tv1, tv2);
+                g_q35_prof.dec_rest += 1e3 * seconds(tv2, tv3);
+            }
+            const volatile i32 *ev = s.emitted;
+            return (int)ev[0];
+        }
+
         struct result
         {
             std::vector<i32> tokens;
@@ -1720,14 +1893,35 @@ namespace qwen35
             const char *finish = "length";
         };
 
-        template <class emit_fn, class stop_fn, class progress_fn, class resume_fn>
-        fn generate(const std::vector<i32> &prompt, int max_new, const sampling &sp,
-                    emit_fn emit, stop_fn stop, progress_fn progress,
-                    resume_fn on_resume) -> result
+        struct admit_result
         {
             result r;
+            bool cont = false;
+        };
+
+        template <class emit_fn, class stop_fn, class progress_fn, class resume_fn,
+                  class step_fn>
+        fn admit_slot(int slot, const std::vector<i32> &prompt, int max_new,
+                      const sampling &sp, emit_fn emit, stop_fn stop,
+                      progress_fn progress, resume_fn on_resume,
+                      step_fn step_others) -> admit_result
+        {
+            admit_result out;
+            result &r = out.r;
             const auto t0 = steady::now();
-            const int start = resume(prompt);
+            int best = slot;
+            int best_len = slot_prefix_len(slot, prompt);
+            for (int k = 0; k < s.batch_slots; ++k)
+            {
+                if (k == slot || slots[k].active)
+                    continue;
+                const int ml = slot_prefix_len(k, prompt);
+                if (ml > best_len)
+                    best_len = ml, best = k;
+            }
+            if (best != slot)
+                slot_swap_cache(slot, best);
+            const int start = resume_slot(slot, prompt);
             const int n = (int)prompt.size();
             r.reused = start;
             r.prompt_read = n - start;
@@ -1735,6 +1929,7 @@ namespace qwen35
 
             for (int p0 = start; p0 < n;)
             {
+                slot_use(slot);
                 const bool chunk = pf && (n - p0) >= short_prompt;
                 const int t = std::min(chunk ? pf->n : max_win, n - p0);
                 const bool last = p0 + t == n;
@@ -1814,15 +2009,19 @@ namespace qwen35
                     r.finish = "cancel";
                     r.prompt_read = p0 - start;
                     r.prompt_ms = 1e3 * seconds(t0, steady::now());
-                    return r;
+                    return out;
                 }
+                if (!last && active_count() > 0)
+                    step_others();
             }
-            held.assign(prompt.begin(), prompt.end());
+            slot_use(slot);
+            slot_meta &sm = slots[slot];
+            sm.held.assign(prompt.begin(), prompt.end());
             i32 last_tok = 0;
             cuda_ok(cudaMemcpyAsync(&last_tok, s.window, sizeof(i32),
                                     cudaMemcpyDeviceToHost, stream),
                     "first tok");
-            save_ckpt_async(n);
+            save_ckpt_async(slot, n);
             sync();
             const auto t1 = steady::now();
             r.prompt_ms = 1e3 * seconds(t0, t1);
@@ -1835,76 +2034,130 @@ namespace qwen35
                 set_i32(s.last_pos, n - 1);
                 draft_rest();
             }
-            wait_ckpt_stream();
+            wait_ckpt_stream(slot);
 
-            int pos = n;
+            const int win_t = spec + 1;
+            if (last_tok == m.hp.eos)
+                r.finish = "stop";
+            else if (max_new <= 1 || n + win_t > s.n_ctx)
+                r.finish = "length";
+            else if (stop())
+                r.finish = "cancel";
+            else
+            {
+                sm.active = true;
+                sm.last_tok = last_tok;
+                sm.pos = n;
+                sm.generated = 1;
+                sm.max_new = max_new;
+                sm.sp = sp;
+                sm.decode_t0 = t1;
+                out.cont = true;
+            }
+            return out;
+        }
+
+        template <class bt_fn, class bdone_fn>
+        fn step_batch(std::atomic<bool> *slot_stop, bt_fn emit_bt,
+                      bdone_fn emit_bdone) -> bool
+        {
+            bool emitted = false;
+            for (int k = 0; k < s.batch_slots; ++k)
+                if (slots[k].active && slot_stop[k].exchange(false))
+                {
+                    slots[k].active = false;
+                    emit_bdone(k, slots[k].generated, "cancel",
+                               1e3 * seconds(slots[k].decode_t0, steady::now()));
+                    emitted = true;
+                }
+            int active[logit_rows];
+            int n_act = 0;
+            for (int k = 0; k < s.batch_slots; ++k)
+                if (slots[k].active)
+                    active[n_act++] = k;
+            if (n_act == 0)
+                return emitted;
+            const int win_t = spec + 1;
+            for (int b = 0; b < n_act; ++b)
+            {
+                const int sid = active[b];
+                slot_meta &sm = slots[sid];
+                const int cnt =
+                    step_slot(sid, sm.max_new, sm.generated, sm.pos, sm.sp, sm.held);
+                const volatile i32 *ev = s.emitted;
+                sm.held.push_back(sm.last_tok);
+                for (int i = 0; i < cnt - 1; ++i)
+                    sm.held.push_back((i32)ev[1 + i]);
+                for (int i = 0; i < cnt; ++i)
+                {
+                    const i32 tk = (i32)ev[1 + i];
+                    sm.last_tok = tk;
+                    ++sm.generated;
+                    emit_bt(sid, tk);
+                }
+                sm.pos += cnt;
+                const char *fin = nullptr;
+                if (sm.last_tok == m.hp.eos)
+                    fin = "stop";
+                else if (sm.generated >= sm.max_new || sm.pos + win_t > s.n_ctx)
+                    fin = "length";
+                else if (slot_stop[sid].exchange(false))
+                    fin = "cancel";
+                if (fin)
+                {
+                    sm.active = false;
+                    emit_bdone(sid, sm.generated, fin,
+                               1e3 * seconds(sm.decode_t0, steady::now()));
+                }
+            }
+            return true;
+        }
+
+        template <class emit_fn, class stop_fn, class progress_fn, class resume_fn>
+        fn generate(const std::vector<i32> &prompt, int max_new, const sampling &sp,
+                    emit_fn emit, stop_fn stop, progress_fn progress,
+                    resume_fn on_resume) -> result
+        {
+            admit_result adm = admit_slot(0, prompt, max_new, sp, emit, stop,
+                                          progress, on_resume, [] {});
+            result r = std::move(adm.r);
+            if (!adm.cont)
+                return r;
+            slot_meta &sm = slots[0];
+            sm.active = false;
+            const auto t1 = sm.decode_t0;
             const int win_t = spec + 1;
             while (true)
             {
-                if (last_tok == m.hp.eos)
+                if (sm.last_tok == m.hp.eos)
                 {
                     r.finish = "stop";
                     break;
                 }
-                if ((int)r.tokens.size() >= max_new || pos + win_t > s.n_ctx)
+                if ((int)r.tokens.size() >= max_new || sm.pos + win_t > s.n_ctx)
                     break;
                 if (stop())
                 {
                     r.finish = "cancel";
                     break;
                 }
-                i32 win_h[max_win] = {};
-                const bool pen =
-                    sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-                if (pen)
-                {
-                    cuda_ok(cudaMemcpyAsync(win_h, s.window, sizeof(i32) * win_t,
-                                            cudaMemcpyDeviceToHost, stream),
-                            "win_h");
-                    sync();
-                }
-                set_i32(s.cap, max_new - (int)r.tokens.size());
-                if (use_graphs)
-                {
-                    std::string err;
-                    if (!g_verify.launch(stream, err))
-                        throw std::runtime_error(err);
-                    pick(win_t, pos, sp, held.data(), held.size(), win_h);
-                    if (!g_rest.launch(stream, err) || !g_rest.wait_ms(60000))
-                        throw std::runtime_error("qwen35 step: " + err);
-                }
-                else
-                {
-                    const auto tv0 = steady::now();
-                    verify_window();
-                    sync();
-                    const auto tv1 = steady::now();
-                    pick(win_t, pos, sp, held.data(), held.size(), win_h);
-                    sync();
-                    const auto tv2 = steady::now();
-                    finish_window();
-                    sync();
-                    const auto tv3 = steady::now();
-                    g_q35_prof.dec_verify += 1e3 * seconds(tv0, tv1);
-                    g_q35_prof.dec_pick += 1e3 * seconds(tv1, tv2);
-                    g_q35_prof.dec_rest += 1e3 * seconds(tv2, tv3);
-                }
+                const int cnt = step_slot(0, max_new, (int)r.tokens.size(), sm.pos,
+                                          sp, sm.held);
                 const volatile i32 *ev = s.emitted;
-                const int cnt = ev[0];
                 ++r.steps;
                 r.drafts_offered += spec;
                 r.drafts_accepted += (long long)cnt - 1;
-                held.push_back(last_tok);
+                sm.held.push_back(sm.last_tok);
                 for (int i = 0; i < cnt - 1; ++i)
-                    held.push_back((i32)ev[1 + i]);
+                    sm.held.push_back((i32)ev[1 + i]);
                 for (int i = 0; i < cnt; ++i)
                 {
-                    const i32 tk = ev[1 + i];
+                    const i32 tk = (i32)ev[1 + i];
                     r.tokens.push_back(tk);
                     emit(tk);
-                    last_tok = tk;
+                    sm.last_tok = tk;
                 }
-                pos += cnt;
+                sm.pos += cnt;
             }
             r.decode_ms = 1e3 * seconds(t1, steady::now());
             return r;
@@ -1917,6 +2170,9 @@ namespace qwen35
         std::condition_variable cv;
         std::deque<std::string> lines;
         std::atomic<bool> stop{false}, eof{false};
+        std::atomic<bool> slot_stop[logit_rows];
+        for (int k = 0; k < logit_rows; ++k)
+            slot_stop[k] = false;
         std::thread reader(
             [&]
             {
@@ -1929,6 +2185,16 @@ namespace qwen35
                         stop = true;
                         continue;
                     }
+                    if (line.rfind("BSTOP ", 0) == 0)
+                    {
+                        const int b = std::atoi(line.c_str() + 6);
+                        if (b >= 0 && b < logit_rows)
+                            slot_stop[b] = true;
+                        cv.notify_one();
+                        continue;
+                    }
+                    if (line == "BYIELD" || line.rfind("BYIELD ", 0) == 0)
+                        continue;
                     std::lock_guard<std::mutex> lock(mu);
                     lines.push_back(line);
                     cv.notify_one();
@@ -1942,26 +2208,69 @@ namespace qwen35
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         std::printf("INFO engine=litor-qwen35 context=%d expert_slots=0 "
                     "vram_free_mib=%zu vram_elastic=0 "
-                    "conversation_cache_mib=%zu conversation_cache_slots=%d\n",
+                    "conversation_cache_mib=%zu conversation_cache_slots=%d",
                     n_ctx, free_b >> 20, e.park_budget >> 20,
                     e.park_budget ? e.park_slots : 0);
-        std::printf("READY %d stop\n", n_ctx);
+        if (e.s.batch_slots > 1)
+            std::printf(" batch_slots=%d slot_cache=1", e.s.batch_slots);
+        std::printf("\nREADY %d stop\n", n_ctx);
         std::fflush(stdout);
+
+        auto emit_bt = [](int slot, i32 tok)
+        {
+            std::printf("BT %d %d\n", slot, tok);
+        };
+        auto emit_bdone = [](int slot, int gen, const char *fin, double ms)
+        {
+            std::printf("BDONE %d %d %s %.0f\n", slot, gen, fin, ms);
+        };
+        auto step_active = [&]
+        {
+            if (e.step_batch(slot_stop, emit_bt, emit_bdone))
+                std::fflush(stdout);
+        };
 
         for (;;)
         {
             std::string line;
             {
                 std::unique_lock<std::mutex> lock(mu);
-                cv.wait(lock, [&]
-                        { return !lines.empty() || eof; });
-                if (lines.empty())
-                    return 0;
-                line = std::move(lines.front());
-                lines.pop_front();
+                if (e.active_count() > 0)
+                {
+                    if (!lines.empty())
+                    {
+                        line = std::move(lines.front());
+                        lines.pop_front();
+                    }
+                    else if (eof)
+                    {
+                        return 0;
+                    }
+                }
+                else
+                {
+                    cv.wait(lock, [&]
+                            { return !lines.empty() || eof; });
+                    if (lines.empty())
+                        return 0;
+                    line = std::move(lines.front());
+                    lines.pop_front();
+                }
+            }
+            if (line.empty())
+            {
+                step_active();
+                continue;
             }
             if (line == "QUIT")
                 return 0;
+            if (line.rfind("BCO ", 0) == 0)
+            {
+                const int b = std::atoi(line.c_str() + 4);
+                std::printf("BCOK %d\n", b);
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("SWAP", 0) == 0)
                 std::printf("SWAP rows=0\n");
             else if (line.rfind("VRAM", 0) == 0)
@@ -2016,6 +2325,60 @@ namespace qwen35
                                 r.decode_ms, r.finish, r.reused, r.prompt_read);
                 }
             }
+            else if (line.rfind("BGEN ", 0) == 0)
+            {
+                int slot = -1, max_new = 0;
+                sampling sp;
+                std::vector<i32> ids;
+                std::string err;
+                if (!parse_gen(line, max_new, sp, ids, err, nullptr, &slot) ||
+                    (int)ids.size() + 1 > n_ctx)
+                    std::printf("ERR %s\n",
+                                err.empty() ? "BGEN: the prompt does not fit the context"
+                                            : err.c_str());
+                else if (slot < 0 || slot >= e.s.batch_slots)
+                    std::printf("ERR BGEN: slot %d is out of range\n", slot);
+                else if (e.slots[slot].active)
+                    std::printf("ERR BGEN: slot %d is busy\n", slot);
+                else if (std::any_of(ids.begin(), ids.end(), [&](i32 id)
+                                     { return id < 0 || id >= e.m.hp.n_vocab; }))
+                    std::printf("ERR BGEN: a token id is outside the vocabulary\n");
+                else
+                {
+                    stop = false;
+                    slot_stop[slot] = false;
+                    const auto adm = e.admit_slot(
+                        slot, ids, max_new, sp,
+                        [](i32 t)
+                        {
+                            std::printf("T %d\n", t);
+                            std::fflush(stdout);
+                        },
+                        [&]
+                        { return stop.load() || slot_stop[slot].load(); },
+                        [total = ids.size(), shown = 0](int pos, int read,
+                                                        double ms) mutable
+                        {
+                            if (read - shown < 64 && (size_t)pos != total)
+                                return;
+                            shown = read;
+                            std::printf("PP %d %zu %.0f %.1f\n", pos, total, ms,
+                                        read / std::max(ms, 1.0) * 1e3);
+                            std::fflush(stdout);
+                        },
+                        [](int reused)
+                        {
+                            std::printf("RESUME %d\n", reused);
+                            std::fflush(stdout);
+                        },
+                        step_active);
+                    const auto &r = adm.r;
+                    std::printf("DONE %zu %zu %.0f %.0f %s 0 0 %d 0 0 0 0 0 %d\n",
+                                r.tokens.size(), ids.size(), r.prompt_ms,
+                                r.decode_ms, r.finish, r.reused, r.prompt_read);
+                    std::printf("BADM %d %d\n", slot, adm.cont ? 1 : 0);
+                }
+            }
             else
                 std::printf("ERR litor-qwen35 does not run '%s'\n",
                             line.substr(0, line.find(' ')).c_str());
@@ -2029,7 +2392,7 @@ namespace qwen35
         model m = load_model(file);
         const int spec =
             o.spec >= 0 ? (m.mtp.on ? o.spec : 0) : (m.mtp.on ? 4 : 0);
-        state s = make_state(m, o.n_ctx, o.kv_q8);
+        state s = make_state(m, o.n_ctx, o.kv_q8, o.batch_slots);
         cudaStream_t stream = nullptr;
         cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
                 "cudaStreamCreate");
@@ -2047,13 +2410,13 @@ namespace qwen35
         std::fprintf(
             info_out,
             "loaded %s (qwen35%s+t128): %d layers, vocab %d (draft %d), mtp=%d "
-            "spec=%d kv=%s, weights %.2f GB, state %.2f GB (ctx %d), prefill %.2f "
+            "spec=%d kv=%s slots=%d, weights %.2f GB, state %.2f GB (ctx %d), prefill %.2f "
             "GB (chunk %d), %.1f s; %.0f MiB free\n",
             o.model.c_str(), m.embd_inv_hadamard ? "+hadamard" : "", m.hp.n_layer,
             m.hp.n_vocab, m.mtp.draft_ids ? m.mtp.draft_head.n_out : m.hp.n_vocab,
-            (int)m.mtp.on, spec, s.kv_q8 ? "q8" : "f16", m.vram_bytes / 1e9,
-            s.vram_bytes / 1e9, s.n_ctx, pf.vram_bytes / 1e9, pf.n,
-            seconds(t0, steady::now()), free_b / 1048576.0);
+            (int)m.mtp.on, spec, s.kv_q8 ? "q8" : "f16", s.batch_slots,
+            m.vram_bytes / 1e9, s.vram_bytes / 1e9, s.n_ctx, pf.vram_bytes / 1e9,
+            pf.n, seconds(t0, steady::now()), free_b / 1048576.0);
         std::fflush(info_out);
 
         if (o.serve)

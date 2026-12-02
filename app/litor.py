@@ -459,11 +459,11 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
     is_qwen35 = arch == "qwen35"
     fast = card["cc"] >= 8.6
     gpu_mib = int(card["vram"] // rp.MIB) if card.get("vram") else None
+    eff_par = rp.normalize_parallel(parallel, is_lfm2=is_lfm2, is_qwen35=is_qwen35)
     eff_ctx = rp.normalize_ctx(
         ctx, profile, is_lfm2=is_lfm2, fast_gpu=fast, is_qwen35=is_qwen35,
-        model_bytes=model.stat().st_size, gpu_mib=gpu_mib,
+        model_bytes=model.stat().st_size, gpu_mib=gpu_mib, parallel=eff_par,
     )
-    eff_par = rp.normalize_parallel(parallel, is_lfm2=is_lfm2, is_qwen35=is_qwen35)
     base_args = []
     if mmproj and not is_lfm2 and not is_qwen35:
         base_args.append("--vision")
@@ -471,7 +471,7 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
         base_args += ["--embed-swap", str(DATA / "palabras.txt")]
     args = rp.apply_runtime_args(
         base_args, str(model), profile, eff_ctx, model.stat().st_size,
-        is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=turbo,
+        is_lfm2=is_lfm2, parallel=eff_par, is_qwen35=is_qwen35, turbo=turbo,
     )
     cache = 0 if is_qwen35 else rp.conv_cache_mib(model.stat().st_size, profile)
     tok = DATA / "tokenizer" / f"{model.stem}-{model.stat().st_size}"
@@ -480,8 +480,11 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
         lib_dirs.append(str(HOME / "engine"))
     cfg = {
         "exe": str(exe),
-        "args": args,
-        "env": rp.apply_runtime_env({}, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=turbo),
+        "args": rp.strip_parallel_args(args),
+        "env": rp.apply_runtime_env(
+            {"CUDA_CACHE_MAXSIZE": "4294967296", "CUDA_VISIBLE_DEVICES": str(card["index"])},
+            is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=turbo,
+        ),
         "cwd": str(DATA),
         "tokenizer": str(tok / "tokenizer"),
         "model_name": model.stem if (is_lfm2 or is_qwen35) else "inkling-2-mini",
@@ -490,7 +493,6 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
         "answer_room": False,
         "log": str(LOG),
         "lib_dirs": lib_dirs,
-        "env": {"CUDA_CACHE_MAXSIZE": "4294967296", "CUDA_VISIBLE_DEVICES": str(card["index"])},
         "vram_elastic": not is_lfm2 and not is_qwen35,
         "model_dirs": [str(p) for _, p in model_folders()],
         "switch_on_request": False,
@@ -605,6 +607,7 @@ def choose_interactive(card: dict, saved: dict, argv: list[str]):
     is_lfm2 = arch_sel in ("lfm2moe", "lfm2")
     is_qwen35 = arch_sel == "qwen35"
     gpu_mib = int(card["vram"] // rp.MIB) if card.get("vram") else None
+    par_hint = rp.normalize_parallel(saved.get("parallel", 2 if is_qwen35 else rp.DEFAULT_PARALLEL), is_lfm2=is_lfm2, is_qwen35=is_qwen35)
     ctx = rp.normalize_ctx(
         saved.get("ctx") if saved.get("profile") == profile else None,
         profile,
@@ -613,6 +616,7 @@ def choose_interactive(card: dict, saved: dict, argv: list[str]):
         is_qwen35=is_qwen35,
         model_bytes=model_path.stat().st_size if model_path.is_file() else 0,
         gpu_mib=gpu_mib,
+        parallel=par_hint,
     )
     mmproj = None if (is_lfm2 or is_qwen35) else projector_for(model_path, projectors)
     return model_path, info, mmproj, profile, ctx
@@ -648,7 +652,7 @@ def main(argv: list[str]) -> int:
     arch_sel = info.get("arch") or ""
     is_lfm2 = arch_sel in ("lfm2moe", "lfm2")
     is_qwen35 = arch_sel == "qwen35"
-    parallel = rp.normalize_parallel(saved.get("parallel", rp.DEFAULT_PARALLEL), is_lfm2=is_lfm2, is_qwen35=is_qwen35)
+    parallel = rp.normalize_parallel(saved.get("parallel", 2 if is_qwen35 else rp.DEFAULT_PARALLEL), is_lfm2=is_lfm2, is_qwen35=is_qwen35)
     turbo = True if "--turbo" in argv else (False if "--lossless" in argv else bool(saved.get("turbo", False)))
     saved.update(
         model=str(model),
