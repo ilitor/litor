@@ -326,16 +326,16 @@
           </div>
           <div class="samp-grid">
             <label class="samp-field">
-              <span><span data-i18n="pop.samp.temp">Temperatura</span> <strong class="mono" id="o-temp">0.70</strong></span>
-              <input type="range" id="s-temp" min="0" max="1.5" step="0.05" value="0.7">
+              <span><span data-i18n="pop.samp.temp">Temperatura</span> <strong class="mono" id="o-temp">1.00</strong></span>
+              <input type="range" id="s-temp" min="0" max="1.5" step="0.05" value="1">
             </label>
             <label class="samp-field">
-              <span>Top-P <strong class="mono" id="o-topp">0.95</strong></span>
-              <input type="range" id="s-topp" min="0.1" max="1" step="0.05" value="0.95">
+              <span>Top-P <strong class="mono" id="o-topp">1.00</strong></span>
+              <input type="range" id="s-topp" min="0.1" max="1" step="0.05" value="1">
             </label>
             <label class="samp-field">
-              <span>Top-K <strong class="mono" id="o-topk">40</strong></span>
-              <input type="range" id="s-topk" min="1" max="100" step="1" value="40">
+              <span>Top-K <strong class="mono" id="o-topk">0 (off)</strong></span>
+              <input type="range" id="s-topk" min="0" max="256" step="1" value="0">
             </label>
             <label class="samp-field">
               <span data-i18n="pop.samp.max">Máx. tokens</span>
@@ -376,7 +376,7 @@
               </div>
 
               <div class="web-pill" id="web-pill">
-                <button class="web-pill__main" id="web-btn" type="button" aria-pressed="true" data-tip="Búsqueda web autónoma" data-i18n-tip="composer.web_tip" data-tip-sub="El modelo decide cuándo buscar o leer URLs" data-i18n-tip-sub="composer.web_sub">
+                <button class="web-pill__main" id="web-btn" type="button" aria-pressed="false" data-tip="Búsqueda web autónoma" data-i18n-tip="composer.web_tip" data-tip-sub="El modelo decide cuándo buscar o leer URLs" data-i18n-tip-sub="composer.web_sub">
                   <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="7.2"/><path d="M2.8 10h14.4M10 2.8a10.5 10.5 0 0 1 0 14.4M10 2.8a10.5 10.5 0 0 0 0 14.4"/></svg>
                   <span>Web</span>
                   <span class="web-pill__prov mono" id="web-prov-tag">Auto</span>

@@ -261,7 +261,7 @@ namespace
             i32 *dst = s.pick_dev + out_idx;
             if (from_head2 && !p.logit_bias && !h && p.temperature <= 0.0f)
                 ink_head2_pick(s.head_aux, logits, dst, stream);
-            else if (from_head2 && !p.logit_bias && p.top_k > 0 && p.top_k <= 256)
+            else if (from_head2 && !p.logit_bias && p.top_k <= 256)
                 ink_head2_sample(s.head_aux, logits, h ? h_dev : nullptr, h,
                                  p.temperature, p.top_k, p.top_p, p.min_p,
                                  p.penalty_repeat, p.penalty_freq,
@@ -513,7 +513,7 @@ namespace
                     [&](u8 *dev, size_t b)
                     {
                         const size_t rows_b = std::min(
-                            b, (size_t)best_len * full_kv_row_bytes(m.hp));
+                            b, full_kv_bytes(m.hp, best_len));
                         cuda_ok(cudaMemcpy(dev, p.kv.data() + at, rows_b,
                                            cudaMemcpyHostToDevice),
                                 "unpark");

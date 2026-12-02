@@ -7,6 +7,7 @@ Measured performance and quality data for `litor-engine` (CUDA/C++20 engine deri
 - [Model Summary (RTX 3060 12 GB)](#model-summary-rtx-3060-12-gb)
 - [Ternary-Bonsai (`qwen35`) Parallel Serving](#ternary-bonsai-qwen35-parallel-serving)
 - [Turbo Mode v2 (Opt-In) vs Turbo v1 vs 100% Lossless](#turbo-mode-v2-opt-in-vs-turbo-v1-vs-100-lossless)
+- [True Lossless Fidelity Audit (FP32 Reference & Sampler)](#true-lossless-fidelity-audit-fp32-reference--sampler)
 - [Engine Comparison on Inkling-2-Mini (RTX 3060 12 GB)](#engine-comparison-on-inkling-2-mini-rtx-3060-12-gb)
 - [Estimated GPU Projections (RTX 5060 Ti 16 GB & GTX 1070 8 GB)](#estimated-gpu-projections-rtx-5060-ti-16-gb--gtx-1070-8-gb)
 - [Context Scaling & RAM Session Cache (RTX 3060 12 GB)](#context-scaling--ram-session-cache-rtx-3060-12-gb)
@@ -62,6 +63,16 @@ Measured on **RTX 3060 12 GB** (teacher-forced exact top-16 KLD & Top-1 agreemen
 | `UD-Q2_K_XL` | **Lossless** (default) | 3,072 / 3,072 | 91.1 tok/s | 1,387.7 tok/s | `0.00000` | 100.0% | 4/4 | 0% |
 | `UD-Q2_K_XL` | Turbo v1 (previous) | 3,072 / 3,072 | 114.2 tok/s | 1,258.7 - 1,467.4 tok/s | `0.02412` | 93.5% | 4/4 | 0% |
 | `UD-Q2_K_XL` | **Turbo v2** | 3,072 / 3,072 | **114.8 - 115.5 tok/s** (**+26%**) | **1,474.7 tok/s** (**+17.2% vs old v1**) | `0.02888` (`0.02370` w/ `smart`) | **93.8%** | **4/4** | **0%** |
+
+## True Lossless Fidelity Audit (FP32 Reference & Sampler)
+
+Measured on **RTX 3060 12 GB** directly against `--experts ref` (FP32 reference experts) and full-vocab logits. Switching LITOR's lossless defaults to **Q8 KV cache** (both full and SWA), **2-bit / 4096 head proxy** (`0/20` top-20 misses across 21 consecutive decode steps vs `6-7/20` and `28-31/64` under 1-bit), exact **FP32 cuBLAS accumulation** (`LITOR_INK_GEMM16=0`), exact **FP16 router & loop controllers** (`ROUTER8=0, CTRL8=0`), deterministic **Gumbel-Max `top_k=0` sampling** across all 4,096 candidates (and full-vocab fallback), and official Unsloth `inkling2_loop` sampling (`temperature=1.0, top_p=1.0, top_k=0`) delivered massive fidelity gains with near-zero VRAM or speed cost up to 262K:
+
+| Model (`Inkling-2-Mini`) | Previous Default (Q4 KV + 1b Head) | **New True Lossless (Q8 KV + 2b/4096 Head)** | KLD Reduction | Top-1 vs FP32 Ref | Top-20 Head Misses (21 steps) | Decode 32K - 262K |
+|---|---|---|---|---|---|---|
+| `UD-Q4_K_XL` | `KLD 0.10387` (FP32) / `0.04453` (287t) | **`KLD 0.00527`** (FP32) / **`0.00587`** (287t) | **19.7x** / **7.6x** | **100.0%** (was 91.7%) | **0 / 420** (0/1,344 top-64) | 33.9 - 37.2 tok/s (`72.0 - 75.4` Turbo v2) |
+| `UD-IQ3_XXS` | `KLD 0.06745` (FP32) / `0.05036` (287t) | **`KLD 0.00880`** (FP32) / **`0.01204`** (287t) | **7.7x** / **4.2x** | **100.0%** (was 87.5%) | **0 / 420** (1/1,344 top-64) | 71.6 - 73.9 tok/s (`96.4 - 96.8` Turbo v2) |
+| `UD-Q2_K_XL` | `KLD 0.05780` (FP32) / `0.03562` (287t) | **`KLD 0.01942`** (FP32) / **`0.00686`** (287t) | **3.0x** / **5.2x** | 87.5% / **94.8%** (287t) | **0 / 420** (1/1,344 top-64) | 91.3 - 91.5 tok/s (`114.6 - 115.0` Turbo v2) |
 
 ## Engine Comparison on Inkling-2-Mini (RTX 3060 12 GB)
 

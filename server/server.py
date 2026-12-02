@@ -16,6 +16,7 @@ import math
 import os
 import platform
 import queue
+import random
 import re
 import select
 import signal
@@ -1124,15 +1125,15 @@ class LitorEngine:
     def sampling_keys(sampling: dict) -> str:
         keys = ""
         t = sampling.get("temperature")
-        if isinstance(t, (int, float)) and float(t) > 0.0:
+        stochastic = isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0
+        if stochastic:
             keys += f" temperature={float(t)!r}"
         tp = sampling.get("top_p")
-        if isinstance(tp, (int, float)) and float(tp) < 1.0:
+        if isinstance(tp, (int, float)) and not isinstance(tp, bool) and float(tp) < 1.0:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            keys += f" top_k={0 if tk == 0 else min(tk, 256)}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -1156,8 +1157,10 @@ class LitorEngine:
             else:
                 keys += " penalty_last_n=64"
         seed = sampling.get("seed")
-        if isinstance(seed, int) and seed > 0:
+        if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
             keys += f" seed={seed}"
+        elif stochastic:
+            keys += f" seed={random.randrange(1, (1 << 63) - 1)}"
 
         tune = sampling.get("litor_tune")
         if isinstance(tune, dict):
@@ -5079,6 +5082,11 @@ class Service:
             "ctx": ctx,
             "parallel": parallel,
             "turbo": turbo,
+            "sampling_defaults": model_card_sampling(
+                self.model_arch,
+                True,
+                greedy=asks_greedy(self.shared, self.sampling_defaults),
+            ),
             "profiles": [rp.PROFILES[k] for k in rp.PROFILE_ORDER],
             "contexts": list(rp.CONTEXT_OPTIONS),
             "parallels": list(rp.PARALLEL_OPTIONS),

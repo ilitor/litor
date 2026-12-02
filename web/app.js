@@ -67,7 +67,7 @@ const anyBusy = () => activeJobs.size > 0;
 let attachments = [];
 let effort = pref.get("effort", "medium");
 if (!["none", "low", "medium", "high"].includes(effort)) effort = "medium";
-let webSearchOn = pref.get("websearch", "1") === "1";
+let webSearchOn = pref.get("websearch", "0") === "1";
 let searchCfg = {
   provider: "auto",
   max_results: 5,
@@ -998,6 +998,7 @@ function renderAllRuntime() {
   renderRuntimeWidgets($("qd-models"), $("qd-tiers"), $("qd-ctx"), $("qd-par"), $("qd-apply"), $("qd-models-n"), $("qd-prof-pct"), $("qd-ctx-lbl"), $("qd-par-lbl"));
   renderRuntimeWidgets($("p-models"), $("p-tiers"), $("p-ctx"), $("p-par"), $("p-apply"), $("p-models-n"), $("p-prof-note"), $("p-ctx-lbl"), $("p-par-lbl"));
   $("p-runtime-status").textContent = runtimeDirty() ? t("runtime.pending") : t("runtime.synced");
+  syncSamplingInputs();
 }
 
 function paintTopBar() {
@@ -2031,13 +2032,16 @@ function closeMobileRail() {
   $("scrim").hidden = true;
 }
 
+const fmtTopK = (v) => (Number(v) <= 0 ? "0 (off)" : String(v));
+
 function syncSamplingInputs() {
-  $("s-temp").value = sampling.temperature ?? 0.7;
+  const def = (runtime && runtime.sampling_defaults) || {};
+  $("s-temp").value = sampling.temperature ?? def.temperature ?? 1.0;
   $("o-temp").textContent = Number($("s-temp").value).toFixed(2);
-  $("s-topp").value = sampling.top_p ?? 0.95;
+  $("s-topp").value = sampling.top_p ?? def.top_p ?? 1.0;
   $("o-topp").textContent = Number($("s-topp").value).toFixed(2);
-  $("s-topk").value = sampling.top_k ?? 40;
-  $("o-topk").textContent = String($("s-topk").value);
+  $("s-topk").value = sampling.top_k ?? def.top_k ?? 0;
+  $("o-topk").textContent = fmtTopK($("s-topk").value);
   $("s-max").value = sampling.max_tokens || "";
   $("s-sys").value = sampling.system || "";
 }
@@ -3468,7 +3472,7 @@ function bindEvents() {
   $("sampling-btn").onclick = () => togglePopover("sampling-pop");
   $("s-temp").oninput = () => { sampling.temperature = Number($("s-temp").value); $("o-temp").textContent = sampling.temperature.toFixed(2); saveSampling(); };
   $("s-topp").oninput = () => { sampling.top_p = Number($("s-topp").value); $("o-topp").textContent = sampling.top_p.toFixed(2); saveSampling(); };
-  $("s-topk").oninput = () => { sampling.top_k = Number($("s-topk").value); $("o-topk").textContent = String(sampling.top_k); saveSampling(); };
+  $("s-topk").oninput = () => { sampling.top_k = Number($("s-topk").value); $("o-topk").textContent = fmtTopK(sampling.top_k); saveSampling(); };
   $("s-max").oninput = () => { sampling.max_tokens = $("s-max").value ? Number($("s-max").value) : null; saveSampling(); };
   $("s-sys").oninput = () => { sampling.system = $("s-sys").value; saveSampling(); refreshContextExact(false); };
   $("samp-reset").onclick = () => { sampling = {}; saveSampling(); syncSamplingInputs(); refreshContextExact(false); toast("Parámetros restablecidos."); };

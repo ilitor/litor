@@ -7,6 +7,7 @@ Datos de rendimiento y calidad medidos para `litor-engine` (motor CUDA/C++20 bas
 - [Resumen por modelo (RTX 3060 12 GB)](#resumen-por-modelo-rtx-3060-12-gb)
 - [Servicio en paralelo en Ternary-Bonsai (`qwen35`)](#servicio-en-paralelo-en-ternary-bonsai-qwen35)
 - [Modo Turbo v2 (opt-in) vs Turbo v1 vs 100% Lossless](#modo-turbo-v2-opt-in-vs-turbo-v1-vs-100-lossless)
+- [Auditoria de fidelidad Lossless real (referencia FP32 y sampler)](#auditoria-de-fidelidad-lossless-real-referencia-fp32-y-sampler)
 - [Comparativa de motores en Inkling-2-Mini (RTX 3060 12 GB)](#comparativa-de-motores-en-inkling-2-mini-rtx-3060-12-gb)
 - [Proyeccion estimada por GPU (RTX 5060 Ti 16 GB y GTX 1070 8 GB)](#proyeccion-estimada-por-gpu-rtx-5060-ti-16-gb-y-gtx-1070-8-gb)
 - [Escalado por contexto y cache de sesiones (RTX 3060 12 GB)](#escalado-por-contexto-y-cache-de-sesiones-rtx-3060-12-gb)
@@ -62,6 +63,16 @@ Medicion real en **RTX 3060 12 GB** (KLD top-16 exacto y coincidencia Top-1 sobr
 | `UD-Q2_K_XL` | **Lossless** (default) | 3,072 / 3,072 | 91.1 tok/s | 1,387.7 tok/s | `0.00000` | 100.0% | 4/4 | 0% |
 | `UD-Q2_K_XL` | Turbo v1 (anterior) | 3,072 / 3,072 | 114.2 tok/s | 1,258.7 - 1,467.4 tok/s | `0.02412` | 93.5% | 4/4 | 0% |
 | `UD-Q2_K_XL` | **Turbo v2** | 3,072 / 3,072 | **114.8 - 115.5 tok/s** (**+26%**) | **1,474.7 tok/s** (**+17.2% vs v1 previo**) | `0.02888` (`0.02370` con `smart`) | **93.8%** | **4/4** | **0%** |
+
+## Auditoria de fidelidad Lossless real (referencia FP32 y sampler)
+
+Medido en **RTX 3060 12 GB** directamente contra `--experts ref` (expertos de referencia en FP32) y logits completos del vocabulario. Cambiar el default lossless de LITOR a **KV cache Q8** (full y SWA), **proxy de cabeza 2-bit / 4096** (`0/20` perdidos en top-20 en 21 pasos seguidos vs `6-7/20` y `28-31/64` con 1-bit), acumulacion **FP32 en cuBLAS** (`LITOR_INK_GEMM16=0`), **router y controladores de loop en FP16 exacto** (`ROUTER8=0, CTRL8=0`), muestreo determinista **Gumbel-Max `top_k=0`** sobre los 4,096 candidatos (y fallback full-vocab), y el perfil oficial de Unsloth para `inkling2_loop` (`temperature=1.0, top_p=1.0, top_k=0`) redujo drasticamente el error numerico sin sacrificar velocidad ni contexto 262K:
+
+| Modelo (`Inkling-2-Mini`) | Default anterior (KV Q4 + Head 1b) | **Nuevo Lossless real (KV Q8 + Head 2b/4096)** | Reduccion KLD | Top-1 vs Ref FP32 | Perdidos Top-20 (21 pasos) | Decode 32K - 262K |
+|---|---|---|---|---|---|---|
+| `UD-Q4_K_XL` | `KLD 0.10387` (FP32) / `0.04453` (287t) | **`KLD 0.00527`** (FP32) / **`0.00587`** (287t) | **19.7x** / **7.6x** | **100.0%** (antes 91.7%) | **0 / 420** (0/1,344 top-64) | 33.9 - 37.2 tok/s (`72.0 - 75.4` Turbo v2) |
+| `UD-IQ3_XXS` | `KLD 0.06745` (FP32) / `0.05036` (287t) | **`KLD 0.00880`** (FP32) / **`0.01204`** (287t) | **7.7x** / **4.2x** | **100.0%** (antes 87.5%) | **0 / 420** (1/1,344 top-64) | 71.6 - 73.9 tok/s (`96.4 - 96.8` Turbo v2) |
+| `UD-Q2_K_XL` | `KLD 0.05780` (FP32) / `0.03562` (287t) | **`KLD 0.01942`** (FP32) / **`0.00686`** (287t) | **3.0x** / **5.2x** | 87.5% / **94.8%** (287t) | **0 / 420** (1/1,344 top-64) | 91.3 - 91.5 tok/s (`114.6 - 115.0` Turbo v2) |
 
 ## Comparativa de motores en Inkling-2-Mini (RTX 3060 12 GB)
 

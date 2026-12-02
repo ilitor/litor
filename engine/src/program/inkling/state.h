@@ -467,7 +467,7 @@ namespace
         static const bool on = []
         {
             const char *v = std::getenv("LITOR_INK_KV_Q4");
-            return !(v && *v == '0');
+            return v && *v == '1';
         }();
         return on && hp.head_dim == 128;
     }
@@ -477,7 +477,7 @@ namespace
         static const bool on = []
         {
             const char *v = std::getenv("LITOR_INK_SWA_Q4");
-            return !(v && *v == '0');
+            return v && *v == '1';
         }();
         return on && kv_q4_on(hp);
     }

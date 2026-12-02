@@ -6621,6 +6621,107 @@ namespace litor::kernels
             }
             const int k_lim = min(count, min(256, top_k > 0 ? top_k : 256));
             const bool has_pen = hist && hlen > 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f);
+            auto score = [&](int id) -> float
+            {
+                float v = logits[id];
+                if (!has_pen)
+                    return v;
+                int c = 0;
+                for (int h = 0; h < hlen; ++h)
+                    c += (hist[h] == id);
+                if (c > 0)
+                {
+                    v = v <= 0.0f ? (v * pen_rep) : (v / pen_rep);
+                    v -= (float)c * pen_freq + pen_pres;
+                }
+                return v;
+            };
+            if (top_k <= 0 && (top_p <= 0.0f || top_p >= 1.0f))
+            {
+                float bv = neg_inf;
+                int bi = 0x7fffffff;
+                for (int k = tid; k < count; k += 256)
+                {
+                    const int id = aux[hp_cand + k];
+                    const float v = score(id);
+                    if (v > bv || (v == bv && id < bi))
+                        bv = v, bi = id;
+                }
+                for (int o = 16; o > 0; o >>= 1)
+                {
+                    const float v = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int id = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (v > bv || (v == bv && id < bi))
+                        bv = v, bi = id;
+                }
+                if (lane == 0)
+                    sv[w] = bv, si[w] = bi;
+                __syncthreads();
+                if (w == 0)
+                {
+                    bv = lane < 8 ? sv[lane] : neg_inf;
+                    bi = lane < 8 ? si[lane] : 0x7fffffff;
+                    for (int o = 4; o > 0; o >>= 1)
+                    {
+                        const float v = __shfl_xor_sync(0xffffffffu, bv, o);
+                        const int id = __shfl_xor_sync(0xffffffffu, bi, o);
+                        if (v > bv || (v == bv && id < bi))
+                            bv = v, bi = id;
+                    }
+                    if (lane == 0)
+                        sv[0] = bv, si[0] = bi;
+                }
+                __syncthreads();
+                const float mx = sv[0];
+                const int best_id = si[0];
+                if (best_id == 0x7fffffff || temp <= 0.0f)
+                {
+                    if (tid == 0)
+                        *out = best_id == 0x7fffffff ? 0 : best_id;
+                    return;
+                }
+                const float inv_t = 1.0f / temp;
+                const float thr = min_p > 0.0f ? (mx + logf(min_p)) : neg_inf;
+                float gv = neg_inf;
+                int gi = 0x7fffffff;
+                for (int k = tid; k < count; k += 256)
+                {
+                    const int id = aux[hp_cand + k];
+                    const float v = score(id);
+                    if (v < thr)
+                        continue;
+                    const u64 mix = (ctr * 0xbf58476d1ce4e5b9ULL) ^ ((u64)(u32)id * 0x9e3779b97f4a7c15ULL);
+                    const double u = ((double)philox_u(seed, mix) * 16777216.0 + 0.5) * (1.0 / 16777216.0);
+                    const float g = (v - mx) * inv_t - (float)log(-log(u));
+                    if (g > gv || (g == gv && id < gi))
+                        gv = g, gi = id;
+                }
+                for (int o = 16; o > 0; o >>= 1)
+                {
+                    const float v = __shfl_xor_sync(0xffffffffu, gv, o);
+                    const int id = __shfl_xor_sync(0xffffffffu, gi, o);
+                    if (v > gv || (v == gv && id < gi))
+                        gv = v, gi = id;
+                }
+                if (lane == 0)
+                    sv[w] = gv, si[w] = gi;
+                __syncthreads();
+                if (w == 0)
+                {
+                    gv = lane < 8 ? sv[lane] : neg_inf;
+                    gi = lane < 8 ? si[lane] : 0x7fffffff;
+                    for (int o = 4; o > 0; o >>= 1)
+                    {
+                        const float v = __shfl_xor_sync(0xffffffffu, gv, o);
+                        const int id = __shfl_xor_sync(0xffffffffu, gi, o);
+                        if (v > gv || (v == gv && id < gi))
+                            gv = v, gi = id;
+                    }
+                    if (lane == 0)
+                        *out = gi == 0x7fffffff ? best_id : gi;
+                }
+                return;
+            }
             float prev_v = INFINITY;
             int prev_i = -1;
             for (int r = 0; r < k_lim; ++r)
@@ -6630,18 +6731,7 @@ namespace litor::kernels
                 for (int k = tid; k < count; k += 256)
                 {
                     const int id = aux[hp_cand + k];
-                    float v = logits[id];
-                    if (has_pen)
-                    {
-                        int c = 0;
-                        for (int h = 0; h < hlen; ++h)
-                            c += (hist[h] == id);
-                        if (c > 0)
-                        {
-                            v = v <= 0.0f ? (v * pen_rep) : (v / pen_rep);
-                            v -= (float)c * pen_freq + pen_pres;
-                        }
-                    }
+                    const float v = score(id);
                     if (v > prev_v || (v == prev_v && id <= prev_i))
                         continue;
                     if (v > bv || (v == bv && id < bi))

@@ -39,7 +39,7 @@ namespace
         static const bool use_f16_acc = []
         {
             const char *v = std::getenv("LITOR_INK_GEMM16");
-            return !v || *v != '0';
+            return v && *v == '1';
         }();
         const size_t out_n = (size_t)n_tok * w.n_out;
         if (use_f16_acc && n_tok >= 32 && w.n_out >= 256 && s.mmq_x && out_n * sizeof(u16) <= s.mmq_x_bytes)

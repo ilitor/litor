@@ -23,7 +23,7 @@ namespace
         p.greedy = sp.temperature <= 0.0f;
         p.temperature = sp.temperature;
         p.top_p = sp.top_p;
-        p.top_k = sp.top_k > 0 ? std::min(sp.top_k, 64) : 64;
+        p.top_k = sp.top_k > 0 ? std::min(sp.top_k, 256) : 0;
         p.min_p = sp.min_p;
         p.seed = sp.seed;
         p.counter = (u64)pos;
@@ -496,7 +496,7 @@ namespace
             else if (is_greedy)
 
                 ink_head2_pick(s.head_aux, s.logits, s.pick_dev, stream);
-            else if (m.head_proxy && !p.logit_bias && p.top_k > 0 && p.top_k <= 256)
+            else if (m.head_proxy && !p.logit_bias && p.top_k <= 256)
                 ink_head2_sample(s.head_aux, s.logits, nullptr, 0, p.temperature,
                                  p.top_k, p.top_p, p.min_p, 1.0f, 0.0f, 0.0f, 0,
                                  p.seed, p.counter, s.pick_dev, stream);

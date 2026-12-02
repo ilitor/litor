@@ -589,12 +589,8 @@ namespace
         {
             const int rows = m.output.n_out, chunk = 8192;
 
-            if (m.output.type == 12)
-                m.head_bits = 1, m.head_select = 512;
-            else if (m.output.type == 13)
-                m.head_bits = 1, m.head_select = 4096;
-            else if (m.output.type == 8)
-                m.head_bits = 1, m.head_select = 1024;
+            if (m.output.type == 12 || m.output.type == 13 || m.output.type == 8)
+                m.head_bits = 2, m.head_select = 4096;
             if (const char *v = std::getenv("LITOR_INK_HEAD_BITS"))
                 m.head_bits = std::atoi(v) == 1 ? 1 : 2;
             if (const char *v = std::getenv("LITOR_INK_HEAD_SELECT"))
@@ -745,7 +741,7 @@ namespace
                 static const bool router8_on = []
                 {
                     const char *v = std::getenv("LITOR_INK_ROUTER8");
-                    return !v || *v != '0';
+                    return v && *v == '1';
                 }();
                 if (router8_on && n % 32 == 0 && n <= 4096)
                 {
@@ -779,7 +775,7 @@ namespace
                     static const bool ctrl8 = []
                     {
                         const char *v = std::getenv("LITOR_INK_CTRL8");
-                        return !(v && *v == '0');
+                        return v && *v == '1';
                     }();
 
                     if (ctrl8 && g_mma && hp.rank == 64 && n % 32 == 0)

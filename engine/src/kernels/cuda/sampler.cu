@@ -322,6 +322,124 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
     if (threadIdx.x == 0) out[t] = pick;
 }
 
+__global__ void sampler_full_vocab_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
+                                          const int* __restrict__ history, int history_len, const SamplerParams p,
+                                          int* __restrict__ out) {
+    const int t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const float* l = logits + (size_t) t * n_vocab;
+    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
+    int hlen = 0;
+    if (hrow) {
+        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
+        if (hlen < 0) hlen = 0;
+        hrow += history_len - hlen;
+    }
+    extern __shared__ unsigned int penal_bits[];
+    const int bits_words = (int) ((n_vocab + 31) / 32);
+    const bool use_bits = hrow != nullptr && hlen > 0 && bits_words > 0;
+    if (use_bits) {
+        for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
+        __syncthreads();
+        for (int i = threadIdx.x; i < hlen; i += blockDim.x)
+            if (hrow[i] >= 0 && hrow[i] < n_vocab)
+                atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
+        __syncthreads();
+    }
+    auto hit_count = [&](int v) -> int {
+        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
+        return history_count(hrow, hlen, v);
+    };
+    auto score = [&](int v) -> float {
+        const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
+        return use_bits ? apply_penalties(raw, hit_count(v), p) : raw;
+    };
+    __shared__ float tsum[1024];
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nw = (int) ((blockDim.x + 31) >> 5);
+    float bv = __int_as_float(0xff800000);
+    int best = n_vocab;
+    for (int v = tid; v < n_vocab; v += blockDim.x) {
+        const float s = score(v);
+        if (s > bv) { bv = s; best = v; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+        if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+    }
+    if (lane == 0) { sv[warp] = bv; si[warp] = best; }
+    __syncthreads();
+    if (warp == 0) {
+        float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+        int wi = lane < nw ? si[lane] : n_vocab;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
+            const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { sv[0] = wv; si[0] = wi; }
+    }
+    __syncthreads();
+    const float mx = sv[0];
+    const int best_id = si[0] < n_vocab ? si[0] : 0;
+    const float thr = p.min_p > 0.0f ? (mx + logf(p.min_p)) : __int_as_float(0xff800000);
+    float ls = 0.0f;
+    for (int v = tid; v < n_vocab; v += blockDim.x) {
+        const float s = score(v);
+        if (s >= thr) ls += expf((s - mx) * inv_t);
+    }
+    tsum[tid] = ls;
+    __syncthreads();
+    if (tid == 0) {
+        double total = 0.0;
+        int last_nz = -1;
+        for (int i = 0; i < (int) blockDim.x; ++i) {
+            total += (double) tsum[i];
+            if (tsum[i] > 0.0f) last_nz = i;
+        }
+        if (!(total > 0.0) || last_nz < 0) {
+            out[t] = best_id;
+            si[0] = -1;
+        } else {
+            const double target = (double) philox_uniform(p.seed, p.counter + (uint64_t) t) * total;
+            double acc = 0.0;
+            int win = -1;
+            for (int i = 0; i < (int) blockDim.x; ++i) {
+                if (tsum[i] > 0.0f && acc + (double) tsum[i] >= target) { win = i; break; }
+                acc += (double) tsum[i];
+            }
+            if (win < 0) {
+                si[0] = last_nz;
+                sv[0] = tsum[last_nz] * 2.0f;
+            } else {
+                si[0] = win;
+                sv[0] = (float) (target - acc);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == si[0]) {
+        const float rem = sv[0];
+        float c = 0.0f;
+        int pick = best_id;
+        for (int v = tid; v < n_vocab; v += blockDim.x) {
+            const float s = score(v);
+            if (s < thr) continue;
+            const float wt = expf((s - mx) * inv_t);
+            if (wt > 0.0f) {
+                pick = v;
+                c += wt;
+                if (c >= rem) break;
+            }
+        }
+        out[t] = pick;
+    }
+}
+
 constexpr int kSelMax = 64;
 constexpr unsigned kFullMask = 0xFFFFFFFFu;
 
@@ -1072,6 +1190,9 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+    } else if (p.top_k <= 0 && (p.top_p <= 0.0f || p.top_p >= 1.0f) && !p.gumbel) {
+        sampler_full_vocab_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, n_tokens, history, history_len, p, out);
     } else if (sampled_path() == SampledPath::Old) {
 
         sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(

@@ -84,6 +84,15 @@ namespace
             return err = "BGEN: slot out of range", false;
         if (pen_from && *pen_from < 0)
             *pen_from = 0;
+        if (sp.temperature > 0.0f && sp.seed == 0)
+        {
+            static std::atomic<u64> seq{1};
+            u64 z = (u64)std::chrono::high_resolution_clock::now().time_since_epoch().count() ^
+                    (seq.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            sp.seed = (z ^ (z >> 31)) | 1ULL;
+        }
         return true;
     }
 
