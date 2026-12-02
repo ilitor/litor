@@ -49,7 +49,7 @@ const pref = {
 
 let panelData = null;
 let runtime = null;
-let draft = { model: null, profile: null, ctx: null, parallel: 1 };
+let draft = { model: null, profile: null, ctx: null, parallel: 1, turbo: false };
 let activeView = pref.get("view", "chat");
 let showAllReqs = false;
 let chats = [];
@@ -887,7 +887,8 @@ function runtimeDirty() {
   return draft.model !== runtime.model
     || draft.profile !== runtime.profile
     || Number(draft.ctx) !== Number(runtime.ctx)
-    || Number(draft.parallel || 1) !== Number(runtime.parallel || 1);
+    || Number(draft.parallel || 1) !== Number(runtime.parallel || 1)
+    || Boolean(draft.turbo) !== Boolean(runtime.turbo);
 }
 
 function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, countEl, profEl, ctxEl, parEl) {
@@ -969,6 +970,8 @@ function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, count
 }
 
 function renderAllRuntime() {
+  if ($("qd-turbo")) $("qd-turbo").checked = Boolean(draft.turbo);
+  if ($("p-turbo")) $("p-turbo").checked = Boolean(draft.turbo);
   renderRuntimeWidgets($("qd-models"), $("qd-tiers"), $("qd-ctx"), $("qd-par"), $("qd-apply"), $("qd-models-n"), $("qd-prof-pct"), $("qd-ctx-lbl"), $("qd-par-lbl"));
   renderRuntimeWidgets($("p-models"), $("p-tiers"), $("p-ctx"), $("p-par"), $("p-apply"), $("p-models-n"), $("p-prof-note"), $("p-ctx-lbl"), $("p-par-lbl"));
   $("p-runtime-status").textContent = runtimeDirty() ? "Cambios pendientes" : "Sincronizado";
@@ -996,8 +999,9 @@ function paintTopBar() {
   $("top-model-quant").textContent = q;
   $("top-model-quant").hidden = q === "GGUF";
   const parTag = Number(runtime.parallel || 1) > 1 ? ` · ${runtime.parallel}×` : "";
+  const turboTag = runtime.turbo ? " · Turbo" : "";
   $("top-tier-ctx").textContent = runtime.loaded
-    ? `${pObj ? pObj.label : runtime.profile} · ${fmtCtx(runtime.ctx || 0)}${parTag}`
+    ? `${pObj ? pObj.label : runtime.profile} · ${fmtCtx(runtime.ctx || 0)}${parTag}${turboTag}`
     : "Descargado";
   paintComposerModel();
 }
@@ -1520,7 +1524,7 @@ async function fetchPanel(syncDraft = false) {
     panelData = await r.json();
     runtime = panelData.runtime;
     if (syncDraft || !draft.model) {
-      draft = { model: runtime.model, profile: runtime.profile, ctx: runtime.ctx, parallel: runtime.parallel || 1 };
+      draft = { model: runtime.model, profile: runtime.profile, ctx: runtime.ctx, parallel: runtime.parallel || 1, turbo: Boolean(runtime.turbo) };
     }
     paintTopBar();
     renderAllRuntime();
@@ -1540,7 +1544,7 @@ async function applyRuntime() {
   }
   $("status-dot").dataset.state = "wait";
   try {
-    const payload = { model: draft.model, profile: draft.profile, parallel: Number(draft.parallel || 1) };
+    const payload = { model: draft.model, profile: draft.profile, parallel: Number(draft.parallel || 1), turbo: Boolean(draft.turbo) };
     if (draft.ctx != null && Number(draft.ctx) >= 4096) payload.ctx = Number(draft.ctx);
     const r = await fetch("api/runtime", {
       method: "POST",
@@ -1550,8 +1554,8 @@ async function applyRuntime() {
     const j = await r.json();
     if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
     runtime = j;
-    draft = { model: runtime.model, profile: runtime.profile, ctx: runtime.ctx, parallel: runtime.parallel || 1 };
-    toast(`Motor listo: ${runtime.model} (${runtime.profile} · ${fmtCtx(runtime.ctx)} · ${runtime.parallel || 1}×)`);
+    draft = { model: runtime.model, profile: runtime.profile, ctx: runtime.ctx, parallel: runtime.parallel || 1, turbo: Boolean(runtime.turbo) };
+    toast(`Motor listo: ${runtime.model} (${runtime.profile} · ${fmtCtx(runtime.ctx)} · ${runtime.parallel || 1}×${runtime.turbo ? " · Turbo" : ""})`);
     await fetchPanel(true);
     refreshContextExact(true);
   } catch (e) {
@@ -3389,6 +3393,8 @@ function bindEvents() {
 
   $("qd-apply").onclick = applyRuntime;
   $("p-apply").onclick = applyRuntime;
+  if ($("qd-turbo")) $("qd-turbo").onchange = (e) => { draft.turbo = Boolean(e.target.checked); renderAllRuntime(); };
+  if ($("p-turbo")) $("p-turbo").onchange = (e) => { draft.turbo = Boolean(e.target.checked); renderAllRuntime(); };
   $("qd-unload").onclick = unloadEngine;
   $("p-unload-btn").onclick = unloadEngine;
   $("qd-load").onclick = loadEngine;

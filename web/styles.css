@@ -1436,6 +1436,32 @@ button { cursor: pointer; border: 0; background: none; }
 .rp-label { display: flex; justify-content: space-between; font-size: 11.8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 .rp-apply-wrap { gap: 6px; }
 .rp-hint { font-size: 11.5px; color: var(--muted); }
+.turbo-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.turbo-toggle:hover { border-color: var(--line-strong); }
+.turbo-toggle:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--bg-soft)); }
+.turbo-toggle input[type="checkbox"] { margin-top: 2px; width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; flex-shrink: 0; }
+.turbo-toggle__body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.turbo-toggle__head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.6px; color: var(--ink); }
+.turbo-toggle__sub { font-size: 11.4px; line-height: 1.38; color: var(--muted); }
+.turbo-pill {
+  font-family: var(--mono);
+  font-size: 10.2px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
 
 .model-list { display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; }
 .model-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; max-height: 210px; overflow-y: auto; }

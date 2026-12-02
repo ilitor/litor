@@ -77,6 +77,9 @@ PROFILE_ORDER = ("basico", "mediano", "alto")
 CONTEXT_OPTIONS = (32768, 65536, 131072, 262144)
 PARALLEL_OPTIONS = (1, 2, 4, 8)
 DEFAULT_PARALLEL = 4
+TURBO_INKLING_ARGS = ("--attn-quant", "q4_k", "--expert-min", "0.075")
+TURBO_INKLING_ENV = {"LITOR_INK_COLD_MIN": "0.12", "LITOR_INK_EXP_NVFP4": "1"}
+LOSSLESS_INKLING_ENV = {"LITOR_INK_COLD_MIN": "0.0", "LITOR_INK_EXP_NVFP4": "0"}
 
 
 def normalize_profile(name: str | None) -> str:
@@ -142,6 +145,7 @@ def apply_runtime_args(
     is_lfm2: bool = False,
     parallel: int | None = None,
     is_qwen35: bool = False,
+    turbo: bool = False,
 ) -> list[str]:
     p = PROFILES[normalize_profile(profile)]
     drop_val = {
@@ -166,10 +170,12 @@ def apply_runtime_args(
         i += 1
     args = ["-m", str(model_path), "--ctx", str(int(ctx))]
     if is_qwen35:
-        args += ["--spec", "4", "--kv", "q8", "--prefill", "1024"]
+        args += ["--spec", "5" if turbo else "4", "--kv", "q8", "--prefill", "1024"]
         args += kept
         return args
     if not is_lfm2:
+        if turbo:
+            args += list(TURBO_INKLING_ARGS)
         args += ["--vram-reserve-mib", str(p["vram_reserve_mib"])]
         par = normalize_parallel(parallel, is_lfm2=False)
         if par > 1:
@@ -179,6 +185,43 @@ def apply_runtime_args(
         args += ["--conversation-cache-mib", str(cache), "--conversation-cache-slots", str(p["conv_slots"])]
     args += kept
     return args
+
+
+def apply_runtime_env(
+    base_env: dict[str, str] | None = None,
+    is_lfm2: bool = False,
+    is_qwen35: bool = False,
+    turbo: bool = False,
+) -> dict[str, str]:
+    env = dict(base_env or {})
+    if is_lfm2 or is_qwen35:
+        for k in LOSSLESS_INKLING_ENV:
+            env.pop(k, None)
+        return env
+    env.update(TURBO_INKLING_ENV if turbo else LOSSLESS_INKLING_ENV)
+    return env
+
+
+def detect_turbo_from_args(args: list[str], env: dict[str, str] | None = None, is_qwen35: bool = False) -> bool:
+    if is_qwen35:
+        for i, a in enumerate(args):
+            if a == "--spec" and i + 1 < len(args):
+                try:
+                    return int(args[i + 1]) >= 5
+                except ValueError:
+                    return False
+        return False
+    if "--expert-min" in args or "--attn-quant" in args:
+        return True
+    e = env or {}
+    if str(e.get("LITOR_INK_EXP_NVFP4") or "") == "1":
+        return True
+    try:
+        if float(e.get("LITOR_INK_COLD_MIN") or 0.0) > 0.0:
+            return True
+    except ValueError:
+        pass
+    return False
 
 
 def detect_parallel_from_args(args: list[str]) -> int:

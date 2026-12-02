@@ -422,6 +422,15 @@
           <div class="qd-head"><span>Solicitudes paralelas</span><span class="mono" id="qd-par-lbl">-</span></div>
           <div class="ctx-grid" id="qd-par"></div>
         </div>
+        <div class="qd-section">
+          <label class="turbo-toggle" for="qd-turbo">
+            <input type="checkbox" id="qd-turbo">
+            <span class="turbo-toggle__body">
+              <span class="turbo-toggle__head"><strong>Modo Turbo</strong><span class="turbo-pill">poda leve + Q4</span></span>
+              <span class="turbo-toggle__sub">Acelera Q4/IQ3/Q2 (65-115 tok/s). Apagado = 100% lossless.</span>
+            </span>
+          </label>
+        </div>
         <button class="btn-primary" id="qd-apply" type="button" disabled>Aplicar y recargar motor</button>
         <div class="qd-row">
           <button class="btn-ghost" id="qd-unload" type="button">Liberar VRAM</button>
@@ -563,6 +572,16 @@
               <div class="rp-label"><span>Solicitudes paralelas</span><span class="mono muted" id="p-par-lbl">-</span></div>
               <div class="ctx-grid" id="p-par"></div>
             </div>
+          </div>
+
+          <div class="rp-block">
+            <label class="turbo-toggle" for="p-turbo">
+              <input type="checkbox" id="p-turbo">
+              <span class="turbo-toggle__body">
+                <span class="turbo-toggle__head"><strong>Modo Turbo (poda leve + recuantizacion Q4)</strong><span class="turbo-pill">65-115 tok/s</span></span>
+                <span class="turbo-toggle__sub">Aplica poda minima en capas externas, atencion Q4 y compactacion NVFP4 en Inkling MoE (y spec 5 en Bonsai). Desactivado = 100% lossless.</span>
+              </span>
+            </label>
           </div>
 
           <div class="rp-block rp-apply-wrap">

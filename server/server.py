@@ -5048,8 +5048,10 @@ class Service:
     def runtime_state(self) -> dict:
         from server import runtime_profiles as rp
         cur_args = list(self.engine.spawn[1]) if getattr(self.engine, "spawn", None) else []
+        cur_env = dict(self.engine.spawn[4]) if (getattr(self.engine, "spawn", None) and len(self.engine.spawn) > 4 and isinstance(self.engine.spawn[4], dict)) else {}
         profile, ctx_arg = rp.detect_profile_from_args(cur_args)
         parallel_arg = rp.detect_parallel_from_args(cur_args)
+        turbo = rp.detect_turbo_from_args(cur_args, cur_env, is_qwen35=(self.model_arch == "qwen35"))
         ctx = self.reported_ctx() or ctx_arg
         parallel = int(self.engine.info.get("batch_slots") or parallel_arg or 1)
         found = self.catalog.models() if self.catalog is not None else []
@@ -5076,22 +5078,26 @@ class Service:
             "profile": profile,
             "ctx": ctx,
             "parallel": parallel,
+            "turbo": turbo,
             "profiles": [rp.PROFILES[k] for k in rp.PROFILE_ORDER],
             "contexts": list(rp.CONTEXT_OPTIONS),
             "parallels": list(rp.PARALLEL_OPTIONS),
             "models": models,
         }
 
-    def apply_runtime(self, model=None, profile=None, ctx=None, parallel=None) -> dict:
+    def apply_runtime(self, model=None, profile=None, ctx=None, parallel=None, turbo=None) -> dict:
         from server import runtime_profiles as rp
         self.last_request_at = time.time()
         with self.fifo:
             if any(getattr(self.engine, "slot_busy", ())) or self.jobs.any_running():
                 raise GpuBusy("a request is still running; try again when it has finished", retry_after=2)
             cur_args = list(self.engine.spawn[1]) if getattr(self.engine, "spawn", None) else []
+            cur_env = dict(self.engine.spawn[4]) if (getattr(self.engine, "spawn", None) and len(self.engine.spawn) > 4 and isinstance(self.engine.spawn[4], dict)) else {}
             cur_profile, cur_ctx = rp.detect_profile_from_args(cur_args)
             cur_parallel = rp.detect_parallel_from_args(cur_args)
+            cur_turbo = rp.detect_turbo_from_args(cur_args, cur_env, is_qwen35=(self.model_arch == "qwen35"))
             want_profile = rp.normalize_profile(profile) if profile is not None else cur_profile
+            want_turbo = bool(turbo) if isinstance(turbo, bool) else cur_turbo
             target_name = model if isinstance(model, str) and model.strip() else self.model
             m = self.catalog.get(target_name) if self.catalog is not None else None
             if model is not None and m is None and target_name not in self.model_names():
@@ -5124,13 +5130,14 @@ class Service:
             base_args = self.catalog.base_args if self.catalog is not None else cur_args
             new_args = rp.apply_runtime_args(
                 base_args, str(model_path), want_profile, want_ctx, model_size,
-                is_lfm2=is_lfm2, parallel=want_parallel, is_qwen35=is_qwen35,
+                is_lfm2=is_lfm2, parallel=want_parallel, is_qwen35=is_qwen35, turbo=want_turbo,
             )
+            new_env = rp.apply_runtime_env(cur_env, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo)
             if switching_model:
                 tdir = self.catalog.tokenizer_dir(m)
                 tok, template = pack_tokenizer(tdir), template_of(tdir, arch)
             before = self.engine.spawn
-            self.engine.spawn = (before[0], new_args, *before[2:])
+            self.engine.spawn = (before[0], new_args, before[2], before[3], new_env, *before[5:])
             self.engine.info = {}
             try:
                 self.engine.restart()
@@ -5159,7 +5166,7 @@ class Service:
                     saved = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
                     info_d = saved.get("info") if isinstance(saved.get("info"), dict) else {}
                     info_d["arch"] = arch
-                    saved.update(model=str(model_path), info=info_d, profile=want_profile, ctx=want_ctx, parallel=want_parallel)
+                    saved.update(model=str(model_path), info=info_d, profile=want_profile, ctx=want_ctx, parallel=want_parallel, turbo=want_turbo)
                     p.write_text(json.dumps(saved, indent=2), encoding="utf-8")
                 except (OSError, ValueError):
                     pass
@@ -5169,6 +5176,7 @@ class Service:
                     if cp.is_file():
                         cfg = json.loads(cp.read_text(encoding="utf-8"))
                         cfg["args"] = rp.strip_parallel_args(new_args)
+                        cfg["env"] = rp.apply_runtime_env(cfg.get("env") if isinstance(cfg.get("env"), dict) else {}, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo)
                         if want_parallel > 1:
                             cfg["parallel"] = want_parallel
                         else:
@@ -7902,7 +7910,13 @@ def make_handler(svc: Service):
                     body = json.loads(getattr(self, "control", b"") or b"{}")
                     if not isinstance(body, dict):
                         raise ValueError("expected JSON object")
-                    res = svc.apply_runtime(body.get("model"), body.get("profile"), body.get("ctx"), body.get("parallel"))
+                    res = svc.apply_runtime(
+                        body.get("model"),
+                        body.get("profile"),
+                        body.get("ctx"),
+                        body.get("parallel"),
+                        body.get("turbo"),
+                    )
                     self._json(200, res)
                 except ValueError as e:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})

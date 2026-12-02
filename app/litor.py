@@ -450,7 +450,7 @@ def find_vision_exe() -> Path | None:
     return None
 
 
-def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, profile: str, ctx: int, parallel: int = rp.DEFAULT_PARALLEL):
+def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, profile: str, ctx: int, parallel: int = rp.DEFAULT_PARALLEL, turbo: bool = False):
     exe = find_engine_exe(card)
     if exe is None:
         return None, None, 0
@@ -471,7 +471,7 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
         base_args += ["--embed-swap", str(DATA / "palabras.txt")]
     args = rp.apply_runtime_args(
         base_args, str(model), profile, eff_ctx, model.stat().st_size,
-        is_lfm2=is_lfm2, is_qwen35=is_qwen35,
+        is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=turbo,
     )
     cache = 0 if is_qwen35 else rp.conv_cache_mib(model.stat().st_size, profile)
     tok = DATA / "tokenizer" / f"{model.stem}-{model.stat().st_size}"
@@ -481,6 +481,7 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
     cfg = {
         "exe": str(exe),
         "args": args,
+        "env": rp.apply_runtime_env({}, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=turbo),
         "cwd": str(DATA),
         "tokenizer": str(tok / "tokenizer"),
         "model_name": model.stem if (is_lfm2 or is_qwen35) else "inkling-2-mini",
@@ -648,6 +649,7 @@ def main(argv: list[str]) -> int:
     is_lfm2 = arch_sel in ("lfm2moe", "lfm2")
     is_qwen35 = arch_sel == "qwen35"
     parallel = rp.normalize_parallel(saved.get("parallel", rp.DEFAULT_PARALLEL), is_lfm2=is_lfm2, is_qwen35=is_qwen35)
+    turbo = True if "--turbo" in argv else (False if "--lossless" in argv else bool(saved.get("turbo", False)))
     saved.update(
         model=str(model),
         info=info,
@@ -655,9 +657,10 @@ def main(argv: list[str]) -> int:
         profile=profile,
         ctx=ctx,
         parallel=parallel,
+        turbo=turbo,
     )
     SAVED.write_text(json.dumps(saved, indent=2), encoding="utf-8")
-    cfg, tok, cache = engine_config(card, model, info, mmproj, profile, ctx, parallel)
+    cfg, tok, cache = engine_config(card, model, info, mmproj, profile, ctx, parallel, turbo=turbo)
     if cfg is None:
         print(f"\n  {ERR}Falta el binario litor-engine.exe. Compilá engine/ o usá un release completo.{RST}")
         return 1
