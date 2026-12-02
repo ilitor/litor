@@ -5091,7 +5091,59 @@ class Service:
             "contexts": list(rp.CONTEXT_OPTIONS),
             "parallels": list(rp.PARALLEL_OPTIONS),
             "models": models,
+            "model_dirs": self.model_dirs_state(),
         }
+
+    def model_dirs_data_dir(self) -> Path:
+        if getattr(self, "remember_model_in", None):
+            return Path(self.remember_model_in).resolve().parent
+        return ROOT / "data"
+
+    def model_dirs_state(self) -> dict:
+        if self.catalog is not None:
+            return self.catalog.dir_entries()
+        from server.models import auto_model_dirs, load_custom_model_dirs
+        data_dir = self.model_dirs_data_dir()
+        return {
+            "custom": [{"path": p, "exists": Path(p).is_dir()} for p in load_custom_model_dirs(data_dir)],
+            "auto": [{"source": src, "path": str(p), "exists": p.is_dir()} for src, p in auto_model_dirs()],
+        }
+
+    def update_model_dirs(self, action: str | None = None, path: str | None = None, dirs: list | None = None) -> dict:
+        from server.models import load_custom_model_dirs, save_custom_model_dirs
+        data_dir = self.model_dirs_data_dir()
+        cur = load_custom_model_dirs(data_dir)
+        act = (action or "").strip().lower()
+        if act == "add":
+            raw = (path or "").strip().strip('"').strip("'")
+            if not raw:
+                raise ValueError("path is required")
+            norm = os.path.abspath(os.path.expanduser(os.path.expandvars(raw)))
+            if not Path(norm).is_dir():
+                raise ValueError(f"directory not found: {norm}")
+            cur = save_custom_model_dirs(data_dir, cur + [norm])
+        elif act == "remove":
+            raw = (path or "").strip()
+            if not raw:
+                raise ValueError("path is required")
+            target = os.path.normcase(os.path.abspath(os.path.expanduser(os.path.expandvars(raw))))
+            cur = save_custom_model_dirs(data_dir, [p for p in cur if os.path.normcase(p) != target])
+        elif dirs is not None:
+            if not isinstance(dirs, list):
+                raise ValueError("dirs must be a list")
+            cleaned = []
+            for item in dirs:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                norm = os.path.abspath(os.path.expanduser(os.path.expandvars(item.strip().strip('"').strip("'"))))
+                if not Path(norm).is_dir():
+                    raise ValueError(f"directory not found: {norm}")
+                cleaned.append(norm)
+            cur = save_custom_model_dirs(data_dir, cleaned)
+        if self.catalog is not None:
+            self.catalog.set_custom_dirs(cur)
+        st = self.runtime_state()
+        return {**st["model_dirs"], "models": st["models"]}
 
     def apply_runtime(self, model=None, profile=None, ctx=None, parallel=None, turbo=None) -> dict:
         from server import runtime_profiles as rp
@@ -7632,6 +7684,10 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.runtime_state())
                 return
+            if path == "/api/model-dirs":
+                if self._authorized():
+                    self._json(200, svc.model_dirs_state())
+                return
             if path == "/api/stats":
                 if self._authorized():
                     self._json(200, svc.stats_state())
@@ -7908,10 +7964,23 @@ def make_handler(svc: Service):
             if path == "/config":
                 self._config_post()
                 return
-            if path in ("/unload", "/load", "/api/runtime") and not self._control_body():
+            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs") and not self._control_body():
                 return
 
-            if path in ("/unload", "/load", "/api/runtime") and not self._own_page("the runtime can be changed"):
+            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs") and not self._own_page("the runtime can be changed"):
+                return
+
+            if path == "/api/model-dirs":
+                try:
+                    body = json.loads(getattr(self, "control", b"") or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError("expected JSON object")
+                    res = svc.update_model_dirs(body.get("action"), body.get("path"), body.get("dirs"))
+                    self._json(200, res)
+                except ValueError as e:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                except OSError as e:
+                    self._json(500, {"error": {"type": "server_error", "message": str(e)}})
                 return
 
             if path == "/api/runtime":
@@ -9583,15 +9652,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             cfg.get("model_switching", True) is not False and "-m" in engine.spawn[1]:
         args = engine.spawn[1]
         model_path = Path(args[args.index("-m") + 1])
-        from server.models import hf_hub_dir
-        dirs = [model_path.parent, *map(Path, cfg.get("model_dirs") or []), lmstudio_dir(), hf_hub_dir()]
+        from server.models import auto_model_dirs, load_custom_model_dirs
+        data_dir = Path(a.config).resolve().parent
+        auto_entries = auto_model_dirs([("Litor", ROOT / "models"), ("Active", model_path.parent)])
+        custom_dirs = load_custom_model_dirs(data_dir)
+        cfg_dirs = [Path(d) for d in (cfg.get("model_dirs") or []) if d]
         family = "inkling2" if Path(exe).stem.lower().startswith("litor-engine") else "qwen35"
-        svc.catalog = Catalog(model_path, svc.model, tpath, dirs, Path(a.config).resolve().parent / "models-cache",
-                              args, family)
+        svc.catalog = Catalog(
+            model_path, svc.model, tpath, [model_path.parent, *cfg_dirs],
+            data_dir / "models-cache", args, family,
+            custom_dirs=custom_dirs, auto_entries=auto_entries,
+        )
         svc.switch_on_request = cfg.get("switch_on_request", True) is not False
         svc.remember_model_in = cfg.get("remember_model_in")
         threading.Thread(target=svc.catalog.models, daemon=True).start()
-        print("[litor] other models to switch to: " + ", ".join(str(d) for d in dirs if d), flush=True)
+        print("[litor] other models to switch to: " + ", ".join(str(d) for d in svc.catalog.dirs if d), flush=True)
     svc.api_key = preflight_api_key
     try:
         svc.telemetry_key = api_key_of(os.environ.get("LITOR_TELEMETRY_KEY") or cfg.get("telemetry_read_key", ""))

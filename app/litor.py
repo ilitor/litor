@@ -29,6 +29,7 @@ sys.path[:0] = [str(HOME)]
 
 from server.gguf_reader import GGUFFile
 from server import litor_tokenizer
+from server import models as mdl
 from server import runtime_profiles as rp
 
 EXPERT_TYPES = {6, 7, 8, 12, 13, 16, 17, 18, 19, 20, 22, 39, 40, 42}
@@ -172,15 +173,12 @@ def shell_folder(guid: str, fallback: Path) -> Path:
 
 
 def model_folders():
-    h, env = Path.home(), os.environ.get
+    h = Path.home()
     yield "Litor", MODELS
-    lms = load_json(h / ".lmstudio" / "settings.json", {}).get("downloadsFolder")
-    for p in (lms, h / ".lmstudio" / "models", h / ".cache" / "lm-studio" / "models"):
-        if p:
-            yield "LM Studio", Path(p)
-    hf = env("HF_HUB_CACHE") or (Path(env("HF_HOME")) / "hub" if env("HF_HOME") else h / ".cache" / "huggingface" / "hub")
-    yield "Hugging Face", Path(hf)
-    yield "llama.cpp", Path(env("LLAMA_CACHE") or Path(env("LOCALAPPDATA", str(h))) / "llama.cpp")
+    for src, p in mdl.auto_model_dirs():
+        yield src, p
+    for p in mdl.load_custom_model_dirs(DATA):
+        yield "Personalizada", Path(p)
     yield "Descargas", shell_folder("{374DE290-123F-4565-9164-39C4925E467B}", h / "Downloads")
     yield "Escritorio", shell_folder("Desktop", h / "Desktop")
 
@@ -259,7 +257,8 @@ def classify(path: Path):
 def scan():
     seen, models, projectors = set(), [], []
     for where, root in model_folders():
-        for p in ggufs(root):
+        candidates = [(None, p) for p in ggufs(root)] + [(lbl, p) for lbl, p in mdl.ollama_ggufs(root)]
+        for label, p in candidates:
             key = os.path.normcase(str(p.resolve()))
             if key in seen:
                 continue
@@ -279,7 +278,7 @@ def scan():
                 continue
             if c["kind"] == "embed":
                 continue
-            models.append(dict(c, path=p, name=p.name, where=where, size=sz))
+            models.append(dict(c, path=p, name=label or p.name, where=where, size=sz))
     return models, projectors
 
 
@@ -388,8 +387,8 @@ def find_engine_exe(card: dict) -> Path | None:
     fast = card["cc"] >= 8.6
     arch_dir = "sm86" if fast else "sm61"
     candidates = [
-        HOME / "engine" / arch_dir / "litor-engine.exe",
         HOME / "engine" / "litor-engine.exe",
+        HOME / "engine" / arch_dir / "litor-engine.exe",
         HOME / "build" / arch_dir / "bin" / "litor-engine.exe",
         HOME / "build" / "sm86" / "bin" / "litor-engine.exe",
     ]
@@ -539,6 +538,18 @@ def ensure_tokenizer(model: Path, tok: Path) -> None:
 
 
 def choose_interactive(card: dict, saved: dict, argv: list[str]):
+    extra_dirs: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--models-dir" and i + 1 < len(argv):
+            p = os.path.abspath(os.path.expanduser(os.path.expandvars(argv[i + 1])))
+            if Path(p).is_dir():
+                extra_dirs.append(p)
+            i += 2
+            continue
+        i += 1
+    if extra_dirs:
+        mdl.save_custom_model_dirs(DATA, mdl.load_custom_model_dirs(DATA) + extra_dirs)
     dropped = next((Path(a) for a in argv if a.lower().endswith(".gguf") and Path(a).is_file()), None)
     models, projectors = scan()
     good = sorted((m for m in models if m["ok"]), key=lambda m: (str(m["path"]) != saved.get("model"), m["size"]))
@@ -551,36 +562,56 @@ def choose_interactive(card: dict, saved: dict, argv: list[str]):
     elif "--rapido" in argv and saved.get("model") and Path(saved["model"]).is_file():
         model_path = Path(saved["model"])
         info = classify(model_path) or saved.get("info") or {"arch": "inkling2"}
+    elif "--rapido" in argv and good:
+        model_path = good[0]["path"]
+        info = {k: good[0][k] for k in ("kind", "ok", "iq3", "arch") if k in good[0]}
     else:
-        items = [
-            (f"{m['name']}  [{quant_tag(m['name'])}]", f"{m['size'] / GIB:.1f} GB · {m['where']}")
-            for m in good
-        ]
-        items.append(("Descargar modelo desde Hugging Face", "Ternary-Bonsai-2.5-27B · Inkling-2-Mini (UD-Q2_K_XL / UD-IQ3_XXS / UD-Q4_K_XL)"))
-        init_idx = 0
-        for i, m in enumerate(good):
-            if str(m["path"]) == saved.get("model"):
-                init_idx = i
+        while True:
+            items = [
+                (f"{m['name']}  [{quant_tag(m['name'])}]", f"{m['size'] / GIB:.1f} GB · {m['where']}")
+                for m in good
+            ]
+            items.append(("Agregar carpeta de modelos personalizada", "Escanea cualquier ruta local (Unsloth, LM Studio, Ollama, disco D:, etc.)"))
+            items.append(("Descargar modelo desde Hugging Face", "Ternary-Bonsai-2.5-27B · Inkling-2-Mini (UD-Q2_K_XL / UD-IQ3_XXS / UD-Q4_K_XL)"))
+            init_idx = 0
+            for idx_m, m in enumerate(good):
+                if str(m["path"]) == saved.get("model"):
+                    init_idx = idx_m
+                    break
+            pick = tui_menu(card, "Paso 1/2 · Elegí el modelo a ejecutar", items, initial=init_idx)
+            if pick == len(good):
+                clear_screen()
+                draw_header(card, "Agregar carpeta de modelos personalizada")
+                raw = input(f"  {BOLD}Ruta de carpeta:{RST} ").strip().strip('"')
+                if raw:
+                    cand = os.path.abspath(os.path.expanduser(os.path.expandvars(raw)))
+                    if Path(cand).is_dir():
+                        mdl.save_custom_model_dirs(DATA, mdl.load_custom_model_dirs(DATA) + [cand])
+                        models, projectors = scan()
+                        good = sorted((m for m in models if m["ok"]), key=lambda m: (str(m["path"]) != saved.get("model"), m["size"]))
+                    else:
+                        print(f"\n  {ERR}Carpeta no encontrada: {cand}{RST}")
+                        time.sleep(1.5)
+                continue
+            if pick == len(good) + 1:
+                dl_items = [(n, desc) for n, desc, _ in DOWNLOAD_CATALOG]
+                d_idx = tui_menu(card, "Descargar modelo desde Hugging Face", dl_items, initial=0)
+                fn, _, url = DOWNLOAD_CATALOG[d_idx]
+                dest = MODELS / fn
+                clear_screen()
+                print(f"\n  {ACCENT}{BOLD}Descargando {fn}{RST}\n")
+                if not download_file(url, dest):
+                    raise SystemExit(1)
+                if "inkling" in fn.lower() and not (MODELS / MMPROJ_FILE).is_file():
+                    download_file(MMPROJ_URL, MODELS / MMPROJ_FILE)
+                    if (MODELS / MMPROJ_FILE).is_file():
+                        projectors.append(MODELS / MMPROJ_FILE)
+                model_path = dest
+                info = classify(dest) or {"arch": "inkling2", "ok": True, "kind": "model"}
                 break
-        pick = tui_menu(card, "Paso 1/2 · Elegí el modelo a ejecutar", items, initial=init_idx)
-        if pick == len(good):
-            dl_items = [(n, desc) for n, desc, _ in DOWNLOAD_CATALOG]
-            d_idx = tui_menu(card, "Descargar modelo desde Hugging Face", dl_items, initial=0)
-            fn, _, url = DOWNLOAD_CATALOG[d_idx]
-            dest = MODELS / fn
-            clear_screen()
-            print(f"\n  {ACCENT}{BOLD}Descargando {fn}{RST}\n")
-            if not download_file(url, dest):
-                raise SystemExit(1)
-            if "inkling" in fn.lower() and not (MODELS / MMPROJ_FILE).is_file():
-                download_file(MMPROJ_URL, MODELS / MMPROJ_FILE)
-                if (MODELS / MMPROJ_FILE).is_file():
-                    projectors.append(MODELS / MMPROJ_FILE)
-            model_path = dest
-            info = classify(dest) or {"arch": "inkling2", "ok": True, "kind": "model"}
-        else:
             model_path = good[pick]["path"]
             info = {k: good[pick][k] for k in ("kind", "ok", "iq3", "arch") if k in good[pick]}
+            break
 
     saved_prof = rp.normalize_profile(saved.get("profile"))
     if "--rapido" in argv and saved.get("profile"):

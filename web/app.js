@@ -287,10 +287,10 @@ function renderCodeCard(code, lang) {
   const hlLang = lang || (canPreview ? "html" : "");
   const linesN = code.split("\n").length;
   const previewBtn = canPreview
-    ? '<button type="button" class="code-card__preview" data-preview-html data-tip="Abrir vista previa interactiva"><svg viewBox="0 0 20 20" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M6.5 4.8a.9.9 0 0 1 1.36-.77l8.2 5.2a.9.9 0 0 1 0 1.54l-8.2 5.2a.9.9 0 0 1-1.36-.77V4.8Z"/></svg>Vista previa</button>'
+    ? `<button type="button" class="code-card__preview" data-preview-html data-tip="${esc(t("code.preview_tip"))}"><svg viewBox="0 0 20 20" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M6.5 4.8a.9.9 0 0 1 1.36-.77l8.2 5.2a.9.9 0 0 1 0 1.54l-8.2 5.2a.9.9 0 0 1-1.36-.77V4.8Z"/></svg>${esc(t("code.preview"))}</button>`
     : "";
-  const copyBtn = '<button type="button" data-copy-code aria-label="Copiar código" data-tip="Copiar código"><svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.8"/><path d="M5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5V5"/></svg></button>';
-  return `<div class="code-card"><div class="code-card__head"><span>${esc(hlLang || "código")} · ${linesN} ln</span><div class="code-card__actions">${previewBtn}${copyBtn}</div></div><pre><code>${highlightCode(code, hlLang)}</code></pre></div>`;
+  const copyBtn = `<button type="button" data-copy-code aria-label="${esc(t("code.copy"))}" data-tip="${esc(t("code.copy"))}"><svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.8"/><path d="M5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5V5"/></svg></button>`;
+  return `<div class="code-card"><div class="code-card__head"><span>${esc(hlLang || t("code.label"))} · ${linesN} ln</span><div class="code-card__actions">${previewBtn}${copyBtn}</div></div><pre><code>${highlightCode(code, hlLang)}</code></pre></div>`;
 }
 
 function markdown(text, sources = null) {
@@ -762,7 +762,7 @@ function paintSessionBar() {
 
 function buildTurnDiagnostic(m, idx) {
   const prevUser = idx > 0 && chat.messages[idx - 1]?.role === "user" ? chat.messages[idx - 1] : null;
-  const rtLine = runtime ? `${runtime.model} (${runtime.profile} · ${fmtCtx(runtime.ctx)})` : "desconocido";
+  const rtLine = runtime ? `${runtime.model} (${runtime.profile} · ${fmtCtx(runtime.ctx)})` : t("common.unknown");
   const lines = [
     `session_id: ${chat.id}`,
     `request_id: ${m.reqId || "n/a"}`,
@@ -772,19 +772,19 @@ function buildTurnDiagnostic(m, idx) {
   ];
   if (prevUser) lines.push("", "### Prompt", prevUser.text || "");
   if (m.reasoning) lines.push("", "### Thinking", m.reasoning);
-  if (m.text) lines.push("", "### Respuesta", m.text);
+  if (m.text) lines.push("", `### ${t("panel.ctx.answer")}`, m.text);
   if (m.error) lines.push("", "### Error", m.error);
   return lines.join("\n");
 }
 
 function buildSessionDiagnostic() {
-  const rtLine = runtime ? `${runtime.model} (${runtime.profile} · ${fmtCtx(runtime.ctx)})` : "desconocido";
+  const rtLine = runtime ? `${runtime.model} (${runtime.profile} · ${fmtCtx(runtime.ctx)})` : t("common.unknown");
   const parts = [`# LITOR Session`, `session_id: ${chat.id}`, `runtime: ${rtLine}`, `effort: ${effort}`, ""];
   for (const m of (chat.messages || [])) {
     if (m.role === "user") {
-      parts.push("## Usuario", m.text || "", "");
+      parts.push(`## ${t("common.user")}`, m.text || "", "");
     } else {
-      parts.push(`## Asistente (${m.reqId || "n/a"} · ${m.meta || ""})`);
+      parts.push(`## ${t("common.assistant")} (${m.reqId || "n/a"} · ${m.meta || ""})`);
       if (m.reasoning) parts.push("<think>", m.reasoning, "</think>");
       if (m.text) parts.push(m.text);
       if (m.error) parts.push(`ERROR: ${m.error}`);
@@ -833,7 +833,7 @@ function renderChat() {
       }
       const acts = document.createElement("div");
       acts.className = "msg-user-acts";
-      acts.innerHTML = '<button type="button" class="msg-act-btn" data-rewind aria-label="Editar y rebobinar" data-tip="Editar y rebobinar" data-tip-sub="Vuelve a este mensaje para reenviar">'
+      acts.innerHTML = `<button type="button" class="msg-act-btn" data-rewind aria-label="${esc(t("msg.rewind"))}" data-tip="${esc(t("msg.rewind"))}" data-tip-sub="${esc(t("msg.rewind_sub"))}">`
         + '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4.5 13.5 3.5 16.5l3-1 8.8-8.8a1.5 1.5 0 0 0-2.1-2.1L4.5 13.5Z"/><path d="m11.8 6.2 2.1 2.1"/></svg></button>';
       el.appendChild(acts);
     } else {
@@ -874,7 +874,7 @@ function selectChat(c) {
 }
 
 function removeChat(c) {
-  if (chatJob(c)) { toast("Frená la generación de ese chat antes de borrarlo."); return; }
+  if (chatJob(c)) { toast(t("toast.busy_delete")); return; }
   chats = chats.filter((x) => x !== c);
   store.del(c.id);
   if (c === chat) selectChat(chats[0] || newChatObj());
@@ -882,8 +882,8 @@ function removeChat(c) {
 }
 
 function exportChatMd() {
-  if (!chat || !chat.messages.length) { toast("No hay mensajes para exportar."); return; }
-  const md = chat.messages.map((m) => `## ${m.role === "user" ? "Usuario" : "LITOR"}\n\n${m.text || ""}\n`).join("\n");
+  if (!chat || !chat.messages.length) { toast(t("toast.no_export")); return; }
+  const md = chat.messages.map((m) => `## ${m.role === "user" ? t("common.user") : "LITOR"}\n\n${m.text || ""}\n`).join("\n");
   const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -900,7 +900,7 @@ async function importChatMd(file) {
   chat = c;
   saveChat();
   renderChat();
-  toast("Chat importado.");
+  toast(t("toast.imported"));
 }
 
 function runtimeDirty() {
@@ -992,11 +992,103 @@ function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, count
   if (applyBtn) applyBtn.disabled = !runtimeDirty() || anyBusy();
 }
 
+function renderModelDirs() {
+  const md = (runtime && runtime.model_dirs) || { custom: [], auto: [] };
+  const custom = md.custom || [];
+  const auto = md.auto || [];
+  const cBox = $("p-dirs-custom");
+  if (cBox) {
+    cBox.textContent = "";
+    if (!custom.length) {
+      const p = document.createElement("div");
+      p.className = "muted";
+      p.style.fontSize = "12px";
+      p.textContent = t("dirs.custom_empty");
+      cBox.appendChild(p);
+    } else {
+      for (const item of custom) {
+        const row = document.createElement("div");
+        row.className = "dir-chip";
+        const sp = document.createElement("span");
+        sp.className = "dir-chip__path mono";
+        sp.title = item.path;
+        sp.textContent = item.path;
+        row.appendChild(sp);
+        if (!item.exists) {
+          const miss = document.createElement("span");
+          miss.className = "dir-chip__miss";
+          miss.textContent = t("dirs.missing");
+          row.appendChild(miss);
+        }
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "btn-icon btn-icon--sm";
+        rm.setAttribute("aria-label", t("common.remove"));
+        rm.textContent = "×";
+        rm.onclick = () => mutateModelDirs("remove", item.path);
+        row.appendChild(rm);
+        cBox.appendChild(row);
+      }
+    }
+  }
+  const sum = $("p-dirs-auto-sum");
+  if (sum) sum.textContent = t("dirs.auto_summary", { n: auto.length });
+  const aBox = $("p-dirs-auto");
+  if (aBox) {
+    aBox.textContent = "";
+    for (const item of auto) {
+      const row = document.createElement("div");
+      row.className = "dir-auto-row";
+      const src = document.createElement("span");
+      src.className = "dir-auto-row__src";
+      src.textContent = item.source || "";
+      const p = document.createElement("span");
+      p.className = "dir-auto-row__path";
+      p.title = item.path;
+      p.textContent = item.path;
+      row.append(src, p);
+      aBox.appendChild(row);
+    }
+  }
+}
+
+async function mutateModelDirs(action, path = "") {
+  try {
+    const body = action === "rescan" ? { action: "rescan" } : { action, path };
+    const r = await fetch("api/model-dirs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+    if (runtime) {
+      runtime.model_dirs = { custom: j.custom || [], auto: j.auto || [] };
+      if (Array.isArray(j.models)) runtime.models = j.models;
+    }
+    const validN = (j.models || []).filter((m) => !m.why).length;
+    if (action === "add") {
+      if ($("p-dir-in")) $("p-dir-in").value = "";
+      toast(t("dirs.added", { n: validN }));
+    } else if (action === "remove") {
+      toast(t("dirs.removed"));
+    } else {
+      toast(t("dirs.rescanned", { n: validN }));
+    }
+    paintTopBar();
+    renderAllRuntime();
+    if (hubMode === "local") renderHubLocalList();
+  } catch (e) {
+    toast(t("dirs.err", { msg: e.message }), 5000);
+  }
+}
+
 function renderAllRuntime() {
   if ($("qd-turbo")) $("qd-turbo").checked = Boolean(draft.turbo);
   if ($("p-turbo")) $("p-turbo").checked = Boolean(draft.turbo);
   renderRuntimeWidgets($("qd-models"), $("qd-tiers"), $("qd-ctx"), $("qd-par"), $("qd-apply"), $("qd-models-n"), $("qd-prof-pct"), $("qd-ctx-lbl"), $("qd-par-lbl"));
   renderRuntimeWidgets($("p-models"), $("p-tiers"), $("p-ctx"), $("p-par"), $("p-apply"), $("p-models-n"), $("p-prof-note"), $("p-ctx-lbl"), $("p-par-lbl"));
+  renderModelDirs();
   $("p-runtime-status").textContent = runtimeDirty() ? t("runtime.pending") : t("runtime.synced");
   syncSamplingInputs();
 }
@@ -1085,7 +1177,7 @@ function paintComposerModel() {
   if (!nameEl) return;
   if (!runtime) {
     if (icon) icon.dataset.state = "down";
-    nameEl.textContent = "Sin conexión";
+    nameEl.textContent = t("top.offline");
     if (qEl) qEl.hidden = true;
     return;
   }
@@ -1102,7 +1194,7 @@ function paintComposerModel() {
   const box = $("pop-model-list");
   if (!box) return;
   const validN = list.filter((m) => !m.why).length;
-  if ($("pop-models-n")) $("pop-models-n").textContent = `${validN} modelos`;
+  if ($("pop-models-n")) $("pop-models-n").textContent = t("pop.models_n", { n: validN });
   box.innerHTML = "";
   for (const m of list) {
     const isEmbed = m.kind === "embed" || m.arch === "mistral_contrastive";
@@ -1115,8 +1207,8 @@ function paintComposerModel() {
     const szTxt = m.size < (1 << 30) ? `${Math.round(m.size / 1048576)} MB` : `${fmt(m.size / (1 << 30), 1)} GB`;
     const tagTxt = isEmbed ? `EMBED · ${mq}` : mq;
     const subTxt = m.why ? esc(m.why) : (isEmbed
-      ? `${szTxt} · Embeddings 1024d · ${m.embed_loaded ? "Activo" : "Abrir"}`
-      : `${szTxt}${active ? (runtime.loaded ? " · Activo" : " · Descargado") : ""}`);
+      ? `${szTxt} · Embeddings 1024d · ${m.embed_loaded ? t("common.active") : t("common.open")}`
+      : `${szTxt}${active ? (runtime.loaded ? ` · ${t("common.active")}` : ` · ${t("common.unloaded")}`) : ""}`);
     btn.innerHTML = `<div class="model-pop__top"><span class="model-pop__name" title="${esc(m.file)}">${esc(shortModelName(m.id, m.file))}</span>`
       + `<span class="model-opt__tag${isEmbed ? " model-opt__tag--embed" : ""}">${esc(tagTxt)}</span></div>`
       + `<div class="model-pop__sub">${subTxt}</div>`;
@@ -1128,7 +1220,7 @@ function paintComposerModel() {
           return;
         }
         if (m.id === runtime.model && runtime.loaded) return;
-        if (anyBusy()) { toast("Frená las respuestas activas antes de cambiar de modelo."); return; }
+        if (anyBusy()) { toast(t("toast.busy_switch")); return; }
         draft.model = m.id;
         if ((m.arch || "") !== (runtime.arch || "")) draft.ctx = null;
         renderAllRuntime();
@@ -1168,8 +1260,8 @@ function renderSearchPop() {
       || (p.id === "brave" && searchCfg.has_brave_key)
       || (p.id === "tavily" && searchCfg.has_tavily_key)
       || (p.id === "searxng" && Boolean(searchCfg.searxng_url));
-    const badge = ready ? "Listo" : (p.needs_url ? "URL" : "API key");
-    btn.innerHTML = `<div class="sprov-opt__top"><span>${esc(p.label)}</span><span class="sprov-opt__badge${ready ? " is-ready" : ""}">${badge}</span></div>`
+    const badge = ready ? t("web.ready") : (p.needs_url ? "URL" : "API key");
+    btn.innerHTML = `<div class="sprov-opt__top"><span>${esc(p.label)}</span><span class="sprov-opt__badge${ready ? " is-ready" : ""}">${esc(badge)}</span></div>`
       + `<div class="sprov-opt__desc">${esc(p.desc)}</div>`;
     btn.onclick = async () => {
       searchCfg.provider = p.id;
@@ -1181,8 +1273,8 @@ function renderSearchPop() {
   }
   if ($("ws-fetch")) $("ws-fetch").checked = Boolean(searchCfg.fetch_pages);
   if ($("ws-max")) $("ws-max").value = String(searchCfg.max_results || 5);
-  if ($("ws-brave-st")) $("ws-brave-st").textContent = searchCfg.has_brave_key ? `Guardada (${searchCfg.brave_key_masked})` : "Opcional";
-  if ($("ws-tavily-st")) $("ws-tavily-st").textContent = searchCfg.has_tavily_key ? `Guardada (${searchCfg.tavily_key_masked})` : "Opcional";
+  if ($("ws-brave-st")) $("ws-brave-st").textContent = searchCfg.has_brave_key ? t("web.key_saved", { masked: searchCfg.brave_key_masked }) : t("web.key_optional");
+  if ($("ws-tavily-st")) $("ws-tavily-st").textContent = searchCfg.has_tavily_key ? t("web.key_saved", { masked: searchCfg.tavily_key_masked }) : t("web.key_optional");
   if ($("ws-searx-url") && document.activeElement !== $("ws-searx-url")) $("ws-searx-url").value = searchCfg.searxng_url || "";
 }
 
@@ -1209,15 +1301,15 @@ async function saveSearchConfig(showToast = true) {
     if ($("ws-tavily-key")) $("ws-tavily-key").value = "";
     syncWebSearchUI();
     renderSearchPop();
-    if (showToast) toast(`Buscador guardado (${PROV_SHORT[searchCfg.provider] || searchCfg.provider}).`);
+    if (showToast) toast(t("web.saved_toast", { prov: PROV_SHORT[searchCfg.provider] || searchCfg.provider }));
   } catch (e) {
-    if (showToast) toast("No se pudo guardar buscador: " + e.message);
+    if (showToast) toast(t("web.save_err", { msg: e.message }));
   }
 }
 
 async function testWebSearch() {
   const out = $("search-test-out");
-  if (out) out.textContent = "Probando búsqueda…";
+  if (out) out.textContent = t("web.testing");
   try {
     const r = await fetch("api/search", {
       method: "POST",
@@ -1230,8 +1322,8 @@ async function testWebSearch() {
     const used = (j.used || [j.provider]).join(", ");
     if (out) {
       out.textContent = n
-        ? `OK · ${n} resultados (${used} · ${j.elapsed_ms} ms)`
-        : (j.error || j.note || "0 resultados");
+        ? t("web.test_ok", { n, used, ms: j.elapsed_ms })
+        : (j.error || j.note || t("web.test_zero"));
     }
   } catch (e) {
     if (out) out.textContent = "Error: " + e.message;
@@ -1502,7 +1594,7 @@ function renderPanel() {
 
   const kept = m.requests_kept || reqs.length;
   $("p-req-all").hidden = kept <= 12;
-  $("p-req-all").textContent = showAllReqs ? t("panel.reqs.show_12") : t("panel.reqs.show_all", { n: kept });
+  $("p-req-all").textContent = showAllReqs ? t("panel.reqs.show_12") : t("panel.reqs.show_all_n", { n: kept });
   const tot = m.totals || {};
   const avgDec = tot.decode_ms > 0 ? (tot.output_tokens / (tot.decode_ms / 1000)) : 0;
   $("p-req-totals").textContent = tot.requests
@@ -1531,7 +1623,7 @@ function renderPanel() {
       const reusePct = pTok > 0 && rTok ? ` (${Math.round((rTok / pTok) * 100)}%)` : "";
       return `<tr>`
         + `<td class="mono muted">${esc(ts)}</td>`
-        + `<td>${copyId ? `<button type="button" class="req-id-btn" data-copy-text="${esc(copyId)}" title="Copiar ${esc(copyId)}">${esc(idLbl)}</button>` : "-"}</td>`
+        + `<td>${copyId ? `<button type="button" class="req-id-btn" data-copy-text="${esc(copyId)}" title="${esc(t("msg.copy_id", { id: copyId }))}">${esc(idLbl)}</button>` : "-"}</td>`
         + `<td><span class="req-badge" data-st="${stKey}">${stTxt}</span>${wrapPill}</td>`
         + `<td class="num">${fmt(pTok)}</td>`
         + `<td class="num">${fmt(rTok)}<span class="muted">${reusePct}</span></td>`
@@ -1848,7 +1940,7 @@ async function attachJob(targetChat, m, jobId, initialSnap = null) {
       doneEv = {
         ...lastInfo,
         status: job.stopRequested ? "stopped" : "error",
-        error: job.stopRequested ? null : (/fetch|network/i.test(e.message) ? "Conexión perdida con el servidor LITOR." : e.message),
+        error: job.stopRequested ? null : (/fetch|network/i.test(e.message) ? t("error.conn_lost") : e.message),
       };
     }
   }
@@ -1906,7 +1998,7 @@ async function generate(targetChat = chat) {
     saveChat(c);
     attachJob(c, m, j.job_id);
   } catch (e) {
-    m.error = /fetch|network/i.test(e.message) ? "Conexión perdida con el servidor LITOR." : e.message;
+    m.error = /fetch|network/i.test(e.message) ? t("error.conn_lost") : e.message;
     saveChat(c);
     if (chat === c) renderChat();
     syncComposerBusy();
@@ -1953,7 +2045,7 @@ async function reconcileJobs() {
 function send() {
   const text = $("input").value.trim();
   if (chatJob(chat) || (!text && !attachments.length)) return;
-  if (!runtime) { toast("LITOR no está conectado."); return; }
+  if (!runtime) { toast(t("toast.offline")); return; }
   const target = chat;
   const imgs = attachments.filter((a) => a.kind === "image");
   const files = attachments.filter((a) => a.kind === "text");
@@ -1981,8 +2073,8 @@ function renderAttachments() {
     const d = document.createElement("div");
     d.className = "att-chip" + (a.kind === "image" ? " att-chip--img" : "");
     d.innerHTML = a.kind === "image"
-      ? `<img src="${esc(a.url)}" alt="${esc(a.name)}"><button type="button" aria-label="Quitar">×</button>`
-      : `<span>${esc(a.name)}</span><button type="button" aria-label="Quitar">×</button>`;
+      ? `<img src="${esc(a.url)}" alt="${esc(a.name)}"><button type="button" aria-label="${esc(t("common.remove"))}">×</button>`
+      : `<span>${esc(a.name)}</span><button type="button" aria-label="${esc(t("common.remove"))}">×</button>`;
     d.querySelector("button").onclick = () => { attachments.splice(i, 1); renderAttachments(); };
     row.appendChild(d);
   });
@@ -2000,7 +2092,7 @@ const loadImg = (u) => new Promise((ok, bad) => { const im = new Image(); im.onl
 async function addFiles(files) {
   for (const f of files) {
     if (f.type.startsWith("image/")) {
-      if (!(runtime && runtime.images)) { toast("Este modelo no tiene proyector de visión (mmproj)."); continue; }
+      if (!(runtime && runtime.images)) { toast(t("toast.no_vision")); continue; }
       try {
         let url = await readFileUrl(f);
         const im = await loadImg(url);
@@ -2021,7 +2113,7 @@ async function addFiles(files) {
         attachments.push({ kind: "text", name: f.name, content: content.slice(0, 64000) });
       } catch {}
     } else {
-      toast(`"${f.name}" supera 512 KB.`);
+      toast(t("toast.file_too_big", { name: f.name }));
     }
   }
   renderAttachments();
@@ -2053,8 +2145,8 @@ function saveSampling() {
 function addPairRow(a = "", b = "") {
   const row = document.createElement("div");
   row.className = "pair-row";
-  row.innerHTML = '<input placeholder="palabra"><span class="mono">→</span><input placeholder="reemplazo">'
-    + '<button class="btn-icon btn-icon--sm" type="button" aria-label="Quitar">×</button>';
+  row.innerHTML = `<input placeholder="${esc(t("words.word_ph"))}"><span class="mono">→</span><input placeholder="${esc(t("words.repl_ph"))}">`
+    + `<button class="btn-icon btn-icon--sm" type="button" aria-label="${esc(t("common.remove"))}">×</button>`;
   const [i1, i2] = row.querySelectorAll("input");
   i1.value = a;
   i2.value = b;
@@ -2070,7 +2162,7 @@ async function openWords() {
     $("pairs").innerHTML = "";
     (d.pairs || []).forEach(([a, b]) => addPairRow(a, b));
     if (!(d.pairs || []).length) addPairRow();
-    $("words-rows").textContent = d.rows ? `${d.rows} tokens activos` : "";
+    $("words-rows").textContent = d.rows ? t("toast.swaps_rows", { n: d.rows }) : "";
     $("words-modal").showModal();
   } catch {}
 }
@@ -2181,7 +2273,7 @@ function initHoverTips() {
     if (safeHttpUrl(src.url)) {
       const hint = document.createElement("div");
       hint.className = "hover-tip__hint";
-      hint.textContent = "Click para abrir fuente externa ↗";
+      hint.textContent = t("cite.open_ext");
       tip.appendChild(hint);
     }
     place(el);
@@ -2244,7 +2336,7 @@ function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const fr = new FileReader();
     fr.onload = () => resolve(String(fr.result || ""));
-    fr.onerror = () => reject(new Error("No se pudo leer el archivo"));
+    fr.onerror = () => reject(new Error(t("toast.read_err")));
     fr.readAsDataURL(file);
   });
 }
@@ -2257,7 +2349,7 @@ function renderEmbedList(list, el, cntEl, onRemove) {
     p.className = "muted";
     p.style.margin = "8px 2px";
     p.style.fontSize = "13px";
-    p.textContent = "Vacío · agregá texto, imágenes o frames de video.";
+    p.textContent = t("embed.empty_list");
     el.appendChild(p);
     return;
   }
@@ -2280,7 +2372,7 @@ function renderEmbedList(list, el, cntEl, onRemove) {
     const rm = document.createElement("button");
     rm.type = "button";
     rm.className = "embed-item__rm";
-    rm.setAttribute("aria-label", "Quitar");
+    rm.setAttribute("aria-label", t("common.remove"));
     rm.textContent = "×";
     rm.onclick = () => onRemove(idx);
     row.append(tag, lbl, rm);
@@ -2305,14 +2397,14 @@ function renderEmbedStatus(st) {
   dot.dataset.state = st.loaded ? "ok" : (st.loading ? "wait" : (st.models && st.models.length ? "wait" : "err"));
   const parts = [];
   if (st.loaded) {
-    parts.push(`Cargado · ${st.model}`);
+    parts.push(t("embed.loaded_meta", { model: st.model }));
     if (st.weights_mib) parts.push(`${st.weights_mib} MiB VRAM`);
     parts.push(`${st.dim || 1024}-dim`);
     if (st.temperature) parts.push(`temp ${st.temperature}×`);
   } else if (st.models && st.models.length) {
-    parts.push(`${st.models.length} checkpoint(s) GGUF listo(s) · sin cargar en VRAM`);
+    parts.push(t("embed.ready_meta", { n: st.models.length }));
   } else {
-    parts.push("Sin checkpoint Clipstral en models/ · descargá Q4_0 (701 MB) o Q8_0 (1.32 GB)");
+    parts.push(t("embed.missing_meta"));
   }
   $("emb-meta").textContent = parts.join(" · ");
 
@@ -2323,7 +2415,7 @@ function renderEmbedStatus(st) {
   if (!models.length) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "Sin modelos Clipstral";
+    opt.textContent = t("embed.no_models");
     sel.appendChild(opt);
     sel.disabled = true;
   } else {
@@ -2339,21 +2431,21 @@ function renderEmbedStatus(st) {
   }
 
   $("emb-load-btn").disabled = !models.length || st.loading;
-  $("emb-load-btn").textContent = st.loading ? "Cargando…" : (st.loaded ? "Recargar" : "Cargar VRAM");
+  $("emb-load-btn").textContent = st.loading ? t("common.loading") : (st.loaded ? t("common.reload") : t("embed.load"));
   $("emb-unload-btn").disabled = !st.loaded;
 
   const dl = st.download || {};
   if (!models.length || dl.active) $("emb-dl-card").hidden = false;
   $("emb-dl-prog").hidden = !dl.active;
   if (dl.active) {
-    $("emb-dl-file").textContent = dl.id || "Descargando…";
+    $("emb-dl-file").textContent = dl.id || t("embed.downloading");
     $("emb-dl-pct").textContent = `${dl.pct || 0}% · ${dl.speed_mbs || 0} MB/s`;
     $("emb-dl-bar").style.width = `${Math.min(100, Math.max(0, dl.pct || 0))}%`;
-    $("emb-dl-status").textContent = "Descargando…";
+    $("emb-dl-status").textContent = t("embed.downloading");
     if (!embedDlTimer) embedDlTimer = setInterval(fetchEmbedStatus, 1000);
   } else {
     if (embedDlTimer) { clearInterval(embedDlTimer); embedDlTimer = null; }
-    $("emb-dl-status").textContent = dl.error ? `Error: ${dl.error}` : (models.length ? `${models.length} instalado(s)` : "Listo para descargar");
+    $("emb-dl-status").textContent = dl.error ? `Error: ${dl.error}` : (models.length ? t("embed.installed_n", { n: models.length }) : t("embed.ready_dl"));
   }
 
   const cat = $("emb-catalog");
@@ -2375,7 +2467,7 @@ function renderEmbedStatus(st) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = c.installed ? "btn-ghost btn-sm" : "btn-primary btn-sm";
-    btn.textContent = c.installed ? "Instalado" : "Descargar";
+    btn.textContent = c.installed ? t("common.installed") : t("common.download");
     btn.disabled = c.installed || !!dl.active;
     btn.onclick = () => startEmbedDownload(c.id);
     card.append(head, note, btn);
@@ -2406,18 +2498,18 @@ async function startEmbedDownload(presetId) {
       body: JSON.stringify({ id: presetId }),
     });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || "No se pudo iniciar la descarga");
-    toast(`Descargando ${presetId}…`);
+    if (!r.ok) throw new Error(d.error?.message || t("embed.dl_start_err"));
+    toast(t("embed.dl_toast", { id: presetId }));
     fetchEmbedStatus();
   } catch (e) {
-    toast(e.message || "Error de descarga");
+    toast(e.message || t("toast.dl_err"));
   }
 }
 
 async function loadEmbedModel() {
   const model = $("emb-model-sel").value || null;
   $("emb-load-btn").disabled = true;
-  $("emb-load-btn").textContent = "Cargando…";
+  $("emb-load-btn").textContent = t("common.loading");
   try {
     const r = await fetch("api/embed/load", {
       method: "POST",
@@ -2425,11 +2517,11 @@ async function loadEmbedModel() {
       body: JSON.stringify({ model }),
     });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || "Error al cargar Clipstral");
+    if (!r.ok) throw new Error(d.error?.message || t("embed.load_err"));
     renderEmbedStatus(d);
-    toast(`Clipstral cargado (${d.weights_mib || 0} MiB VRAM).`);
+    toast(t("embed.loaded_toast", { mib: d.weights_mib || 0 }));
   } catch (e) {
-    toast(e.message || "Error al cargar Clipstral");
+    toast(e.message || t("embed.load_err"));
     fetchEmbedStatus();
   }
 }
@@ -2439,7 +2531,7 @@ async function unloadEmbedModel() {
     const r = await fetch("api/embed/unload", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     if (r.ok) {
       renderEmbedStatus(await r.json());
-      toast("Clipstral descargado de VRAM.");
+      toast(t("embed.unloaded_toast"));
     }
   } catch {}
 }
@@ -2464,7 +2556,7 @@ function renderEmbedResults(res) {
       head.appendChild(img);
     }
     const qt = document.createElement("span");
-    qt.textContent = `Consulta ${qi + 1}: ${q.label}`;
+    qt.textContent = t("embed.query_n", { n: qi + 1, label: q.label });
     head.appendChild(qt);
     grp.appendChild(head);
 
@@ -2515,12 +2607,12 @@ function renderEmbedResults(res) {
 
 async function runEmbedScore() {
   if (!embedQueries.length || !embedCands.length) {
-    toast("Agregá al menos 1 consulta y 1 candidato.");
+    toast(t("embed.need_both"));
     return;
   }
   const btn = $("emb-run-btn");
   btn.disabled = true;
-  btn.textContent = "Calculando…";
+  btn.textContent = t("embed.computing");
   try {
     const r = await fetch("api/embed/score", {
       method: "POST",
@@ -2534,26 +2626,29 @@ async function runEmbedScore() {
       }),
     });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || "Error al calcular embeddings");
+    if (!r.ok) throw new Error(d.error?.message || t("embed.compute_err"));
     renderEmbedResults(d);
     fetchEmbedStatus();
   } catch (e) {
-    toast(e.message || "Error en Clipstral");
+    toast(e.message || t("toast.clip_err"));
   } finally {
     btn.disabled = false;
-    btn.textContent = "Calcular similitud";
+    btn.textContent = t("embed.run");
   }
 }
 
 function loadEmbedDemo() {
+  const q1 = t("embed.demo_q1");
+  const q2 = t("embed.demo_q2");
+  const c3 = t("embed.demo_c3");
   embedQueries = [
-    { type: "text", text: "Un perro corriendo por la playa al atardecer", label: "Un perro corriendo por la playa al atardecer" },
-    { type: "text", text: "Optimización de kernels CUDA en tarjetas RTX", label: "Optimización de kernels CUDA en tarjetas RTX" },
+    { type: "text", text: q1, label: q1 },
+    { type: "text", text: q2, label: q2 },
   ];
   embedCands = [
     { type: "text", text: "A golden retriever running on a sunny beach at sunset", label: "A golden retriever running on a sunny beach at sunset" },
     { type: "text", text: "GPU matrix multiplication and Tensor Core memory bandwidth", label: "GPU matrix multiplication and Tensor Core memory bandwidth" },
-    { type: "text", text: "Receta clásica de empanadas salteñas cortadas a cuchillo", label: "Receta clásica de empanadas salteñas cortadas a cuchillo" },
+    { type: "text", text: c3, label: c3 },
   ];
   renderEmbedLists();
 }
@@ -2610,17 +2705,17 @@ function bindEmbedEvents() {
     embedLastResult = null;
     $("emb-copy-json").disabled = true;
     $("emb-timing").textContent = "-";
-    $("emb-results-body").textContent = "Agregá texto, imágenes o frames de video arriba y ejecutá Calcular similitud.";
+    $("emb-results-body").textContent = t("embed.res_hint");
     renderEmbedLists();
   };
   $("emb-copy-json").onclick = () => {
     if (!embedLastResult) return;
-    navigator.clipboard.writeText(JSON.stringify(embedLastResult, null, 2)).then(() => toast("Vectores y matriz JSON copiados."));
+    navigator.clipboard.writeText(JSON.stringify(embedLastResult, null, 2)).then(() => toast(t("toast.embed_json_copied")));
   };
   $("emb-copy-curl").onclick = () => {
     const base = location.origin;
-    const cmd = `curl -s ${base}/v1/embeddings -H "Content-Type: application/json" -d '{"model":"mistral-multimodal-embed-1b","input":["hola mundo",{"type":"image_url","image_url":"data:image/png;base64,..."}]}'`;
-    navigator.clipboard.writeText(cmd).then(() => toast("Ejemplo curl /v1/embeddings copiado."));
+    const cmd = `curl -s ${base}/v1/embeddings -H "Content-Type: application/json" -d '{"model":"mistral-multimodal-embed-1b","input":["hello world",{"type":"image_url","image_url":"data:image/png;base64,..."}]}'`;
+    navigator.clipboard.writeText(cmd).then(() => toast(t("toast.embed_curl_copied")));
   };
   renderEmbedLists();
 }
@@ -2684,16 +2779,16 @@ function fmtMonthYear(iso) {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleDateString("es-AR", { month: "short", year: "numeric" });
+  return d.toLocaleDateString(localeTag(), { month: "short", year: "numeric" });
 }
 
 function updateHubHw() {
   const localN = (runtime && runtime.models ? runtime.models.filter((m) => !m.why).length : 0);
-  if ($("hub-hw-local")) $("hub-hw-local").textContent = `${localN} Local`;
+  if ($("hub-hw-local")) $("hub-hw-local").textContent = t("hub.local_n", { n: localN });
   if (hubHwInfo.vramBytes && $("hub-hw-vram")) $("hub-hw-vram").textContent = `${Math.round(hubHwInfo.vramBytes / (1 << 30))} GiB VRAM`;
   if (hubHwInfo.ramBytes && $("hub-hw-ram")) $("hub-hw-ram").textContent = `${Math.round(hubHwInfo.ramBytes / (1 << 30))} GiB RAM`;
   if (hubDownloads.disk_free_bytes && $("hub-hw-disk")) {
-    $("hub-hw-disk").textContent = `${(hubDownloads.disk_free_bytes / (1 << 30)).toFixed(1)} GB libres`;
+    $("hub-hw-disk").textContent = t("hub.disk_free", { gb: (hubDownloads.disk_free_bytes / (1 << 30)).toFixed(1) });
   }
 }
 
@@ -2716,7 +2811,7 @@ function renderHubDownloads() {
     acts.className = "hub-dl-row__acts mono";
     const st = document.createElement("span");
     if (j.status === "downloading") st.textContent = `${j.pct || 0}% · ${j.speed_mbs || 0} MB/s · ${fmtSizeBytes(j.done)} / ${fmtSizeBytes(j.total)}`;
-    else if (j.status === "done") { st.style.color = "var(--ok)"; st.textContent = "Descargado en models/"; }
+    else if (j.status === "done") { st.style.color = "var(--ok)"; st.textContent = t("hub.dl_done"); }
     else if (j.status === "error") { st.style.color = "var(--err)"; st.textContent = j.error || "Error"; }
     else st.textContent = j.status;
     acts.appendChild(st);
@@ -2724,7 +2819,7 @@ function renderHubDownloads() {
       const cbtn = document.createElement("button");
       cbtn.type = "button";
       cbtn.className = "btn-ghost btn-xs";
-      cbtn.textContent = "Cancelar";
+      cbtn.textContent = t("common.cancel");
       cbtn.onclick = () => cancelHubDownload(j.id);
       acts.appendChild(cbtn);
     }
@@ -2763,7 +2858,7 @@ async function pollHubDownloads(fromTimer = false) {
       fetchEmbedStatus();
       if (hubMode === "discover" && hubSelectedId) loadHubDetail(hubSelectedId);
       else if (hubMode === "local") renderHubLocalList();
-      toast("Descarga completada · modelo listo en LITOR.");
+      toast(t("hub.dl_done_toast"));
     } else if (hubDetail) {
       syncHubActionBar();
     }
@@ -2778,11 +2873,11 @@ async function startHubDownload(repo, fileObj) {
       body: JSON.stringify({ repo, path: fileObj.path, url: fileObj.url, kind: fileObj.kind || "chat" }),
     });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || "No se pudo iniciar la descarga");
-    toast(`Descargando ${fileObj.filename}…`);
+    if (!r.ok) throw new Error(d.error?.message || t("embed.dl_start_err"));
+    toast(t("embed.dl_toast", { id: fileObj.filename }));
     await pollHubDownloads(false);
   } catch (e) {
-    toast(e.message || "Error al descargar");
+    toast(e.message || t("toast.dl_err"));
   }
 }
 
@@ -2794,7 +2889,7 @@ async function cancelHubDownload(jobId) {
       body: JSON.stringify({ id: jobId }),
     });
     await pollHubDownloads(false);
-    toast("Descarga cancelada.");
+    toast(t("hub.dl_cancelled"));
   } catch {}
 }
 
@@ -2803,7 +2898,7 @@ function loadLocalModelFromHub(modelId, isEmbed) {
     openEmbedModel(modelId, true);
     return;
   }
-  if (anyBusy()) { toast("Frená las respuestas activas antes de cambiar de modelo."); return; }
+  if (anyBusy()) { toast(t("toast.busy_switch")); return; }
   draft.model = modelId;
   renderAllRuntime();
   applyRuntime();
@@ -2813,14 +2908,14 @@ function loadLocalModelFromHub(modelId, isEmbed) {
 function renderHubLocalList() {
   const q = ($("hub-search-in").value || "").trim().toLowerCase();
   const list = (runtime && runtime.models ? runtime.models : []).filter((m) => !q || m.id.toLowerCase().includes(q) || m.file.toLowerCase().includes(q));
-  $("hub-list-title").textContent = q ? `En disco: "${q}"` : "Modelos en disco";
+  $("hub-list-title").textContent = q ? t("hub.on_disk_q", { q }) : t("hub.on_disk");
   $("hub-list-count").textContent = String(list.length);
   const box = $("hub-list");
   box.textContent = "";
   if (!list.length) {
     const p = document.createElement("div");
     p.className = "hub-empty muted";
-    p.textContent = "Sin modelos locales coincidentes.";
+    p.textContent = t("hub.no_local");
     box.appendChild(p);
     return;
   }
@@ -2852,8 +2947,9 @@ function renderHubLocalList() {
     const sz = document.createElement("span");
     sz.textContent = fmtSizeBytes(m.size);
     const act = document.createElement("span");
-    act.textContent = (isEmbed ? m.embed_loaded : m.id === runtime.model) ? "Activo" : (m.why ? "Incomp." : "Listo");
-    if (act.textContent === "Activo") act.style.color = "var(--ok)";
+    const isAct = isEmbed ? Boolean(m.embed_loaded) : m.id === runtime.model;
+    act.textContent = isAct ? t("common.active") : (m.why ? t("common.incomp") : t("common.ready"));
+    if (isAct) act.style.color = "var(--ok)";
     st.append(sz, act);
     row.append(avEl, main, st);
     row.onclick = () => { hubSelectedId = m.id; renderHubLocalList(); renderHubLocalDetail(m); };
@@ -2900,7 +2996,7 @@ function renderHubLocalDetail(m) {
   addB(isEmbed ? "Multimodal Embeddings · 1024d" : "LLM Chat", isEmbed ? "hub-badge--sky" : "hub-badge--purple");
   if (m.arch) addB(`Arch: ${m.arch}`);
   addB(quantBadge(m.file));
-  addB(m.why ? "No compatible" : "Compatible LITOR", m.why ? "hub-badge--warn" : "hub-badge--ok");
+  addB(m.why ? t("hub.incompat") : t("hub.compat"), m.why ? "hub-badge--warn" : "hub-badge--ok");
   box.appendChild(badges);
 
   const act = document.createElement("div");
@@ -2916,7 +3012,7 @@ function renderHubLocalDetail(m) {
   btn.type = "button";
   btn.className = "btn-hub-run";
   btn.disabled = Boolean(m.why);
-  btn.textContent = isEmbed ? (m.embed_loaded ? "▶ Abrir Embeddings" : "▶ Cargar Clipstral") : (m.id === runtime.model && runtime.loaded ? "▶ Activo en Chat" : "▶ Cargar modelo");
+  btn.textContent = isEmbed ? (m.embed_loaded ? t("hub.open_embed") : t("hub.load_clipstral")) : (m.id === runtime.model && runtime.loaded ? t("hub.active_chat") : t("hub.load_model"));
   btn.onclick = () => loadLocalModelFromHub(m.id, isEmbed);
   act.append(pathSpan, btn);
   box.appendChild(act);
@@ -2924,22 +3020,22 @@ function renderHubLocalDetail(m) {
   const meta = document.createElement("div");
   meta.className = "hub-meta-strip mono";
   const addM = (txt) => { const s = document.createElement("span"); s.className = "hub-meta-pill"; s.textContent = txt; meta.appendChild(s); };
-  addM(`Tamaño: ${fmtSizeBytes(m.size)}`);
-  if (m.why) addM(`Motivo: ${m.why}`);
+  addM(t("hub.size_lbl", { sz: fmtSizeBytes(m.size) }));
+  if (m.why) addM(t("hub.reason_lbl", { why: m.why }));
   box.appendChild(meta);
 }
 
 function renderHubDiscoverList() {
   const q = ($("hub-search-in").value || "").trim();
-  const presetLbl = $("hub-preset").options[$("hub-preset").selectedIndex]?.textContent || "Modelos";
-  $("hub-list-title").textContent = q ? `Resultados para "${q}"` : presetLbl;
+  const presetLbl = $("hub-preset").options[$("hub-preset").selectedIndex]?.textContent || t("common.models");
+  $("hub-list-title").textContent = q ? t("hub.results_for", { q }) : presetLbl;
   $("hub-list-count").textContent = String(hubResults.length);
   const box = $("hub-list");
   box.textContent = "";
   if (!hubResults.length) {
     const p = document.createElement("div");
     p.className = "hub-empty muted";
-    p.textContent = "Sin resultados GGUF en Hugging Face.";
+    p.textContent = t("hub.no_hf");
     box.appendChild(p);
     return;
   }
@@ -2962,13 +3058,13 @@ function renderHubDiscoverList() {
     if (m.compatible) {
       const d = document.createElement("span");
       d.className = "hub-dot hub-dot--ok";
-      d.setAttribute("data-tip", "Compatible con LITOR");
+      d.setAttribute("data-tip", t("hub.tip_compat"));
       nm.appendChild(d);
     }
     if (m.installed) {
       const d = document.createElement("span");
       d.className = "hub-dot hub-dot--sky";
-      d.setAttribute("data-tip", "Instalado en disco");
+      d.setAttribute("data-tip", t("hub.tip_installed"));
       nm.appendChild(d);
     }
     const au = document.createElement("div");
@@ -3003,7 +3099,7 @@ function syncHubActionBar() {
   const f = (hubDetail.files || [])[Number(sel.value || 0)];
   if (!f) {
     cta.disabled = true;
-    cta.textContent = "Sin GGUF";
+    cta.textContent = t("hub.no_gguf");
     return;
   }
   const job = (hubDownloads.jobs || []).find((j) => j.filename === f.filename && j.status === "downloading");
@@ -3014,17 +3110,17 @@ function syncHubActionBar() {
   if (job) {
     cta.className = "btn-hub-dl";
     cta.disabled = true;
-    cta.textContent = `Descargando ${job.pct || 0}% (${job.speed_mbs || 0} MB/s)`;
+    cta.textContent = t("hub.dl_pct", { pct: job.pct || 0, mb: job.speed_mbs || 0 });
     cta.onclick = null;
   } else if (f.installed && f.local_id && f.role === "model") {
     cta.className = "btn-hub-run";
     cta.disabled = !f.compatible;
-    cta.textContent = f.kind === "embed" ? "▶ Cargar Embeddings" : "▶ Cargar";
+    cta.textContent = f.kind === "embed" ? t("hub.load_embed") : t("hub.load_btn");
     cta.onclick = () => loadLocalModelFromHub(f.local_id, f.kind === "embed");
   } else {
     cta.className = "btn-hub-dl";
     cta.disabled = Boolean(hubDetail.gated);
-    cta.textContent = hubDetail.gated ? "Repo privado / gated" : `↓ Descargar (${fmtSizeBytes(f.size)})`;
+    cta.textContent = hubDetail.gated ? t("hub.gated") : t("hub.dl_size", { sz: fmtSizeBytes(f.size) });
     cta.onclick = () => startHubDownload(hubDetail.id, f);
   }
 }
@@ -3051,15 +3147,15 @@ function renderHubDetail(d) {
   const cp = document.createElement("button");
   cp.type = "button";
   cp.className = "btn-icon btn-icon--sm";
-  cp.setAttribute("data-tip", "Copiar ID del repositorio");
+  cp.setAttribute("data-tip", t("hub.copy_repo_tip"));
   cp.innerHTML = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="7" y="7" width="9" height="10" rx="1.8"/><path d="M5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5V5"/></svg>';
-  cp.onclick = () => navigator.clipboard.writeText(d.id).then(() => toast(`Copiado: ${d.id}`));
+  cp.onclick = () => navigator.clipboard.writeText(d.id).then(() => toast(t("toast.copied_val", { val: d.id })));
   const ext = document.createElement("a");
   ext.className = "btn-icon btn-icon--sm";
   ext.href = safeHttpUrl(d.url) || "https://huggingface.co";
   ext.target = "_blank";
   ext.rel = "noopener noreferrer";
-  ext.setAttribute("data-tip", "Abrir en Hugging Face");
+  ext.setAttribute("data-tip", t("hub.open_hf_tip"));
   ext.innerHTML = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M11 4h5v5M16 4l-7 7M14 11v4a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 4 15V8.5A1.5 1.5 0 0 1 5.5 7H9"/></svg>';
   tr.append(h2, cp, ext);
   const au = document.createElement("div");
@@ -3077,8 +3173,8 @@ function renderHubDetail(d) {
     s.textContent = txt;
     badges.appendChild(s);
   };
-  if (d.compatible) addB(d.kind === "embed" ? "Compatible LITOR · Embeddings" : "Compatible LITOR", "hub-badge--ok");
-  else addB("Arquitectura externa", "hub-badge--warn");
+  if (d.compatible) addB(d.kind === "embed" ? t("hub.compat_embed") : t("hub.compat"), "hub-badge--ok");
+  else addB(t("hub.ext_arch"), "hub-badge--warn");
   if (d.pipeline) addB(d.pipeline.replace(/-/g, " "), "hub-badge--purple");
   if (d.pipeline === "image-text-to-text" || (d.tags || []).includes("vision")) addB("Vision", "hub-badge--sky");
   if (d.arch) addB(`Arch: ${d.arch}`);
@@ -3096,10 +3192,10 @@ function renderHubDetail(d) {
       const opt = document.createElement("option");
       opt.value = String(idx);
       const flags = [];
-      if (f.installed) flags.push("Instalado");
+      if (f.installed) flags.push(t("common.installed"));
       if (f.role === "mmproj") flags.push("mmproj");
       else if (f.role === "split") flags.push("Split");
-      else if (!f.compatible) flags.push("No comp.");
+      else if (!f.compatible) flags.push(t("common.incomp"));
       opt.textContent = `${f.quant} · ${f.filename} (${fmtSizeBytes(f.size)})${flags.length ? " · " + flags.join(", ") : ""}`;
       sel.appendChild(opt);
     });
@@ -3140,7 +3236,7 @@ function renderHubDetail(d) {
     const det = document.createElement("details");
     det.className = "hub-files-det";
     const sum = document.createElement("summary");
-    sum.textContent = `Ver los ${files.length} archivos GGUF del repositorio`;
+    sum.textContent = t("hub.view_files", { n: files.length });
     det.appendChild(sum);
     const tbl = document.createElement("div");
     tbl.className = "hub-files-tbl";
@@ -3160,7 +3256,7 @@ function renderHubDetail(d) {
       const b = document.createElement("button");
       b.type = "button";
       b.className = f.installed ? "btn-ghost btn-xs" : "btn-xs-hf";
-      b.textContent = f.installed ? "Cargar" : "Descargar";
+      b.textContent = f.installed ? t("common.load") : t("common.download");
       b.disabled = Boolean(d.gated) || (f.installed && !f.compatible);
       b.onclick = () => {
         if ($("hub-quant-sel")) { $("hub-quant-sel").value = String(idx); syncHubActionBar(); }
@@ -3181,7 +3277,7 @@ function renderHubDetail(d) {
   } else {
     const p = document.createElement("p");
     p.className = "muted";
-    p.textContent = "Este repositorio no incluye README.md.";
+    p.textContent = t("hub.no_readme");
     rd.appendChild(p);
   }
   box.appendChild(rd);
@@ -3195,12 +3291,12 @@ async function loadHubDetail(repoId) {
   box.textContent = "";
   const loading = document.createElement("div");
   loading.className = "hub-empty muted";
-  loading.textContent = `Cargando ficha de ${repoId}…`;
+  loading.textContent = t("hub.loading_card", { repo: repoId });
   box.appendChild(loading);
   try {
     const r = await fetch(`api/hf/model?repo=${encodeURIComponent(repoId)}`, { cache: "no-store" });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || "Error al consultar Hugging Face");
+    if (!r.ok) throw new Error(d.error?.message || t("hub.hf_err"));
     if (hubSelectedId !== repoId) return;
     renderHubDetail(d);
   } catch (e) {
@@ -3208,7 +3304,7 @@ async function loadHubDetail(repoId) {
     const err = document.createElement("div");
     err.className = "hub-empty";
     err.style.color = "var(--err)";
-    err.textContent = e.message || "Error de conexión con Hugging Face";
+    err.textContent = e.message || t("hub.hf_conn_err");
     box.appendChild(err);
   }
 }
@@ -3221,20 +3317,20 @@ async function fetchHubSearch() {
   const q = ($("hub-search-in").value || "").trim();
   const preset = $("hub-preset").value || "recommended";
   const sort = $("hub-sort").value || "trending";
-  $("hub-list-title").textContent = "Buscando en Hugging Face…";
+  $("hub-list-title").textContent = t("hub.searching");
   try {
     const url = `api/hf/search?q=${encodeURIComponent(q)}&preset=${encodeURIComponent(preset)}&sort=${encodeURIComponent(sort)}&limit=24`;
     const r = await fetch(url, { cache: "no-store" });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || "Error en búsqueda HF");
+    if (!r.ok) throw new Error(d.error?.message || t("hub.search_err"));
     hubResults = d.models || [];
     renderHubDiscoverList();
     if (hubResults.length && (!hubSelectedId || !hubResults.some((m) => m.id === hubSelectedId))) {
       loadHubDetail(hubResults[0].id);
     }
   } catch (e) {
-    $("hub-list-title").textContent = "Error al buscar";
-    toast(e.message || "Error al consultar Hugging Face");
+    $("hub-list-title").textContent = t("hub.search_err");
+    toast(e.message || t("hub.hf_err"));
   }
 }
 
@@ -3276,11 +3372,11 @@ function chatCatalogText(c) {
 async function catalogChats(targets, silent = false) {
   const valid = (targets || []).filter((c) => c && (c.messages || []).length > 0);
   if (!valid.length) {
-    if (!silent) toast("No hay chats con mensajes para catalogar.");
+    if (!silent) toast(t("sem.no_chats"));
     return;
   }
   const btn = $("chat-cat-run");
-  if (!silent && btn) { btn.disabled = true; btn.textContent = "Catalogando…"; }
+  if (!silent && btn) { btn.disabled = true; btn.textContent = t("sem.indexing"); }
   try {
     const r = await fetch("api/embed/catalog_chats", {
       method: "POST",
@@ -3288,7 +3384,7 @@ async function catalogChats(targets, silent = false) {
       body: JSON.stringify({ chats: valid.map((c) => ({ id: c.id, text: chatCatalogText(c) })) }),
     });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || "Clipstral no disponible");
+    if (!r.ok) throw new Error(d.error?.message || t("sem.unavail"));
     const res = d.results || {};
     let tagged = 0;
     for (const c of valid) {
@@ -3300,12 +3396,12 @@ async function catalogChats(targets, silent = false) {
       }
     }
     renderList();
-    if (!silent) toast(`${tagged} chat(s) catalogados con Clipstral (${d.elapsed_ms} ms).`);
+    if (!silent) toast(t("sem.done_toast", { n: tagged, ms: d.elapsed_ms }));
   } catch (e) {
     for (const c of valid) delete c._catPending;
-    if (!silent) toast(e.message || "Error al catalogar chats");
+    if (!silent) toast(e.message || t("toast.cat_err"));
   } finally {
-    if (!silent && btn) { btn.disabled = false; btn.textContent = "Catalogar todos"; }
+    if (!silent && btn) { btn.disabled = false; btn.textContent = t("sem.index_all"); }
   }
 }
 
@@ -3325,11 +3421,11 @@ async function runSemanticChatSearch() {
       body: JSON.stringify({ query: q, chats: valid.map((c) => ({ id: c.id, text: chatCatalogText(c) })) }),
     });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || "Error en búsqueda semántica");
+    if (!r.ok) throw new Error(d.error?.message || t("sem.err"));
     chatSemScores = new Map((d.ranked || []).map((x) => [x.id, x.score]));
     renderList();
   } catch (e) {
-    toast(e.message || "Clipstral no disponible");
+    toast(e.message || t("sem.unavail"));
   }
 }
 
@@ -3362,7 +3458,7 @@ function bindHubAndCatalogEvents() {
     const copyCode = e.target.closest("[data-copy-code]");
     if (copyCode) {
       const txt = copyCode.closest(".code-card")?.querySelector("code")?.textContent || "";
-      if (txt) navigator.clipboard.writeText(txt).then(() => toast("Código copiado."));
+      if (txt) navigator.clipboard.writeText(txt).then(() => toast(t("toast.code_copied")));
     }
   };
 
@@ -3375,7 +3471,7 @@ function bindHubAndCatalogEvents() {
   $("chat-cat-auto").onchange = () => {
     chatCatAuto = $("chat-cat-auto").checked;
     pref.set("chat_catalog", chatCatAuto ? "1" : "0");
-    toast(chatCatAuto ? "Auto-catalogado con Clipstral activado." : "Auto-catalogado desactivado.");
+    toast(chatCatAuto ? t("toast.cat_auto_on") : t("toast.cat_auto_off"));
     if (chatCatAuto) {
       const missing = chats.filter((c) => !c.category && (c.messages || []).length > 0);
       if (missing.length) catalogChats(missing, false);
@@ -3385,10 +3481,10 @@ function bindHubAndCatalogEvents() {
   $("chat-sem-btn").onclick = () => {
     chatSemMode = !chatSemMode;
     $("chat-sem-btn").classList.toggle("is-active", chatSemMode);
-    $("chat-filter").placeholder = chatSemMode ? "Buscar por significado (Enter)…" : "Buscar chats…";
+    $("chat-filter").placeholder = chatSemMode ? t("rail.search_sem_ph") : t("rail.search_ph");
     if (!chatSemMode) { chatSemScores = null; renderList(); }
     else if ($("chat-filter").value.trim()) runSemanticChatSearch();
-    else toast("Modo búsqueda semántica activo · escribí y presioná Enter.");
+    else toast(t("toast.sem_hint"));
   };
   $("chat-filter").onkeydown = (e) => {
     if (e.key === "Enter" && chatSemMode) { e.preventDefault(); runSemanticChatSearch(); }
@@ -3411,14 +3507,14 @@ function bindEvents() {
 
   $("new-chat").onclick = () => selectChat(newChatObj());
   $("session-id-btn").onclick = () => {
-    if (chat && chat.id) navigator.clipboard.writeText(chat.id).then(() => toast(`Session ID copiado: ${chat.id}`));
+    if (chat && chat.id) navigator.clipboard.writeText(chat.id).then(() => toast(t("toast.sid_copied", { id: chat.id })));
   };
   $("copy-session-diag").onclick = () => {
-    if (chat) navigator.clipboard.writeText(buildSessionDiagnostic()).then(() => toast("Sesión y diagnóstico copiados."));
+    if (chat) navigator.clipboard.writeText(buildSessionDiagnostic()).then(() => toast(t("toast.diag_copied")));
   };
   $("p-req-body").onclick = (e) => {
     const b = e.target.closest("[data-copy-text]");
-    if (b) navigator.clipboard.writeText(b.dataset.copyText).then(() => toast(`Copiado: ${b.dataset.copyText}`));
+    if (b) navigator.clipboard.writeText(b.dataset.copyText).then(() => toast(t("toast.copied_val", { val: b.dataset.copyText })));
   };
   $("chat-filter").oninput = renderList;
   $("export-chat-btn").onclick = exportChatMd;
@@ -3429,6 +3525,18 @@ function bindEvents() {
 
   $("qd-apply").onclick = applyRuntime;
   $("p-apply").onclick = applyRuntime;
+  if ($("p-dir-add")) $("p-dir-add").onclick = () => {
+    const p = ($("p-dir-in") ? $("p-dir-in").value : "").trim();
+    if (p) mutateModelDirs("add", p);
+  };
+  if ($("p-dir-in")) $("p-dir-in").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const p = $("p-dir-in").value.trim();
+      if (p) mutateModelDirs("add", p);
+    }
+  };
+  if ($("p-dirs-rescan")) $("p-dirs-rescan").onclick = () => mutateModelDirs("rescan");
   if ($("qd-turbo")) $("qd-turbo").onchange = (e) => { draft.turbo = Boolean(e.target.checked); renderAllRuntime(); };
   if ($("p-turbo")) $("p-turbo").onchange = (e) => { draft.turbo = Boolean(e.target.checked); renderAllRuntime(); };
   $("qd-unload").onclick = unloadEngine;
@@ -3460,7 +3568,7 @@ function bindEvents() {
     webSearchOn = !webSearchOn;
     pref.set("websearch", webSearchOn ? "1" : "0");
     syncWebSearchUI();
-    toast(webSearchOn ? `Web autónoma activada (${PROV_SHORT[searchCfg.provider] || "Auto"} · el modelo decide cuándo buscar).` : "Búsqueda web desactivada.", 2400);
+    toast(webSearchOn ? t("web.toggled_on", { prov: PROV_SHORT[searchCfg.provider] || "Auto" }) : t("web.toggled_off"), 2400);
   };
   $("web-cfg-btn").onclick = () => togglePopover("search-pop");
   $("ws-save-btn").onclick = () => saveSearchConfig(true);
@@ -3475,7 +3583,7 @@ function bindEvents() {
   $("s-topk").oninput = () => { sampling.top_k = Number($("s-topk").value); $("o-topk").textContent = fmtTopK(sampling.top_k); saveSampling(); };
   $("s-max").oninput = () => { sampling.max_tokens = $("s-max").value ? Number($("s-max").value) : null; saveSampling(); };
   $("s-sys").oninput = () => { sampling.system = $("s-sys").value; saveSampling(); refreshContextExact(false); };
-  $("samp-reset").onclick = () => { sampling = {}; saveSampling(); syncSamplingInputs(); refreshContextExact(false); toast("Parámetros restablecidos."); };
+  $("samp-reset").onclick = () => { sampling = {}; saveSampling(); syncSamplingInputs(); refreshContextExact(false); toast(t("toast.samp_reset")); };
 
   document.addEventListener("click", (e) => {
     if (!e.target.closest(".composer-wrap") && !e.target.closest("#session-ctx-btn")) {
@@ -3520,33 +3628,33 @@ function bindEvents() {
     const copyCode = e.target.closest("[data-copy-code]");
     if (copyCode) {
       const txt = copyCode.closest(".code-card").querySelector("code").textContent;
-      navigator.clipboard.writeText(txt).then(() => toast("Código copiado."));
+      navigator.clipboard.writeText(txt).then(() => toast(t("toast.code_copied")));
       return;
     }
     const copyReq = e.target.closest("[data-copy-req]");
     if (copyReq) {
       const idx = Number(copyReq.closest(".msg").dataset.idx);
       const m = chat.messages[idx];
-      if (m && m.reqId) navigator.clipboard.writeText(m.reqId).then(() => toast(`Request ID copiado: ${m.reqId}`));
+      if (m && m.reqId) navigator.clipboard.writeText(m.reqId).then(() => toast(t("toast.req_copied", { id: m.reqId })));
       return;
     }
     const copySid = e.target.closest("[data-copy-sid]");
     if (copySid) {
-      if (chat && chat.id) navigator.clipboard.writeText(chat.id).then(() => toast(`Session ID copiado: ${chat.id}`));
+      if (chat && chat.id) navigator.clipboard.writeText(chat.id).then(() => toast(t("toast.sid_copied", { id: chat.id })));
       return;
     }
     const copyThink = e.target.closest("[data-copy-think]");
     if (copyThink) {
       const idx = Number(copyThink.closest(".msg").dataset.idx);
       const m = chat.messages[idx];
-      if (m && m.reasoning) navigator.clipboard.writeText(m.reasoning).then(() => toast("Thinking copiado."));
+      if (m && m.reasoning) navigator.clipboard.writeText(m.reasoning).then(() => toast(t("toast.think_copied")));
       return;
     }
     const copyDiag = e.target.closest("[data-copy-diag]");
     if (copyDiag) {
       const idx = Number(copyDiag.closest(".msg").dataset.idx);
       const m = chat.messages[idx];
-      if (m) navigator.clipboard.writeText(buildTurnDiagnostic(m, idx)).then(() => toast("Diagnóstico completo copiado."));
+      if (m) navigator.clipboard.writeText(buildTurnDiagnostic(m, idx)).then(() => toast(t("toast.turn_diag_copied")));
       return;
     }
     const copyMsg = e.target.closest("[data-copy-msg]");
@@ -3554,7 +3662,7 @@ function bindEvents() {
       const idx = Number(copyMsg.closest(".msg").dataset.idx);
       const m = chat.messages[idx];
       const txt = (m && (m.text || m.reasoning)) || "";
-      if (txt) navigator.clipboard.writeText(txt).then(() => toast("Respuesta copiada."));
+      if (txt) navigator.clipboard.writeText(txt).then(() => toast(t("toast.reply_copied")));
       return;
     }
     const regen = e.target.closest("[data-regen]");
@@ -3625,7 +3733,7 @@ function bindEvents() {
   };
   $("preview-tab").onclick = () => {
     if (previewState.blobUrl) URL.revokeObjectURL(previewState.blobUrl);
-    const shell = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; frame-src 'self' data: blob:; script-src 'none'"><title>${esc(previewState.name || "Vista previa")}</title><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;overflow:hidden}</style></head><body><iframe sandbox="allow-scripts allow-forms allow-modals" referrerpolicy="no-referrer" srcdoc="${esc(previewState.doc)}"></iframe></body></html>`;
+    const shell = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; frame-src 'self' data: blob:; script-src 'none'"><title>${esc(previewState.name || t("preview.title"))}</title><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;overflow:hidden}</style></head><body><iframe sandbox="allow-scripts allow-forms allow-modals" referrerpolicy="no-referrer" srcdoc="${esc(previewState.doc)}"></iframe></body></html>`;
     previewState.blobUrl = URL.createObjectURL(new Blob([shell], { type: "text/html;charset=utf-8" }));
     window.open(previewState.blobUrl, "_blank", "noopener,noreferrer");
   };
@@ -3667,10 +3775,21 @@ async function boot() {
     window.LitorI18n.onChange(() => {
       syncEffortUI();
       paintTopBar();
+      paintComposerModel();
       renderAllRuntime();
       renderPanel();
       renderList();
       renderChat();
+      renderSearchPop();
+      renderEmbedLists();
+      if (embedState) renderEmbedStatus(embedState);
+      if (embedLastResult) renderEmbedResults(embedLastResult);
+      updateHubHw();
+      renderHubDownloads();
+      if (hubMode === "local") renderHubLocalList();
+      else if (hubResults.length) renderHubDiscoverList();
+      if (hubDetail) renderHubDetail(hubDetail);
+      if ($("chat-filter")) $("chat-filter").placeholder = chatSemMode ? t("rail.search_sem_ph") : t("rail.search_ph");
       if (ctxInfo) paintContextMeter(ctxInfo);
     });
   }

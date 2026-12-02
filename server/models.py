@@ -23,9 +23,184 @@ CLIPSTRAL_TYPES = {0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 
 
 def hf_hub_dir() -> Path | None:
     env = os.environ.get
-    p = env("HF_HUB_CACHE") or (Path(env("HF_HOME")) / "hub" if env("HF_HOME") else Path.home() / ".cache" / "huggingface" / "hub")
+    p = env("HF_HUB_CACHE") or env("HUGGINGFACE_HUB_CACHE") or (Path(env("HF_HOME")) / "hub" if env("HF_HOME") else Path.home() / ".cache" / "huggingface" / "hub")
     p = Path(p)
     return p if p.is_dir() else None
+
+
+def _norm_key(p: Path) -> str:
+    try:
+        return os.path.normcase(str(p.resolve()))
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(p)))
+
+
+def _dedup_dirs(pairs: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
+    out, seen = [], set()
+    for src, p in pairs:
+        if not p:
+            continue
+        k = _norm_key(p)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append((src, p))
+    return out
+
+
+def lmstudio_dirs() -> list[Path]:
+    h = Path.home()
+    out = []
+    try:
+        folder = json.loads((h / ".lmstudio" / "settings.json").read_text(encoding="utf-8")).get("downloadsFolder")
+        if folder:
+            out.append(Path(folder))
+    except (OSError, ValueError, AttributeError):
+        pass
+    out += [h / ".lmstudio" / "models", h / ".cache" / "lm-studio" / "models"]
+    return [p for _, p in _dedup_dirs([("lm", p) for p in out]) if p.is_dir()]
+
+
+def lmstudio_dir() -> Path | None:
+    found = lmstudio_dirs()
+    return found[0] if found else None
+
+
+def unsloth_dirs() -> list[Path]:
+    h = Path.home()
+    cands = [h / ".unsloth" / "models", h / ".unsloth" / "studio", h / ".unsloth" / ".cache"]
+    return [p for _, p in _dedup_dirs([("u", p) for p in cands]) if p.is_dir()]
+
+
+def ollama_dirs() -> list[Path]:
+    h, env = Path.home(), os.environ.get
+    cands = []
+    if env("OLLAMA_MODELS"):
+        cands.append(Path(env("OLLAMA_MODELS")))
+    cands.append(h / ".ollama" / "models")
+    if env("LOCALAPPDATA"):
+        cands.append(Path(env("LOCALAPPDATA")) / "Ollama" / "models")
+    cands.append(Path("/usr/share/ollama/.ollama/models"))
+    return [p for _, p in _dedup_dirs([("o", p) for p in cands]) if p.is_dir()]
+
+
+def auto_model_dirs(extra_roots: list[tuple[str, Path]] | None = None) -> list[tuple[str, Path]]:
+    h, env = Path.home(), os.environ.get
+    pairs: list[tuple[str, Path]] = []
+    for src, p in (extra_roots or ()):
+        if p and Path(p).is_dir():
+            pairs.append((src, Path(p)))
+    for p in lmstudio_dirs():
+        pairs.append(("LM Studio", p))
+    hf = hf_hub_dir()
+    if hf:
+        pairs.append(("Hugging Face / Unsloth", hf))
+    for p in unsloth_dirs():
+        pairs.append(("Unsloth", p))
+    for p in ollama_dirs():
+        pairs.append(("Ollama", p))
+    for p in (
+        Path(env("LLAMA_CACHE")) if env("LLAMA_CACHE") else None,
+        (Path(env("LOCALAPPDATA")) / "llama.cpp") if env("LOCALAPPDATA") else None,
+        h / ".cache" / "llama.cpp",
+    ):
+        if p and p.is_dir():
+            pairs.append(("llama.cpp", p))
+    for src, p in (
+        ("Jan", h / "jan" / "models"),
+        ("GPT4All", (Path(env("LOCALAPPDATA")) / "nomic.ai" / "GPT4All") if env("LOCALAPPDATA") else (h / ".local" / "share" / "nomic.ai" / "GPT4All")),
+        ("Models", h / "Models"),
+        ("Models", h / "models"),
+    ):
+        if p and p.is_dir():
+            pairs.append((src, p))
+    raw_env = (env("LITOR_MODEL_DIRS") or "").strip()
+    if raw_env:
+        for item in raw_env.split(os.pathsep):
+            item = item.strip()
+            if item and Path(item).is_dir():
+                pairs.append(("Env", Path(item)))
+    return _dedup_dirs(pairs)
+
+
+def model_dirs_file(data_dir: Path) -> Path:
+    return Path(data_dir) / "model_dirs.json"
+
+
+def load_custom_model_dirs(data_dir: Path) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for fp, key in ((model_dirs_file(data_dir), "dirs"), (Path(data_dir) / "litor.json", "model_dirs")):
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+            items = raw.get(key) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        except (OSError, ValueError, AttributeError):
+            items = []
+        for it in items or ():
+            if not isinstance(it, str) or not it.strip():
+                continue
+            norm = os.path.abspath(os.path.expanduser(it.strip()))
+            k = os.path.normcase(norm)
+            if k not in seen:
+                seen.add(k)
+                out.append(norm)
+    return out
+
+
+def save_custom_model_dirs(data_dir: Path, dirs: list[str]) -> list[str]:
+    clean: list[str] = []
+    seen: set[str] = set()
+    for it in dirs or ():
+        if not isinstance(it, str) or not it.strip():
+            continue
+        norm = os.path.abspath(os.path.expanduser(it.strip()))
+        k = os.path.normcase(norm)
+        if k not in seen:
+            seen.add(k)
+            clean.append(norm)
+    fp = model_dirs_file(data_dir)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text(json.dumps({"dirs": clean}, indent=2, ensure_ascii=False), encoding="utf-8")
+    return clean
+
+
+def ollama_ggufs(root: Path) -> list[tuple[str, Path]]:
+    base = root / "models" if (root / "models" / "manifests").is_dir() else root
+    manifests, blobs = base / "manifests", base / "blobs"
+    if not manifests.is_dir() or not blobs.is_dir():
+        return []
+    found: list[tuple[str, Path]] = []
+    for r, _, files in os.walk(manifests):
+        for f in files:
+            mp = Path(r) / f
+            try:
+                doc = json.loads(mp.read_text(encoding="utf-8"))
+                layers = doc.get("layers") if isinstance(doc, dict) else None
+            except (OSError, ValueError):
+                continue
+            if not isinstance(layers, list):
+                continue
+            digest = ""
+            for lay in layers:
+                if isinstance(lay, dict) and lay.get("mediaType") == "application/vnd.ollama.image.model":
+                    digest = str(lay.get("digest") or "")
+                    break
+            if not digest.startswith("sha256:"):
+                continue
+            bp = blobs / ("sha256-" + digest.split(":", 1)[1])
+            if not bp.is_file():
+                continue
+            try:
+                with open(bp, "rb") as fh:
+                    if fh.read(4) != b"GGUF":
+                        continue
+            except OSError:
+                continue
+            rel = mp.relative_to(manifests).parts
+            label = "ollama/" + ("/".join(rel[-2:]) if len(rel) >= 2 else f)
+            found.append((label, bp))
+    return found
+
 
 def inkling_args(iq3: bool) -> list[str]:
     del iq3
@@ -43,15 +218,6 @@ class Model:
     embd: int = 0
     why: str = ""
     iq3: bool = False
-
-def lmstudio_dir() -> Path | None:
-    home = Path.home() / ".lmstudio"
-    try:
-        folder = json.loads((home / "settings.json").read_text(encoding="utf-8")).get("downloadsFolder")
-    except (OSError, ValueError, AttributeError):
-        folder = None
-    path = Path(folder) if folder else home / "models"
-    return path if path.is_dir() else None
 
 def read(path: Path, family: str = "qwen35") -> Model:
     from server.gguf_reader import GGUFFile
@@ -92,11 +258,11 @@ def read(path: Path, family: str = "qwen35") -> Model:
             })
             embd_t = next((t for t in g.tensors if t.name == "token_embd.weight"), None)
             if (md.get("qwen35.attention.key_length"), md.get("qwen35.ssm.state_size"), md.get("qwen35.ssm.conv_kernel")) != (256, 128, 4):
-                m.why = "geometría qwen35 no soportada por litor-engine (requiere head 256, state 128, conv 4)"
+                m.why = "qwen35 geometry not supported by litor-engine (requires head 256, state 128, conv 4)"
             elif bad_m:
-                m.why = f"matrices en {', '.join(bad_m)}: litor-engine qwen35 ejecuta Q2_0 y Q4_0"
+                m.why = f"matrices in {', '.join(bad_m)}: litor-engine qwen35 runs Q2_0 and Q4_0"
             elif embd_t is not None and embd_t.type_id not in QWEN35_EMBD:
-                m.why = f"tabla de embeddings {embd_t.type_name} no soportada en qwen35"
+                m.why = f"embedding table {embd_t.type_name} not supported in qwen35"
             return m
         if m.arch in ("lfm2moe", "lfm2"):
             bad_m = sorted({t.type_name for t in g.tensors if len(t.shape) == 2 and t.type_id not in LFM2_MATS})
@@ -133,7 +299,8 @@ def read(path: Path, family: str = "qwen35") -> Model:
 class Catalog:
 
     def __init__(self, default_path, default_name: str, default_tokenizer, dirs, cache_root, base_args: list[str],
-                 family: str = "qwen35"):
+                 family: str = "qwen35", custom_dirs: list[str] | None = None,
+                 auto_entries: list[tuple[str, Path]] | None = None):
         self.default_path = Path(os.path.abspath(str(default_path)))
         try:
             self.default_real = os.path.normcase(str(self.default_path.resolve()))
@@ -141,12 +308,38 @@ class Catalog:
             self.default_real = os.path.normcase(str(self.default_path))
         self.default_name = default_name
         self.default_tokenizer = Path(default_tokenizer)
-        self.dirs = [Path(d) for d in dirs if d]
+        self.auto_entries: list[tuple[str, Path]] = list(auto_entries or [])
+        self.base_dirs = [Path(d) for d in dirs if d]
+        self.custom_dirs = [Path(os.path.abspath(os.path.expanduser(str(d)))) for d in (custom_dirs or ()) if d]
+        self.dirs = self._merged_dirs()
         self.cache_root = Path(cache_root)
         self.base_args = list(base_args)
         self.family = family
         self._seen: dict[Path, tuple[float, int, Model]] = {}
         self._lock = threading.Lock()
+
+    def _merged_dirs(self) -> list[Path]:
+        pairs = [("base", p) for p in self.base_dirs]
+        pairs += [(src, p) for src, p in self.auto_entries]
+        pairs += [("custom", p) for p in self.custom_dirs]
+        return [p for _, p in _dedup_dirs(pairs)]
+
+    def set_custom_dirs(self, custom_dirs: list[str]) -> None:
+        with self._lock:
+            self.custom_dirs = [Path(os.path.abspath(os.path.expanduser(str(d)))) for d in (custom_dirs or ()) if d]
+            self.dirs = self._merged_dirs()
+
+    def dir_entries(self) -> dict:
+        with self._lock:
+            custom = [{"path": str(p), "exists": p.is_dir()} for p in self.custom_dirs]
+            custom_keys = {_norm_key(p) for p in self.custom_dirs}
+            auto_pairs = list(self.auto_entries) or [("Auto", p) for p in self.base_dirs]
+            auto = [
+                {"source": src, "path": str(p), "exists": p.is_dir()}
+                for src, p in _dedup_dirs(auto_pairs)
+                if _norm_key(p) not in custom_keys
+            ]
+        return {"custom": custom, "auto": auto}
 
     def _is_default(self, p: Path) -> bool:
         try:
@@ -156,20 +349,26 @@ class Catalog:
 
     def models(self) -> list[Model]:
         by_real: dict[str, Path] = {self.default_real: self.default_path}
-        for d in self.dirs:
+        aliases: dict[str, str] = {}
+        with self._lock:
+            scan_dirs = list(self.dirs)
+        for d in scan_dirs:
             if not d.is_dir():
                 continue
+            for label, bp in ollama_ggufs(d):
+                key = _norm_key(bp)
+                if key not in by_real:
+                    by_real[key] = bp
+                    aliases[key] = label
             for root, subdirs, files in os.walk(d):
                 if len(Path(root).relative_to(d).parts) >= DEPTH:
                     subdirs[:] = []
+                subdirs[:] = [x for x in subdirs if x not in (".git", "node_modules", ".internal")]
                 for f in files:
                     if not f.lower().endswith(".gguf") or f.lower().startswith("mmproj"):
                         continue
                     p = Path(root) / f
-                    try:
-                        key = os.path.normcase(str(p.resolve()))
-                    except OSError:
-                        key = os.path.normcase(str(p))
+                    key = _norm_key(p)
                     if key not in by_real or (not by_real[key].name.lower().endswith(".gguf") and f.lower().endswith(".gguf")):
                         by_real[key] = p
         paths = set(by_real.values())
@@ -184,10 +383,10 @@ class Catalog:
                 if seen is None or seen[:2] != (st.st_mtime, st.st_size):
                     seen = self._seen[p] = (st.st_mtime, st.st_size, read(p, self.family))
                 out.append(seen[2])
-        stems = [m.path.stem for m in out]
-        for m in out:
+        stems = [aliases.get(_norm_key(m.path), m.path.stem) for m in out]
+        for m, nm in zip(out, stems):
             m.id = (self.default_name if self._is_default(m.path) else
-                    m.path.stem if stems.count(m.path.stem) == 1 else f"{m.path.parent.name}/{m.path.stem}")
+                    nm if stems.count(nm) == 1 else f"{m.path.parent.name}/{nm}")
         return out
 
     def get(self, name) -> Model | None:

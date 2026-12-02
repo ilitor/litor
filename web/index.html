@@ -577,6 +577,22 @@
             <div class="model-cards" id="p-models"></div>
           </div>
 
+          <div class="rp-block dirs-box">
+            <div class="rp-label">
+              <span data-i18n="dirs.title">Carpetas de modelos</span>
+              <button class="btn-ghost btn-xs" id="p-dirs-rescan" type="button" data-i18n="dirs.rescan">Reescanear</button>
+            </div>
+            <div class="dirs-add">
+              <input class="field-in mono" id="p-dir-in" type="text" placeholder="Agregar ruta personalizada (ej: D:\Modelos)..." data-i18n-ph="dirs.ph" autocomplete="off">
+              <button class="btn-ghost btn-sm" id="p-dir-add" type="button" data-i18n="dirs.add">Agregar</button>
+            </div>
+            <div class="dirs-list" id="p-dirs-custom"></div>
+            <details class="dirs-auto" id="p-dirs-auto-wrap">
+              <summary class="muted" id="p-dirs-auto-sum"></summary>
+              <div class="dirs-auto-list mono" id="p-dirs-auto"></div>
+            </details>
+          </div>
+
           <div class="rp-block">
             <div class="rp-label"><span data-i18n="panel.cfg.profile">Porcentaje del sistema</span><span class="mono muted" id="p-prof-note">-</span></div>
             <div class="tier-cards" id="p-tiers"></div>
@@ -629,7 +645,7 @@
             <h3 data-i18n="panel.reqs.title">Solicitudes recientes</h3>
             <p class="req-totals mono muted" id="p-req-totals" data-i18n="panel.reqs.none">Sin solicitudes completadas todavía</p>
           </div>
-          <button class="btn-ghost" id="p-req-all" type="button" hidden>Mostrar todas</button>
+          <button class="btn-ghost" id="p-req-all" type="button" hidden data-i18n="panel.reqs.show_all">Mostrar todas</button>
         </div>
         <div class="table-wrap">
           <table class="req-table">
@@ -678,7 +694,7 @@
           <div class="hub-search">
             <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.3 3.3"/></svg>
             <input id="hub-search-in" type="search" placeholder="Buscar en Hugging Face (ej: inkling, lfm2, mistral, qwen)..." data-i18n-ph="hub.search_ph" autocomplete="off">
-            <button class="hub-search__clear" id="hub-search-clear" type="button" aria-label="Limpiar búsqueda" hidden>×</button>
+            <button class="hub-search__clear" id="hub-search-clear" type="button" aria-label="Limpiar búsqueda" data-i18n-aria="hub.clear_aria" hidden>×</button>
           </div>
           <select class="field-in hub-sel" id="hub-preset" aria-label="Filtro">
             <option value="recommended" selected data-i18n="hub.preset.rec">Recomendados LITOR</option>
@@ -727,8 +743,8 @@
           <p class="muted embed-hero__sub" id="emb-meta" data-i18n="embed.meta">Motor CUDA nativo (mistral_contrastive) · OpenAI /v1/embeddings</p>
         </div>
         <div class="embed-hero__ctrl">
-          <select class="field-in mono embed-select" id="emb-model-sel" aria-label="Modelo Clipstral"></select>
-          <select class="field-in mono embed-size" id="emb-img-size" aria-label="Resolución de imagen">
+          <select class="field-in mono embed-select" id="emb-model-sel" aria-label="Modelo Clipstral" data-i18n-aria="embed.model_aria"></select>
+          <select class="field-in mono embed-size" id="emb-img-size" aria-label="Resolución de imagen" data-i18n-aria="embed.img_size_aria">
             <option value="224">224 px</option>
             <option value="336">336 px</option>
             <option value="448" selected>448 px</option>

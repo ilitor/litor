@@ -17,14 +17,14 @@ Measured performance and quality data for `litor-engine` (CUDA/C++20 engine deri
 
 ## Model Summary (RTX 3060 12 GB)
 
-| Model | Architecture | File / Quant | Size | Max Context | Decode (Lossless / Turbo v2) | Prefill 2K (Lossless / Turbo v2) | Notes |
-|---|---|---|---|---|---|---|---|
-| **Ternary-Bonsai-2.5-27B** | `qwen35` | `Q2_0-mtp` (ternary) | ~7.9 GB | 32K (`1x`), 16K (`2x`), 8K (`4x`) | **72 - 135 tok/s** solo / **95.5 agg** (`2x`) | **1,400+ tok/s** | 100% lossless; IMMA INT8 `T128B2`, XOR-swizzled FlashAttention, GDN Tensor Core scan, KV Q8, parallel `1..8` |
-| **Inkling-2-Mini** | `inkling2_loop` | `UD-Q2_K_XL` | ~9.1 GB | 256K (KV INT8) | **91.1** / **114.8 - 115.5 tok/s** | **1,388 / 1,475 tok/s** | `3,072/3,072` experts in VRAM, MMQ INT8, Single Mega-Graph |
-| **Inkling-2-Mini** | `inkling2_loop` | `UD-IQ3_XXS` | ~10.9 - 11.7 GB | 256K (KV INT8) | **74.6** / **98.5 tok/s** | **917 / 1,054 tok/s** | `2,819 - 2,929/3,072` VRAM experts on 12 GB, best quality/GB on 12 GB |
-| **Inkling-2-Mini** | `inkling2_loop` | `UD-Q4_K_XL` (12 GB hybrid) | ~17.6 GB | 256K (elastic KV) | **37.1** / **79.7 tok/s** | **403 / 584 tok/s** | `1,970` (Lossless) / `2,202` (Turbo v2) VRAM experts on 12 GB, zero slowdown from 32K to 262K |
-| **LFM2 / LFM2-MoE** | `lfm2` / `lfm2moe` | `Q8_0` / `Q4_K` / `Q5_K` | Variable | 128K | Pending | Pending | Native CUDA runtime |
-| **Mistral-Multimodal-Embed-1B** | `mistral_contrastive` | Native GGUF | ~1B params | - | 1024-d embeddings | - | Text, image, and video via `/v1/embeddings` |
+| Model | Architecture | File / Quant | File Size | Est. System RAM (DDR4) | Max Context | Decode (Lossless / Turbo v2) | Prefill 2K (Lossless / Turbo v2) | Notes |
+|---|---|---|---|---|---|---|---|---|
+| **Ternary-Bonsai-2.5-27B** | `qwen35` | `Q2_0-mtp` (ternary) | ~7.9 GB | ~9 - 11 GB | 32K (`1x`), 16K (`2x`), 8K (`4x`) | **72 - 135 tok/s** solo / **95.5 agg** (`2x`) | **1,400+ tok/s** | 100% lossless; IMMA INT8 `T128B2`, XOR-swizzled FlashAttention, GDN Tensor Core scan, KV Q8, parallel `1..8` |
+| **Inkling-2-Mini** | `inkling2_loop` | `UD-Q2_K_XL` | ~9.1 GB | ~10 - 12 GB (+2-4 GB optional chat cache) | 256K (KV INT8) | **91.1** / **114.8 - 115.5 tok/s** | **1,388 / 1,475 tok/s** | `3,072/3,072` experts in VRAM, MMQ INT8, Single Mega-Graph |
+| **Inkling-2-Mini** | `inkling2_loop` | `UD-IQ3_XXS` | ~10.9 - 11.7 GB | ~13 - 15 GB | 256K (KV INT8) | **74.6** / **98.5 tok/s** | **917 / 1,054 tok/s** | `2,819 - 2,929/3,072` VRAM experts on 12 GB, best quality/GB on 12 GB |
+| **Inkling-2-Mini** | `inkling2_loop` | `UD-Q4_K_XL` (12 GB hybrid) | ~17.6 GB | ~19 - 22 GB | 256K (elastic KV) | **37.1** / **79.7 tok/s** | **403 / 584 tok/s** | `1,970` (Lossless) / `2,202` (Turbo v2) VRAM experts on 12 GB, zero slowdown from 32K to 262K |
+| **LFM2 / LFM2-MoE** | `lfm2` / `lfm2moe` | `Q8_0` / `Q4_K` / `Q5_K` | Variable | File size + ~2 GB | 128K | Pending | Pending | Native CUDA runtime |
+| **Mistral-Multimodal-Embed-1B** | `mistral_contrastive` | Native GGUF | ~0.7 - 1.3 GB | ~1.5 - 2.5 GB | - | 1024-d embeddings | - | Text, image, and video via `/v1/embeddings` |
 
 ## Ternary-Bonsai (`qwen35`) Parallel Serving
 
@@ -76,7 +76,7 @@ Measured on **RTX 3060 12 GB** directly against `--experts ref` (FP32 reference 
 
 ## Engine Comparison on Inkling-2-Mini (RTX 3060 12 GB)
 
-Measured on the same **RTX 3060 12 GB** (PCIe 3.0 x16, Ryzen 5 4500, 64 GB RAM).
+Measured on the same **RTX 3060 12 GB** (PCIe 3.0 x16, DDR4 system memory).
 
 > **Quantization parity note:** the Maya v1.1.75 comparison uses the exact **same `UD-Q4_K_XL.gguf` file** (~17.6 GB, hybrid VRAM+RAM on 12 GB) on both engines, showing both LITOR **100% Lossless** (default) and **Turbo Mode v2** (opt-in). `UD-Q2_K_XL` (~9.1 GB, 100% resident in 12 GB VRAM) is included as reference.
 
@@ -181,7 +181,8 @@ Evaluated with `--kld-eval` against `SQ-20` reference logits over 2,728 position
 
 ## Test Environment & Notes
 
-- **Reference hardware:**
-  - NVIDIA GeForce RTX 3060 12 GB (Ampere `sm_86`, PCIe 3.0 x16), Ryzen 5 4500, 64 GB RAM, Windows, CUDA 12.9, MSVC 2022.
-  - NVIDIA GeForce GTX 1070 8 GB (Pascal `sm_61`), Windows, CUDA 12.9, MSVC 2022.
+- **Reference hardware & estimated RAM requirements:**
+  - NVIDIA GeForce RTX 3060 12 GB (Ampere `sm_86`, PCIe 3.0 x16, DDR4 system memory), Windows, CUDA 12.9, MSVC 2022.
+  - NVIDIA GeForce GTX 1070 8 GB (Pascal `sm_61`, DDR4 system memory), Windows, CUDA 12.9, MSVC 2022.
+  - **Estimated system RAM per model**: 16 GB system RAM is sufficient for `Ternary-Bonsai-2.5-27B` (~9 - 11 GB), `Inkling-2-Mini-UD-Q2_K_XL` (~10 - 12 GB), and `UD-IQ3_XXS` (~13 - 15 GB); 32 GB system RAM is recommended for hybrid `UD-Q4_K_XL` on 12 GB GPUs (~19 - 22 GB resident/mapped footprint plus optional 4 GB parked chat cache).
 - **Updates:** tables for **LFM2 / LFM2-MoE** and additional **Ternary-Bonsai (`qwen35`)** variants will expand with upcoming releases.

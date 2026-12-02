@@ -34,9 +34,9 @@ Summary measured on **RTX 3060 12 GB** and **GTX 1070 8 GB**. Full context scali
 |---|---|---|---|---|---|
 | **LITOR (`qwen35` solo)** - RTX 3060 12 GB | `Ternary-Bonsai-2.5-27B-Q2_0-mtp` (`--spec 4`) | **130+ tok/s** greedy / **72 - 99** chat | **1,400+ tok/s** | 32K (12 GB) / 64K (16 GB+) | [Model Summary](BENCHMARKS.md#model-summary-rtx-3060-12-gb) |
 | **LITOR (`qwen35` parallel)** - RTX 3060 12 GB | `Ternary-Bonsai-2.5-27B-Q2_0-mtp` (`--batch 2` / `4`) | **95.5 agg** (`2x16K`) / **92.0 agg** (`4x8K`) | **1,400+ tok/s** | 16K/slot (`2x`) / 8K/slot (`4x`) | [Bonsai Parallel](BENCHMARKS.md#ternary-bonsai-qwen35-parallel-serving) |
-| **LITOR (`inkling2_loop` Turbo v2)** - RTX 3060 12 GB | `Inkling-2-Mini-UD-Q4_K_XL` (Lossless / Turbo v2) | **37.1** / **79.7 tok/s** (**2.15x**) | **403 / 584 tok/s** | 32K - 262K | [Turbo Mode v2](BENCHMARKS.md#turbo-mode-v2-opt-in-vs-100-lossless) |
-| **LITOR (`inkling2_loop` Turbo v2)** - RTX 3060 12 GB | `Inkling-2-Mini-UD-IQ3_XXS` (Lossless / Turbo v2) | **74.6** / **98.5 tok/s** | **917 / 1,054 tok/s** | 256K (KV INT8) | [Turbo Mode v2](BENCHMARKS.md#turbo-mode-v2-opt-in-vs-100-lossless) |
-| **LITOR (`inkling2_loop` Turbo v2)** - RTX 3060 12 GB | `Inkling-2-Mini-UD-Q2_K_XL` (Lossless / Turbo v2) | **91.1** / **114.8 - 115.5 tok/s** | **1,388 / 1,475 tok/s** | 256K (KV INT8) | [Turbo Mode v2](BENCHMARKS.md#turbo-mode-v2-opt-in-vs-100-lossless) |
+| **LITOR (`inkling2_loop` Turbo v2)** - RTX 3060 12 GB | `Inkling-2-Mini-UD-Q4_K_XL` (Lossless / Turbo v2) | **37.1** / **79.7 tok/s** (**2.15x**) | **403 / 584 tok/s** | 32K - 262K | [Turbo Mode v2](BENCHMARKS.md#turbo-mode-v2-opt-in-vs-turbo-v1-vs-100-lossless) |
+| **LITOR (`inkling2_loop` Turbo v2)** - RTX 3060 12 GB | `Inkling-2-Mini-UD-IQ3_XXS` (Lossless / Turbo v2) | **74.6** / **98.5 tok/s** | **917 / 1,054 tok/s** | 256K (KV INT8) | [Turbo Mode v2](BENCHMARKS.md#turbo-mode-v2-opt-in-vs-turbo-v1-vs-100-lossless) |
+| **LITOR (`inkling2_loop` Turbo v2)** - RTX 3060 12 GB | `Inkling-2-Mini-UD-Q2_K_XL` (Lossless / Turbo v2) | **91.1** / **114.8 - 115.5 tok/s** | **1,388 / 1,475 tok/s** | 256K (KV INT8) | [Turbo Mode v2](BENCHMARKS.md#turbo-mode-v2-opt-in-vs-turbo-v1-vs-100-lossless) |
 | **LITOR (`inkling2_loop`)** - GTX 1070 8 GB | `Inkling-2-Mini-UD-Q2_K_XL` | **42.7 - 50.9 tok/s** (CLI) / **35 - 44** (srv) | **124 tok/s** | 172K | [GTX 1070 Results](BENCHMARKS.md#gtx-1070-8-gb-pascal-sm_61-performance) |
 | Maya v1.1.75 - RTX 3060 12 GB | `Inkling-2-Mini-UD-Q4_K_XL` (offload) | 24 - 35 tok/s (avg 30.9) | - | 32K - 262K | [Q4 vs Q4 against Maya](BENCHMARKS.md#engine-comparison-on-inkling-2-mini-rtx-3060-12-gb) |
 
@@ -55,9 +55,17 @@ Summary measured on **RTX 3060 12 GB** and **GTX 1070 8 GB**. Full context scali
   - **3 Chat Width Layouts**: **Centered** (`760px`), **Comfortable** (`1020px`), and **Wide** (`1680px` / full width) directly from the session bar, persisted in `localStorage`.
   - **Integrated Model Hub**: Hugging Face search, architecture filters, model specs, and resumable downloads.
   - **Autonomous Web Search (`web_search` / `web_fetch`)**: the model decides when to search the web or fetch URLs and cites sources inline.
+  - **Automatic Model Discovery & Custom Folders**: automatically scans `models/`, `~/Models`, **Unsloth**, **LM Studio**, **Ollama** (manifests + blobs), **Hugging Face Hub**, **llama.cpp**, **Jan**, and **GPT4All** caches, plus unlimited user-defined folders in the Panel UI (`POST /api/model-dirs`), CLI (`--models-dir`), or `LITOR_MODEL_DIRS`.
   - **Live Telemetry & Hot Runtime Controls**: VRAM, RAM, GPU temp, tok/s, exact context usage, hot model switching, resource profiles (`basico`, `mediano`, `alto`), parallel slots (`1 / 2 / 4 / 8`), and opt-in **Turbo Mode** checkbox (`POST /api/runtime`).
 
 ## Quick Start (Windows)
+
+### 1-Click Portable Release (Recommended)
+
+1. Download the latest `LITOR-v*-win64-cuda12.zip` from **[GitHub Releases](https://github.com/ilitor/litor/releases)** (includes portable Python, multi-arch CUDA 12 engine for GTX 10xx / RTX 20xx / 30xx / 40xx / 50xx, and LITOR Studio).
+2. Extract anywhere and double-click **`LITOR.bat`**.
+
+### From Source
 
 ```bat
 git clone https://github.com/ilitor/litor.git
@@ -67,6 +75,7 @@ LITOR.bat
 
 Command-line flags:
 - `LITOR.bat path\to\model.gguf` - launch directly with a `.gguf` file.
+- `LITOR.bat --models-dir D:\MyModels` - add a custom GGUF folder (persisted for future runs).
 - `LITOR.bat --rapido` - skip menu and boot with the last saved configuration.
 - `LITOR.bat --red` - listen on `0.0.0.0` for LAN access.
 - `LITOR.bat --turbo` / `--lossless` - enable opt-in Turbo Mode v2 or enforce 100% lossless mode.
@@ -91,6 +100,7 @@ The server exposes compatible APIs and LITOR Studio at `http://127.0.0.1:8095`:
 - `POST /v1/embeddings` - multimodal embeddings (`mistral_contrastive`).
 - `GET /v1/models` and `GET /v1/telemetry` - active models and live telemetry.
 - `GET / POST /api/runtime` - hot-switch model, profile, context, parallel slots, and Turbo mode.
+- `GET / POST /api/model-dirs` - inspect auto-detected model directories and add/remove/rescan custom folders.
 - `GET /api/hf/search`, `GET /api/hf/downloads` - Hugging Face Model Hub.
 
 ## Project Structure & Translations

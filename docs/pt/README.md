@@ -55,9 +55,17 @@ Resumo das medicoes em **RTX 3060 12 GB** e **GTX 1070 8 GB**. Dados detalhados 
   - **3 modos de largura do chat**: **Centralizado** (`760px`), **Confortavel** (`1020px`) e **Amplo** (`1680px` / tela cheia) direto na barra da sessao, salvo em `localStorage`.
   - **Model Hub** integrado com busca no Hugging Face, filtros por arquitetura, ficha tecnica e downloads retomaveis.
   - **Busca web autonoma** (`web_search` / `web_fetch`): o modelo decide quando consultar a web ou ler URLs e cita fontes inline.
+  - **Deteccao automatica e pastas personalizadas**: escaneia automaticamente `models/`, `~/Models`, **Unsloth**, **LM Studio**, **Ollama** (manifests e blobs), **Hugging Face Hub**, **llama.cpp**, **Jan** e **GPT4All**, alem de pastas personalizadas no Painel (`POST /api/model-dirs`), CLI (`--models-dir`) ou `LITOR_MODEL_DIRS`.
   - **Painel de telemetria ao vivo**: VRAM, RAM, temperatura, tok/s, uso exato de contexto, troca a quente de modelo, perfil (`basico`, `mediano`, `alto`), slots paralelos (`1 / 2 / 4 / 8`) e checkbox **Modo Turbo** opt-in (`POST /api/runtime`).
 
 ## Inicio rapido (Windows)
+
+### Release portatil 1-click (Recomendado)
+
+1. Baixe o ultimo `LITOR-v*-win64-cuda12.zip` em **[GitHub Releases](https://github.com/ilitor/litor/releases)** (inclui Python portatil, motor CUDA 12 multi-arquitetura para GTX 10xx / RTX 20xx / 30xx / 40xx / 50xx e LITOR Studio).
+2. Extraia onde preferir e clique duas vezes em **`LITOR.bat`**.
+
+### A partir do codigo-fonte
 
 ```bat
 git clone https://github.com/ilitor/litor.git
@@ -67,6 +75,7 @@ LITOR.bat
 
 Opcoes de linha de comando:
 - `LITOR.bat caminho\para\modelo.gguf` - iniciar diretamente com um arquivo `.gguf`.
+- `LITOR.bat --models-dir D:\MeusModelos` - adicionar uma pasta personalizada de GGUF (salva automaticamente).
 - `LITOR.bat --rapido` - pular menu e iniciar com a ultima configuracao salva.
 - `LITOR.bat --red` - escutar em `0.0.0.0` para acesso na rede local.
 - `LITOR.bat --turbo` / `--lossless` - ativar Modo Turbo v2 opt-in ou forcar modo 100% lossless.
@@ -91,6 +100,7 @@ O servidor expoe APIs compativeis e o LITOR Studio em `http://127.0.0.1:8095`:
 - `POST /v1/embeddings` - embeddings multimodais (`mistral_contrastive`).
 - `GET /v1/models` e `GET /v1/telemetry` - modelos ativos e telemetria ao vivo.
 - `GET / POST /api/runtime` - troca a quente de modelo, perfil, contexto, slots paralelos e Modo Turbo.
+- `GET / POST /api/model-dirs` - listar pastas detectadas automaticamente e adicionar/remover/reescanear caminhos personalizados.
 - `GET /api/hf/search`, `GET /api/hf/downloads` - Model Hub do Hugging Face.
 
 ## Estrutura do projeto e idiomas
