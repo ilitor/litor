@@ -31,6 +31,7 @@ from server.gguf_reader import GGUFFile
 from server import litor_tokenizer
 from server import models as mdl
 from server import runtime_profiles as rp
+from server import updater as upd
 
 EXPERT_TYPES = {6, 7, 8, 12, 13, 16, 17, 18, 19, 20, 22, 39, 40, 42}
 LFM2_MATS = {0, 1, 2, 6, 8, 11, 12, 13, 14, 20, 23, 30}
@@ -346,7 +347,8 @@ def draw_header(card: dict, subtitle: str) -> None:
         ram_txt = f" · RAM {psutil.virtual_memory().total / GIB:.0f} GB"
     except Exception:
         pass
-    print(f"\n  {ACCENT}{BOLD}LITOR{RST}  {MUTED}Inferencia GPU local · Sin telemetría{RST}")
+    ver = upd.current_version(HOME)
+    print(f"\n  {ACCENT}{BOLD}LITOR v{ver}{RST}  {MUTED}Inferencia GPU local · Sin telemetría{RST}")
     print(f"  {MUTED}──────────────────────────────────────────────────────────────{RST}")
     print(f"  {BOLD}GPU:{RST} {card['name']} ({card['vram'] / 1024:.0f} GB VRAM){ram_txt}")
     print(f"  {ACCENT}{BOLD}{subtitle}{RST}\n")
@@ -450,7 +452,7 @@ def find_vision_exe() -> Path | None:
     return None
 
 
-def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, profile: str, ctx: int, parallel: int = rp.DEFAULT_PARALLEL, turbo: bool = False):
+def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, profile: str, ctx: int, parallel: int = rp.DEFAULT_PARALLEL, turbo: bool = False, kv_mode: str = "q8"):
     exe = find_engine_exe(card)
     if exe is None:
         return None, None, 0
@@ -483,7 +485,7 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
         "args": rp.strip_parallel_args(args),
         "env": rp.apply_runtime_env(
             {"CUDA_CACHE_MAXSIZE": "4294967296", "CUDA_VISIBLE_DEVICES": str(card["index"])},
-            is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=turbo,
+            is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=turbo, kv_mode=kv_mode,
         ),
         "cwd": str(DATA),
         "tokenizer": str(tok / "tokenizer"),
@@ -661,7 +663,7 @@ def main(argv: list[str]) -> int:
         except (AttributeError, OSError):
             pass
     if "-h" in argv or "--help" in argv:
-        print("Usage: LITOR.bat [model.gguf] [--models-dir <dir>] [--rapido] [--red] [--turbo | --lossless] [--no-browser]")
+        print("Usage: LITOR.bat [model.gguf] [--models-dir <dir>] [--rapido] [--red] [--turbo | --lossless] [--kv-q4 | --kv-q8] [--no-update-check] [--no-browser]")
         return 0
     enable_ansi()
     no_browser = bool(os.environ.get("LITOR_NO_BROWSER")) or ("--no-browser" in argv)
@@ -683,6 +685,57 @@ def main(argv: list[str]) -> int:
         if build_engine(card) is None:
             print(f"\n  {ERR}No se pudo preparar litor-engine.exe.{RST}")
             return 1
+    if "--no-update-check" not in argv and os.environ.get("LITOR_NO_UPDATE_CHECK", "").strip() not in ("1", "true", "yes"):
+        try:
+            mgr = upd.UpdateManager(HOME, DATA)
+            if mgr.status()["auto_check"]:
+                ust = mgr.check(force=False, timeout=2.0)
+                if ust["available"] and not ust["skipped"]:
+                    if "--rapido" in argv or not sys.stdin.isatty():
+                        print(f"\n  {WARN}Nueva versión disponible: {ust['latest_tag']} (actual v{ust['current']}) -> {ust['release_url']}{RST}")
+                    else:
+                        draw_header(card, f"Actualización disponible: {ust['latest_tag']} (actual v{ust['current']})")
+                        sz = f" ({ust['asset_size'] / MIB:.0f} MB)" if ust["asset_size"] else ""
+                        print(f"  {MUTED}Release:{RST} {ust['release_url']}{sz}")
+                        print(f"  {MUTED}Tus chats (data/) y modelos (models/) NO se borran.{RST}\n")
+                        ans = input(f"  {BOLD}¿Actualizar ahora? [s/N/i=ignorar versión]:{RST} ").strip().lower()
+                        if ans == "i":
+                            mgr.set_prefs(skip_version=ust["latest"])
+                        elif ans in ("s", "si", "sí", "y", "yes"):
+                            if ust["can_auto_update"]:
+                                print(f"\n  {ACCENT}Descargando {ust['asset_name']}...{RST}")
+                                mgr.start_download()
+                                while True:
+                                    cur_u = mgr.status()
+                                    st_u = cur_u["state"]
+                                    if st_u == "downloading":
+                                        print(f"\r  {cur_u['pct']:5.1f}%  {cur_u['bytes_done'] / MIB:.1f}/{cur_u['bytes_total'] / MIB:.1f} MB  {cur_u['speed_bps'] / MIB:.1f} MB/s   ", end="", flush=True)
+                                    elif st_u in ("verifying", "extracting"):
+                                        print(f"\r  {st_u}...                                              ", end="", flush=True)
+                                    elif st_u == "ready":
+                                        print(f"\n  {OK}Actualización verificada. Aplicando y reiniciando...{RST}")
+                                        extra = [a for a in ("--red", "--no-browser") if a in argv]
+                                        mgr.apply_staged(os.getpid(), extra)
+                                        return 0
+                                    elif st_u == "error":
+                                        print(f"\n  {ERR}Error actualizando: {cur_u['error']}{RST}")
+                                        time.sleep(2.0)
+                                        break
+                                    else:
+                                        break
+                                    time.sleep(0.4)
+                            elif ust["can_git_pull"]:
+                                try:
+                                    res_g = mgr.git_pull_update()
+                                    print(f"\n  {OK}Repositorio actualizado ({res_g.get('message') or 'ok'}).{RST}")
+                                    time.sleep(1.5)
+                                except Exception as e:
+                                    print(f"\n  {ERR}No se pudo actualizar vía git: {e}{RST}")
+                                    time.sleep(2.0)
+                            else:
+                                webbrowser.open(ust["release_url"])
+        except Exception:
+            pass
     saved = load_json(SAVED, {})
     try:
         model, info, mmproj, profile, ctx = choose_interactive(card, saved, argv)
@@ -695,6 +748,13 @@ def main(argv: list[str]) -> int:
     is_qwen35 = arch_sel == "qwen35"
     parallel = rp.normalize_parallel(saved.get("parallel", 2 if is_qwen35 else rp.DEFAULT_PARALLEL), is_lfm2=is_lfm2, is_qwen35=is_qwen35)
     turbo = True if "--turbo" in argv else (False if "--lossless" in argv else bool(saved.get("turbo", False)))
+    kv_arg = "q4" if "--kv-q4" in argv else ("q8" if "--kv-q8" in argv else None)
+    if kv_arg is None:
+        for i in range(len(argv) - 1):
+            if argv[i] == "--kv":
+                kv_arg = rp.normalize_kv_mode(argv[i + 1])
+                break
+    kv_mode = "q8" if (is_lfm2 or is_qwen35) else (kv_arg if kv_arg is not None else rp.normalize_kv_mode(saved.get("kv_mode")))
     saved.update(
         model=str(model),
         info=info,
@@ -703,9 +763,10 @@ def main(argv: list[str]) -> int:
         ctx=ctx,
         parallel=parallel,
         turbo=turbo,
+        kv_mode=kv_mode,
     )
     SAVED.write_text(json.dumps(saved, indent=2), encoding="utf-8")
-    cfg, tok, cache = engine_config(card, model, info, mmproj, profile, ctx, parallel, turbo=turbo)
+    cfg, tok, cache = engine_config(card, model, info, mmproj, profile, ctx, parallel, turbo=turbo, kv_mode=kv_mode)
     if cfg is None:
         print(f"\n  {ERR}Falta el binario litor-engine.exe. Compilá engine/ o usá un release completo.{RST}")
         return 1

@@ -219,13 +219,33 @@ try
         return next;
     };
 
+    const int top_tail = []
+    {
+        const char *v = std::getenv("LITOR_INK_TOP_DECODE");
+        return v ? std::max(0, std::atoi(v)) : 0;
+    }();
     const int n_prompt = (int)o.tokens.size();
     const auto t0 = steady::now();
     int next = -1;
     int prompt_passes = 0;
-    if (feat_file || top > 0)
+    if (feat_file || (top > 0 && top_tail <= 0))
     {
         for (int p = 0, n_tok; p < n_prompt; p += n_tok, ++prompt_passes)
+        {
+            n_tok = std::min(logit_rows, n_prompt - p);
+            next = pass(o.tokens.data() + p, p, n_tok, true);
+        }
+    }
+    else if (top > 0 && top_tail > 0)
+    {
+        const int fast_end = std::max(0, n_prompt - top_tail);
+        for (int p = 0; p < fast_end; ++prompt_passes)
+        {
+            const int n_tok = window(fast_end - p);
+            pass(o.tokens.data() + p, p, n_tok, false);
+            p += n_tok;
+        }
+        for (int p = fast_end, n_tok; p < n_prompt; p += n_tok, ++prompt_passes)
         {
             n_tok = std::min(logit_rows, n_prompt - p);
             next = pass(o.tokens.data() + p, p, n_tok, true);

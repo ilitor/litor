@@ -82,6 +82,7 @@ PROFILES = {
 PROFILE_ORDER = ("basico", "mediano", "alto")
 CONTEXT_OPTIONS = (32768, 65536, 131072, 262144)
 PARALLEL_OPTIONS = (1, 2, 4, 8)
+KV_MODES = ("q8", "q4")
 DEFAULT_PARALLEL = 4
 TURBO_INKLING_ARGS = ("--attn-quant", "q4_k", "--expert-min", "0.085")
 LOSSLESS_INKLING_ENV = {
@@ -222,11 +223,18 @@ def apply_runtime_args(
     return args
 
 
+def normalize_kv_mode(mode: str | None) -> str:
+    if isinstance(mode, str) and mode.strip().lower() in ("q4", "kv4", "4", "q4_long"):
+        return "q4"
+    return "q8"
+
+
 def apply_runtime_env(
     base_env: dict[str, str] | None = None,
     is_lfm2: bool = False,
     is_qwen35: bool = False,
     turbo: bool = False,
+    kv_mode: str = "q8",
 ) -> dict[str, str]:
     env = dict(base_env or {})
     if is_lfm2 or is_qwen35:
@@ -234,7 +242,15 @@ def apply_runtime_env(
             env.pop(k, None)
         return env
     env.update(TURBO_INKLING_ENV if turbo else LOSSLESS_INKLING_ENV)
+    env["LITOR_INK_KV_Q4"] = "1" if normalize_kv_mode(kv_mode) == "q4" else "0"
+    env["LITOR_INK_SWA_Q4"] = "0"
     return env
+
+
+def detect_kv_mode_from_env(env: dict[str, str] | None = None, is_lfm2: bool = False, is_qwen35: bool = False) -> str:
+    if is_lfm2 or is_qwen35:
+        return "q8"
+    return "q4" if str((env or {}).get("LITOR_INK_KV_Q4") or "") == "1" else "q8"
 
 
 def detect_turbo_from_args(args: list[str], env: dict[str, str] | None = None, is_qwen35: bool = False) -> bool:

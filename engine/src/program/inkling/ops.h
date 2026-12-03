@@ -447,6 +447,7 @@ namespace
         kv.k_cache = v.k_cache;
         kv.v_cache = v.v_cache;
         kv.kv_q4 = lay.swa ? swa_kv_q4_on(hp) : kv_q4_on(hp);
+        kv.kv_q8t = !lay.swa && !kv.kv_q4 && kv_q8t_on(hp);
 
         const bool one = n_tok == 1;
         const bool batched = s.batch_ids != nullptr && visit_i >= 0;
@@ -464,6 +465,7 @@ namespace
                 : nullptr;
         a.warp_decode = one && fused('w');
         a.kv_q4 = kv.kv_q4;
+        a.kv_q8t = kv.kv_q8t;
         a.done = one && (a.warp_decode || fused('a')) ? s.done + 1 : nullptr;
         a.q4_gm = a.done ? reinterpret_cast<int *>(s.done + 1 + hp.n_head_kv)
                          : nullptr;

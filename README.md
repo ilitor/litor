@@ -56,7 +56,7 @@ Summary measured on **RTX 3060 12 GB** and **GTX 1070 8 GB**. Full context scali
   - **Integrated Model Hub**: Hugging Face search, architecture filters, model specs, and resumable downloads.
   - **Autonomous Web Search (`web_search` / `web_fetch`)**: the model decides when to search the web or fetch URLs and cites sources inline.
   - **Automatic Model Discovery & Custom Folders**: automatically scans `models/`, `~/Models`, **Unsloth**, **LM Studio**, **Ollama** (manifests + blobs), **Hugging Face Hub**, **llama.cpp**, **Jan**, and **GPT4All** caches, plus unlimited user-defined folders in the Panel UI (`POST /api/model-dirs`), CLI (`--models-dir`), or `LITOR_MODEL_DIRS`.
-  - **Live Telemetry & Hot Runtime Controls**: VRAM, RAM, GPU temp, tok/s, exact context usage, hot model switching, resource profiles (`basico`, `mediano`, `alto`), parallel slots (`1 / 2 / 4 / 8`), and opt-in **Turbo Mode** checkbox (`POST /api/runtime`).
+  - **Live Telemetry & Hot Runtime Controls**: VRAM, RAM, GPU temp, tok/s, exact context usage, hot model switching, resource profiles (`basico`, `mediano`, `alto`), parallel slots (`1 / 2 / 4 / 8`), **KV Cache selector (`Q8 Lossless` / `Q4 256K Long`)**, opt-in **Turbo Mode** checkbox (`POST /api/runtime`), and **built-in GitHub Release update checker** (opt-in, SHA-256 verified, preserves `models/` and `data/`).
 
 ## Quick Start (Windows)
 
@@ -79,6 +79,8 @@ Command-line flags:
 - `LITOR.bat --rapido` - skip menu and boot with the last saved configuration.
 - `LITOR.bat --red` - listen on `0.0.0.0` for LAN access.
 - `LITOR.bat --turbo` / `--lossless` - enable opt-in Turbo Mode v2 or enforce 100% lossless mode.
+- `LITOR.bat --kv-q4` / `--kv-q8` - select `Q4 256K Long` (Full-Attention Q4 + SWA Q8, saves ~2 GB VRAM at 256K) or default `Q8 Lossless` KV cache on Inkling.
+- `LITOR.bat --no-update-check` - disable the startup GitHub Releases check (or toggle it in **Panel -> LITOR updates**).
 
 ## Manual CUDA Build
 
@@ -101,6 +103,7 @@ The server exposes compatible APIs and LITOR Studio at `http://127.0.0.1:8095`:
 - `GET /v1/models` and `GET /v1/telemetry` - active models and live telemetry.
 - `GET / POST /api/runtime` - hot-switch model, profile, context, parallel slots, and Turbo mode.
 - `GET / POST /api/model-dirs` - inspect auto-detected model directories and add/remove/rescan custom folders.
+- `GET / POST /api/update` - check GitHub Releases, skip versions, toggle auto-check, download/verify SHA-256, and apply updates.
 - `GET /api/hf/search`, `GET /api/hf/downloads` - Hugging Face Model Hub.
 
 ## Project Structure & Translations

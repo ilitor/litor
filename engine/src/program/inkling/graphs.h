@@ -67,8 +67,23 @@ namespace
                 r.returned(turn);
     }
 
+    fn elastic_wddm_pad() -> size_t
+    {
+#ifdef _WIN32
+        static const size_t pad = []
+        {
+            const char *v = std::getenv("LITOR_INK_WDDM_PAD_MIB");
+            const long mb = v ? std::atol(v) : 384;
+            return mb > 0 ? ((size_t)mb << 20) : 0;
+        }();
+        return pad;
+#else
+        return 0;
+#endif
+    }
+
     fn yield_experts(const model_t &m, state_t &s, graphs_t &gs, size_t bytes,
-                     cudaStream_t stream) -> void
+                     cudaStream_t stream, bool strict = true) -> size_t
     {
         const hparams &hp = m.hp;
         harvest(m, s, 0, true);
@@ -115,9 +130,10 @@ namespace
             gs.sets.clear();
             gs.epoch = s.graph_epoch;
         }
-        if (freed < bytes)
+        if (strict && freed < bytes)
             throw std::runtime_error("the context does not fit: VRAM is full with "
                                      "the expert caches at their floor");
+        return freed;
     }
 
     fn fit_context(const model_t &m, state_t &s, graphs_t &gs, int rows,
@@ -131,23 +147,21 @@ namespace
         size_t need = 0;
         for (const visit &v : s.visits)
             need += v.k_map.short_of(bytes) + v.v_map.short_of(bytes);
-        size_t shed = 0;
-        if (s.vram_limit > 0)
-        {
-            if (s.vram_bytes + need > s.vram_limit)
-                shed = s.vram_bytes + need - s.vram_limit;
-        }
-        else
-        {
-            size_t free_b = 0, total_b = 0;
-            cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-            const size_t fit_keep =
-                std::min(g_elastic_reserve, (size_t)256 << 20);
-            if (free_b < need + fit_keep)
-                shed = need + fit_keep - free_b;
-        }
+        size_t hard_shed = 0;
+        if (s.vram_limit > 0 && s.vram_bytes + need > s.vram_limit)
+            hard_shed = s.vram_bytes + need - s.vram_limit;
+        size_t free_b = 0, total_b = 0;
+        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const size_t fit_keep = std::min(g_elastic_reserve, (size_t)256 << 20) + elastic_wddm_pad();
+        const size_t soft_shed = free_b < need + fit_keep ? (need + fit_keep - free_b) : 0;
+        const size_t shed = std::max(hard_shed, soft_shed);
         if (shed > 0)
-            yield_experts(m, s, gs, shed, stream);
+        {
+            const size_t freed = yield_experts(m, s, gs, shed, stream, false);
+            if (freed < hard_shed && free_b + freed < need + ((size_t)128 << 20))
+                throw std::runtime_error("the context does not fit: VRAM is full with "
+                                         "the expert caches at their floor");
+        }
         const int prev_kv = s.kv_rows;
         if (!kv_map(m, s, rows))
             throw std::runtime_error("no VRAM for the context");
@@ -161,13 +175,11 @@ namespace
     fn grow_experts(const model_t &m, state_t &s, size_t keep) -> void
     {
         const hparams &hp = m.hp;
+        const size_t min_free = keep + elastic_wddm_pad();
         size_t free_b = 0, total_b = 0;
-        if (!s.vram_limit)
-        {
-            cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-            if (free_b <= keep + arena_chunk)
-                return;
-        }
+        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        if (free_b <= min_free + arena_chunk)
+            return;
         size_t added = 0;
         int steps = 0;
         for (bool core : {true, false})
@@ -178,19 +190,16 @@ namespace
                 {
                     if ((hp.n_core() && (int)l >= hp.core_start && (int)l < hp.core_end) != core)
                         continue;
-                    if (s.vram_limit)
+                    if (s.vram_limit && s.vram_bytes + added + arena_chunk > s.vram_limit)
                     {
-                        if (s.vram_bytes + added + arena_chunk > s.vram_limit)
-                        {
-                            s.vram_bytes += added;
-                            return;
-                        }
+                        s.vram_bytes += added;
+                        return;
                     }
-                    else if ((steps & 15) == 0)
+                    if ((steps & 15) == 0)
                     {
                         cuda_ok(cudaMemGetInfo(&free_b, &total_b),
                                 "cudaMemGetInfo");
-                        if (free_b < arena_chunk + keep)
+                        if (free_b < arena_chunk + min_free)
                         {
                             s.vram_bytes += added;
                             return;

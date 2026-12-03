@@ -56,7 +56,7 @@ Resumen de mediciones en **RTX 3060 12 GB** y **GTX 1070 8 GB**. Los datos detal
   - **Model Hub** integrado con busqueda en Hugging Face, filtros por arquitectura, ficha tecnica y descargas reanudables.
   - **Busqueda web autonoma** (`web_search` / `web_fetch`): el modelo decide cuando consultar internet o leer URLs y cita fuentes inline.
   - **Deteccion automatica y carpetas personalizadas**: escanea automaticamente `models/`, `~/Models`, **Unsloth**, **LM Studio**, **Ollama** (manifests y blobs), **Hugging Face Hub**, **llama.cpp**, **Jan** y **GPT4All**, ademas de carpetas personalizadas desde el Panel (`POST /api/model-dirs`), CLI (`--models-dir`) o `LITOR_MODEL_DIRS`.
-  - **Panel de telemetria en vivo**: VRAM, RAM, temperatura, tok/s, uso exacto de contexto, cambio en caliente de modelo, perfil (`basico`, `mediano`, `alto`), slots paralelos (`1 / 2 / 4 / 8`) y checkbox **Modo Turbo** opt-in (`POST /api/runtime`).
+  - **Panel de telemetria en vivo**: VRAM, RAM, temperatura, tok/s, uso exacto de contexto, cambio en caliente de modelo, perfil (`basico`, `mediano`, `alto`), slots paralelos (`1 / 2 / 4 / 8`), **selector de Cache KV (`Q8 Lossless` / `Q4 256K Largo`)**, checkbox **Modo Turbo** opt-in (`POST /api/runtime`) y **comprobador de actualizaciones por GitHub Releases** (opt-in, verificado con SHA-256, conserva `models/` y `data/`).
 
 ## Inicio rapido (Windows)
 
@@ -79,6 +79,8 @@ Opciones de linea de comandos:
 - `LITOR.bat --rapido` - omitir menu y arrancar con la ultima configuracion guardada.
 - `LITOR.bat --red` - escuchar en `0.0.0.0` para acceso desde red local.
 - `LITOR.bat --turbo` / `--lossless` - activar Modo Turbo v2 opt-in o forzar modo 100% lossless.
+- `LITOR.bat --kv-q4` / `--kv-q8` - elegir `Q4 256K Largo` (Full-Attention Q4 + SWA Q8, ahorra ~2 GB VRAM a 256K) o cache KV `Q8 Lossless` por defecto en Inkling.
+- `LITOR.bat --no-update-check` - desactivar la comprobacion de releases al iniciar (o ajustarlo desde **Panel -> Actualizaciones de LITOR**).
 
 ## Compilacion manual del motor CUDA
 
@@ -101,6 +103,7 @@ El servidor expone APIs compatibles para clientes externos y para LITOR Studio e
 - `GET /v1/models` y `GET /v1/telemetry` - modelos activos y telemetria en vivo.
 - `GET / POST /api/runtime` - cambio en caliente de modelo, perfil, contexto, slots paralelos y Modo Turbo.
 - `GET / POST /api/model-dirs` - ver carpetas autodetectadas y agregar/quitar/reescanear rutas personalizadas.
+- `GET / POST /api/update` - consultar GitHub Releases, omitir versiones, configurar auto-chequeo, descargar/verificar SHA-256 y aplicar actualizaciones.
 - `GET /api/hf/search`, `GET /api/hf/downloads` - Model Hub de Hugging Face.
 
 ## Estructura del proyecto e idiomas

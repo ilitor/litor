@@ -137,6 +137,28 @@ Medicoes feitas na mesma **RTX 3060 12 GB** (PCIe 3.0 x16, memoria DDR4).
 | Visao (`mmproj-F16` + imagem) | 234 tok em 0.58 s | **112.6 tok/s** |
 | Contexto longo (64K ativos, KV INT8 em VRAM) | - | **~75 tok/s** |
 
+### Escalamento em contexto pesado real (65K / 130K / 259K ativos completos, RTX 3060 12 GB)
+
+Medido com corpus real de codigo de repositorio e needle de auditoria (`ALPHA-7942-DELTA`) com janela cheia (guard elastico WDDM + `kv_q8t` coalescido 2-pass + modo opcional `Q4 Full + Q8 SWA`):
+
+| Modelo (`Inkling-2-Mini`) | Contexto ativo | KV / Modo | Especialistas VRAM | Prefill (`tok/s`) | Decode (`tok/s`) | Needle | KLD PF / DEC 65K vs Legacy Q8 |
+|---|---|---|---|---|---|---|---|
+| `UD-Q2_K_XL` | **65,000** | `Q8 Lossless` | 2,872 / 3,072 | **1,262.0 tok/s** (+4.8%) | **66.30 tok/s** (+10.8%) | **OK** | **`0.00000` / `0.00306`** |
+| `UD-Q2_K_XL` | **130,000** | `Q8 Lossless` | 2,393 / 3,072 | **962.5 tok/s** (+6.7%) | **48.40 tok/s** (+26.2%) | **OK** | - |
+| `UD-Q2_K_XL` | **259,000** | `Q8 Lossless` | 1,570 / 3,072 | **583.7 tok/s** (sem stall) | **26.62 tok/s** | **OK** | - |
+| `UD-Q2_K_XL` | **130,000** | `Q4 Full + Q8 SWA` | 2,864 / 3,072 | **1,007.4 tok/s** (+4.4%) | **68.79 tok/s** | **OK** | `0.02759` / `0.00726` (65K) |
+| `UD-Q2_K_XL` | **259,000** | `Q4 Full + Q8 SWA` | 2,296 / 3,072 | **680.2 tok/s** (+6.1%) | **45.28 tok/s** | **OK** | - |
+| `UD-Q2_K_XL` | **259,000** | `Q4 Full + Q8 SWA + Turbo v2` | 2,444 / 3,072 | **737.9 tok/s** | **65.98 tok/s** | **OK** | - |
+| `UD-IQ3_XXS` | **65,000** | `Q8 Lossless` | 2,271 / 3,072 | **806.4 tok/s** | **44.01 tok/s** | **OK** | **`0.00000` / `0.00295`** (`20/20`) |
+| `UD-IQ3_XXS` | **130,000** | `Q8 Lossless` | 1,944 / 3,072 | **651.2 tok/s** | **32.86 tok/s** | **OK** | - |
+| `UD-IQ3_XXS` | **130,000** | `Q4 Full + Q8 SWA` | 2,269 / 3,072 | **697.9 tok/s** | **44.42 tok/s** | **OK** | `0.01697` / `0.00727` (65K) |
+| `UD-IQ3_XXS` | **259,000** | `Q4 Full + Q8 SWA` | 1,899 / 3,072 | **510.7 tok/s** | **31.63 tok/s** | **OK** | - |
+| `UD-IQ3_XXS` | **259,000** | `Q4 Full + Q8 SWA + Turbo v2` | 2,011 / 3,072 | **582.0 tok/s** | **52.12 tok/s** | **OK** | - |
+| `UD-Q4_K_XL` | **65,000** | `Q8 Lossless` | 1,652 / 3,072 | **375.6 tok/s** | **19.87 tok/s** | **OK** | **`0.00000` / `0.00395`** (`20/20`) |
+| `UD-Q4_K_XL` | **65,000** | `Q4 Full + Q8 SWA` | 1,754 / 3,072 | **394.5 tok/s** | **22.37 tok/s** | **OK** | `0.01956` (`20/20`) |
+| `UD-Q4_K_XL` | **130,000** | `Q4 Full + Q8 SWA` | 1,652 / 3,072 | **353.5 tok/s** | **19.17 tok/s** | **OK** | - |
+| `UD-Q4_K_XL` | **130,000** | `Q4 Full + Q8 SWA + Turbo v2` | 1,804 / 3,072 | **499.6 tok/s** | **46.77 tok/s** | **OK** | - |
+
 ### Cache de conversas estacionadas em RAM (`--conversation-cache-mib 4096`)
 
 Alternando entre Chat A (~2K tokens) e Chat B (~2K tokens) mantendo paridade greedy:

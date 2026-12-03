@@ -52,7 +52,11 @@ const localeTag = () => (window.LitorI18n ? window.LitorI18n.localeTag() : "en-U
 
 let panelData = null;
 let runtime = null;
-let draft = { model: null, profile: null, ctx: null, parallel: 1, turbo: false };
+let updateInfo = null;
+let updatePollTimer = 0;
+let updateChecking = false;
+let updateReconnecting = false;
+let draft = { model: null, profile: null, ctx: null, parallel: 1, turbo: false, kv_mode: "q8" };
 let activeView = pref.get("view", "chat");
 let chatLayout = pref.get("chatLayout", "comfortable");
 if (!["centered", "comfortable", "wide"].includes(chatLayout)) chatLayout = "comfortable";
@@ -919,7 +923,8 @@ function runtimeDirty() {
     || draft.profile !== runtime.profile
     || Number(draft.ctx) !== Number(runtime.ctx)
     || Number(draft.parallel || 1) !== Number(runtime.parallel || 1)
-    || Boolean(draft.turbo) !== Boolean(runtime.turbo);
+    || Boolean(draft.turbo) !== Boolean(runtime.turbo)
+    || String(draft.kv_mode || "q8") !== String(runtime.kv_mode || "q8");
 }
 
 function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, countEl, profEl, ctxEl, parEl) {
@@ -1096,9 +1101,40 @@ async function mutateModelDirs(action, path = "") {
   }
 }
 
+function draftModelArch() {
+  if (!runtime) return "";
+  const m = (runtime.models || []).find((x) => x.id === draft.model);
+  return (m && m.arch) || runtime.arch || "";
+}
+
+function renderKvBoxes(box, lbl, wrap) {
+  if (!box || !runtime) return;
+  const arch = draftModelArch();
+  const hide = arch === "qwen35" || arch === "lfm2" || arch === "lfm2moe";
+  if (wrap) wrap.hidden = hide;
+  if (hide) return;
+  const cur = String(draft.kv_mode || runtime.kv_mode || "q8");
+  if (lbl) lbl.textContent = cur === "q4" ? "Q4 (Full)" : "Q8 (Lossless)";
+  box.innerHTML = "";
+  const opts = [
+    { id: "q8", title: t("kv.q8"), sub: t("kv.q8_sub") },
+    { id: "q4", title: t("kv.q4"), sub: t("kv.q4_sub") },
+  ];
+  for (const o of opts) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "kv-opt" + (cur === o.id ? " is-selected" : "");
+    btn.innerHTML = `<span class="kv-opt__title">${esc(o.title)}</span><span class="kv-opt__sub">${esc(o.sub)}</span>`;
+    btn.onclick = () => { draft.kv_mode = o.id; renderAllRuntime(); };
+    box.appendChild(btn);
+  }
+}
+
 function renderAllRuntime() {
   if ($("qd-turbo")) $("qd-turbo").checked = Boolean(draft.turbo);
   if ($("p-turbo")) $("p-turbo").checked = Boolean(draft.turbo);
+  renderKvBoxes($("qd-kv"), $("qd-kv-lbl"), $("qd-kv-wrap"));
+  renderKvBoxes($("p-kv"), $("p-kv-lbl"), $("p-kv-wrap"));
   renderRuntimeWidgets($("qd-models"), $("qd-tiers"), $("qd-ctx"), $("qd-par"), $("qd-apply"), $("qd-models-n"), $("qd-prof-pct"), $("qd-ctx-lbl"), $("qd-par-lbl"));
   renderRuntimeWidgets($("p-models"), $("p-tiers"), $("p-ctx"), $("p-par"), $("p-apply"), $("p-models-n"), $("p-prof-note"), $("p-ctx-lbl"), $("p-par-lbl"));
   renderModelDirs();
@@ -1138,9 +1174,10 @@ function paintTopBar() {
   $("top-model-quant").textContent = q;
   $("top-model-quant").hidden = q === "GGUF";
   const parTag = Number(runtime.parallel || 1) > 1 ? ` · ${runtime.parallel}×` : "";
+  const kvTag = runtime.kv_mode === "q4" ? " · KV4" : "";
   const turboTag = runtime.turbo ? " · Turbo" : "";
   $("top-tier-ctx").textContent = runtime.loaded
-    ? `${pLbl} · ${fmtCtx(runtime.ctx || 0)}${parTag}${turboTag}`
+    ? `${pLbl} · ${fmtCtx(runtime.ctx || 0)}${parTag}${kvTag}${turboTag}`
     : t("top.unloaded");
   paintComposerModel();
 }
@@ -1663,8 +1700,12 @@ async function fetchPanel(syncDraft = false) {
     if (!r.ok) throw new Error("http");
     panelData = await r.json();
     runtime = panelData.runtime;
+    if (panelData.update) {
+      updateInfo = panelData.update;
+      renderUpdateUI();
+    }
     if (syncDraft || !draft.model) {
-      draft = { model: runtime.model, profile: runtime.profile, ctx: runtime.ctx, parallel: runtime.parallel || 1, turbo: Boolean(runtime.turbo) };
+      draft = { model: runtime.model, profile: runtime.profile, ctx: runtime.ctx, parallel: runtime.parallel || 1, turbo: Boolean(runtime.turbo), kv_mode: runtime.kv_mode || "q8" };
     }
     paintTopBar();
     renderAllRuntime();
@@ -1684,7 +1725,7 @@ async function applyRuntime() {
   }
   $("status-dot").dataset.state = "wait";
   try {
-    const payload = { model: draft.model, profile: draft.profile, parallel: Number(draft.parallel || 1), turbo: Boolean(draft.turbo) };
+    const payload = { model: draft.model, profile: draft.profile, parallel: Number(draft.parallel || 1), turbo: Boolean(draft.turbo), kv_mode: draft.kv_mode || "q8" };
     if (draft.ctx != null && Number(draft.ctx) >= 4096) payload.ctx = Number(draft.ctx);
     const r = await fetch("api/runtime", {
       method: "POST",
@@ -1694,13 +1735,13 @@ async function applyRuntime() {
     const j = await r.json();
     if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
     runtime = j;
-    draft = { model: runtime.model, profile: runtime.profile, ctx: runtime.ctx, parallel: runtime.parallel || 1, turbo: Boolean(runtime.turbo) };
+    draft = { model: runtime.model, profile: runtime.profile, ctx: runtime.ctx, parallel: runtime.parallel || 1, turbo: Boolean(runtime.turbo), kv_mode: runtime.kv_mode || "q8" };
     toast(t("toast.engine_ready", {
       model: runtime.model,
       profile: runtime.profile,
       ctx: fmtCtx(runtime.ctx),
       par: runtime.parallel || 1,
-      turbo: runtime.turbo ? " · Turbo" : "",
+      turbo: (runtime.kv_mode === "q4" ? " · KV4" : "") + (runtime.turbo ? " · Turbo" : ""),
     }));
     await fetchPanel(true);
     refreshContextExact(true);
@@ -3531,6 +3572,258 @@ function bindHubAndCatalogEvents() {
   };
 }
 
+const UPD_BUSY_STATES = new Set(["downloading", "verifying", "extracting", "applying"]);
+
+function updateStatusText(u) {
+  if (!u) return t("update.status_up_to_date");
+  if (u.state === "downloading") {
+    const mb = fmt((u.speed_bps || 0) / 1048576, 1);
+    if (u.bytes_total > 0) return t("update.status_downloading", { pct: fmt(u.pct || 0, 1), mb });
+    return t("update.status_downloading_mb", { done: fmt((u.bytes_done || 0) / 1048576, 1), mb });
+  }
+  if (u.state === "verifying") return t("update.status_verifying");
+  if (u.state === "extracting") return t("update.status_extracting");
+  if (u.state === "ready") return t("update.status_ready");
+  if (u.state === "applying") return t("update.status_applying");
+  if (u.state === "updated") return t("update.status_updated");
+  if (u.state === "error") return t("update.status_error");
+  if (u.available) return t("update.status_available", { ver: u.latest });
+  return t("update.status_up_to_date");
+}
+
+function stopUpdatePoll() {
+  if (updatePollTimer) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = 0;
+  }
+}
+
+function startUpdatePoll() {
+  if (updatePollTimer) return;
+  updatePollTimer = setInterval(async () => {
+    try {
+      const r = await fetch("api/update", { cache: "no-store" });
+      if (!r.ok) return;
+      updateInfo = await r.json();
+      renderUpdateUI();
+      if (!["downloading", "verifying", "extracting"].includes(updateInfo.state)) stopUpdatePoll();
+    } catch {}
+  }, 700);
+}
+
+function waitUpdateReconnect() {
+  if (updateReconnecting) return;
+  updateReconnecting = true;
+  stopUpdatePoll();
+  const started = Date.now();
+  const probe = async () => {
+    if (Date.now() - started > 60000) {
+      updateReconnecting = false;
+      return;
+    }
+    try {
+      const r = await fetch("health", { cache: "no-store" });
+      if (r.ok) {
+        location.reload();
+        return;
+      }
+    } catch {}
+    setTimeout(probe, 1200);
+  };
+  setTimeout(probe, 2600);
+}
+
+function renderUpdateUI() {
+  const u = updateInfo;
+  if (!u) return;
+  const active = UPD_BUSY_STATES.has(u.state) || u.state === "ready";
+  const pill = $("update-pill");
+  if (pill) {
+    pill.hidden = !(u.available && (!u.skipped || active));
+    $("update-pill-ver").textContent = u.latest_tag || `v${u.latest}`;
+  }
+
+  if ($("p-upd-ver")) $("p-upd-ver").textContent = `v${u.current}`;
+  const stEl = $("p-upd-status");
+  if (stEl) {
+    stEl.textContent = updateChecking ? t("update.panel_checking") : updateStatusText(u);
+    stEl.dataset.st = u.state === "error" ? "err" : (UPD_BUSY_STATES.has(u.state) ? "busy" : ((u.available || u.state === "ready") ? "avail" : "ok"));
+  }
+  if ($("p-upd-auto")) $("p-upd-auto").checked = Boolean(u.auto_check);
+  if ($("p-upd-check")) {
+    $("p-upd-check").disabled = updateChecking || UPD_BUSY_STATES.has(u.state);
+    $("p-upd-check").textContent = updateChecking ? t("update.panel_checking") : t("update.panel_check");
+  }
+  if ($("p-upd-open")) $("p-upd-open").hidden = !(u.available || active);
+
+  if (["downloading", "verifying", "extracting"].includes(u.state)) startUpdatePoll();
+  else stopUpdatePoll();
+
+  const dlg = $("update-modal");
+  if (!dlg) return;
+  $("upd-cur-ver").textContent = `v${u.current}`;
+  $("upd-new-ver").textContent = u.latest_tag || `v${u.latest}`;
+  const modeKey = u.install_mode === "portable" ? "update.mode_portable" : (u.install_mode === "git" ? "update.mode_git" : "update.mode_source");
+  const metaParts = [t(modeKey)];
+  if (u.asset_size) metaParts.push(fmtSizeBytes(u.asset_size));
+  if (u.published_at) {
+    const dt = fmtMonthYear(u.published_at);
+    if (dt) metaParts.push(dt);
+  }
+  $("upd-meta").textContent = metaParts.join(" · ");
+  $("upd-notes").textContent = (u.notes || "").trim() || t("update.notes_empty");
+  const ghHref = safeHttpUrl(u.release_url) || "https://github.com/ilitor/litor/releases";
+  $("upd-gh").href = ghHref;
+
+  const progWrap = $("upd-prog-wrap");
+  const showProg = UPD_BUSY_STATES.has(u.state);
+  progWrap.hidden = !showProg;
+  if (showProg) {
+    $("upd-prog-lbl").textContent = updateStatusText(u);
+    const pct = u.state === "downloading" ? Math.max(0, Math.min(100, Number(u.pct || 0))) : 100;
+    $("upd-prog-fill").style.width = `${pct}%`;
+    $("upd-cancel").hidden = u.state === "applying";
+  }
+
+  const msgEl = $("upd-msg");
+  if (u.error) {
+    msgEl.hidden = false;
+    msgEl.dataset.kind = "err";
+    msgEl.textContent = u.error;
+  } else if (u.state === "updated") {
+    msgEl.hidden = false;
+    msgEl.dataset.kind = "ok";
+    msgEl.textContent = u.message === "rebuild engine" ? t("update.toast_git_rebuild") : t("update.toast_git_ok");
+  } else if (u.state === "ready") {
+    msgEl.hidden = false;
+    msgEl.dataset.kind = "ok";
+    msgEl.textContent = t("update.status_ready");
+  } else {
+    msgEl.hidden = true;
+    msgEl.textContent = "";
+  }
+
+  $("upd-skip").hidden = !(u.available && !UPD_BUSY_STATES.has(u.state) && u.state !== "ready");
+  const actBtn = $("upd-action");
+  if (u.state === "ready") {
+    actBtn.hidden = false;
+    actBtn.disabled = false;
+    actBtn.textContent = t("update.btn_apply");
+  } else if (UPD_BUSY_STATES.has(u.state)) {
+    actBtn.hidden = false;
+    actBtn.disabled = true;
+    actBtn.textContent = updateStatusText(u);
+  } else if (u.can_auto_update) {
+    actBtn.hidden = false;
+    actBtn.disabled = false;
+    actBtn.textContent = t("update.btn_now");
+  } else if (u.can_git_pull) {
+    actBtn.hidden = false;
+    actBtn.disabled = false;
+    actBtn.textContent = t("update.btn_git");
+  } else {
+    actBtn.hidden = true;
+  }
+}
+
+function openUpdateModal() {
+  if (!$("update-modal")) return;
+  renderUpdateUI();
+  if (!$("update-modal").open) $("update-modal").showModal();
+}
+
+async function sendUpdateAction(payload) {
+  const r = await fetch("api/update", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+  updateInfo = j;
+  renderUpdateUI();
+  return j;
+}
+
+async function checkUpdatesNow() {
+  if (updateChecking) return;
+  updateChecking = true;
+  renderUpdateUI();
+  try {
+    const j = await sendUpdateAction({ action: "check" });
+    if (j.error) toast(j.error);
+    else if (j.available) {
+      toast(t("update.toast_avail", { ver: j.latest }));
+      openUpdateModal();
+    } else {
+      toast(t("update.toast_up_to_date", { ver: j.current }));
+    }
+  } catch (e) {
+    toast(e.message || t("update.status_error"));
+  } finally {
+    updateChecking = false;
+    renderUpdateUI();
+  }
+}
+
+function bindUpdateEvents() {
+  if ($("update-pill")) $("update-pill").onclick = openUpdateModal;
+  if ($("p-upd-open")) $("p-upd-open").onclick = openUpdateModal;
+  if ($("p-upd-check")) $("p-upd-check").onclick = checkUpdatesNow;
+  if ($("p-upd-auto")) {
+    $("p-upd-auto").onchange = async () => {
+      try {
+        await sendUpdateAction({ action: "prefs", auto_check: Boolean($("p-upd-auto").checked) });
+      } catch (e) {
+        toast(e.message || t("update.status_error"));
+      }
+    };
+  }
+  const dlg = $("update-modal");
+  if (!dlg) return;
+  $("upd-close").onclick = () => dlg.close();
+  $("upd-later").onclick = () => dlg.close();
+  dlg.onclick = (e) => { if (e.target === dlg) dlg.close(); };
+  $("upd-skip").onclick = async () => {
+    if (!updateInfo || !updateInfo.latest) return;
+    try {
+      const ver = updateInfo.latest;
+      await sendUpdateAction({ action: "prefs", skip_version: ver });
+      dlg.close();
+      toast(t("update.toast_skipped", { ver }));
+    } catch (e) {
+      toast(e.message || t("update.status_error"));
+    }
+  };
+  $("upd-cancel").onclick = async () => {
+    try {
+      await sendUpdateAction({ action: "cancel" });
+    } catch (e) {
+      toast(e.message || t("update.status_error"));
+    }
+  };
+  $("upd-action").onclick = async () => {
+    if (!updateInfo) return;
+    try {
+      if (updateInfo.state === "ready") {
+        if (anyBusy()) { toast(t("update.busy_apply")); return; }
+        await sendUpdateAction({ action: "apply" });
+        toast(t("update.toast_restarting"));
+        waitUpdateReconnect();
+        return;
+      }
+      const res = await sendUpdateAction({ action: "download" });
+      if (res.state === "updated") {
+        toast(res.engine_changed ? t("update.toast_git_rebuild") : t("update.toast_git_ok"));
+      } else if (["downloading", "verifying", "extracting"].includes(res.state)) {
+        startUpdatePoll();
+      }
+    } catch (e) {
+      toast(e.message || t("update.status_error"));
+    }
+  };
+}
+
 function bindEvents() {
   initHoverTips();
   bindEmbedEvents();
@@ -3751,6 +4044,7 @@ function bindEvents() {
       };
     });
   }
+  bindUpdateEvents();
 
   $("lightbox").onclick = () => $("lightbox").close();
   $("preview-close").onclick = () => $("preview-modal").close();
@@ -3810,7 +4104,7 @@ function bindEvents() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); closePopovers(); setView("chat"); selectChat(newChatObj()); }
     if ((e.ctrlKey || e.metaKey) && e.key === ",") { e.preventDefault(); closePopovers(); if (activeView === "chat") setDrawer(!$("view-chat").classList.contains("drawer-open")); }
     if (e.key === "Escape") {
-      if ($("preview-modal").open || $("words-modal").open || $("lightbox").open || ($("lang-modal") && $("lang-modal").open)) return;
+      if ($("preview-modal").open || $("words-modal").open || $("lightbox").open || ($("lang-modal") && $("lang-modal").open) || ($("update-modal") && $("update-modal").open)) return;
       if (POPOVERS.some((id) => $(id) && !$(id).hidden)) { closePopovers(); return; }
       if (chatJob(chat)) stopChat(chat);
     }
@@ -3826,6 +4120,7 @@ async function boot() {
       paintComposerModel();
       renderAllRuntime();
       renderPanel();
+      renderUpdateUI();
       renderList();
       renderChat();
       renderSearchPop();

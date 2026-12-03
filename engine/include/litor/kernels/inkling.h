@@ -112,6 +112,7 @@ namespace litor::kernels
                     *v_taps_x = nullptr;
         int n_embd = 0;
         bool kv_q4 = false;
+        bool kv_q8t = false;
     };
     fn ink_kv_store(const ink_kv &a, const i32 *pos, int n_tokens, int n_head_kv,
                     int head_dim, int ring_rows, float clip, float eps,
@@ -143,6 +144,7 @@ namespace litor::kernels
 
         bool warp_decode = false;
         bool kv_q4 = false;
+        bool kv_q8t = false;
 
         int *q4_gm = nullptr;
 

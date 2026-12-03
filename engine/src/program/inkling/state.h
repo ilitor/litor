@@ -482,6 +482,16 @@ namespace
         return on && kv_q4_on(hp);
     }
 
+    fn kv_q8t_on(const hparams &hp) -> bool
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("LITOR_INK_KV_Q8T");
+            return !(v && *v == '0');
+        }();
+        return on && hp.head_dim == 128;
+    }
+
     fn full_kv_row_bytes(const hparams &hp) -> size_t
     {
         return kv_q4_on(hp) ? ink_kv_row_bytes_q4(hp.n_head_kv, hp.head_dim)
@@ -490,8 +500,9 @@ namespace
 
     fn full_kv_bytes(const hparams &hp, int rows) -> size_t
     {
-        const size_t n = kv_q4_on(hp) ? ((size_t)(rows + 31) & ~size_t(31))
-                                      : (size_t)rows;
+        const bool tiled = kv_q4_on(hp) || kv_q8t_on(hp);
+        const size_t n = tiled ? ((size_t)(rows + 31) & ~size_t(31))
+                               : (size_t)rows;
         return n * full_kv_row_bytes(hp);
     }
 
@@ -522,9 +533,12 @@ namespace
                 least = std::min(least, e->mapped);
             }
         if (least != SIZE_MAX)
+        {
+            const bool tiled = kv_q4_on(m.hp) || kv_q8t_on(m.hp);
             s.kv_rows = (int)std::min<size_t>(
-                s.n_ctx, kv_q4_on(m.hp) ? ((least / kv_row) & ~size_t(31))
-                                        : (least / kv_row));
+                s.n_ctx, tiled ? ((least / kv_row) & ~size_t(31))
+                               : (least / kv_row));
+        }
         return fits;
     }
 
@@ -628,7 +642,7 @@ namespace
         take(&s.tau, win);
         take(&s.attn_scratch,
              ink_attn_scratch_floats(attn_tokens, hp.n_head, hp.head_dim));
-        if (kv_q4_on(hp))
+        if (kv_q4_on(hp) || kv_q8t_on(hp))
         {
             const int lg_ctx = std::min(std::max(n_ctx, hp.n_swa), 262144);
             const size_t lg_n = (size_t)hp.n_head * ((size_t)(lg_ctx + 31) & ~size_t(31));
@@ -790,12 +804,13 @@ namespace
 
                 const bool swa = m.layers[hp.layer_of(layer_i)].swa;
                 const bool q4 = swa ? swa_kv_q4_on(hp) : kv_q4_on(hp);
+                const bool q8t = !swa && !q4 && kv_q8t_on(hp);
                 const size_t kv_row =
                     q4 ? ink_kv_row_bytes_q4(hp.n_head_kv, hp.head_dim)
                        : ink_kv_row_bytes(hp.n_head_kv, hp.head_dim);
                 const int raw_ring =
                     swa ? std::min(n_ctx, hp.n_swa + max_window) : n_ctx;
-                v.ring = q4 ? ((raw_ring + 31) & ~31) : raw_ring;
+                v.ring = (q4 || q8t) ? ((raw_ring + 31) & ~31) : raw_ring;
                 s.vram_bytes += 2 * ink_conv_ring * (kvdim + n) * sizeof(float);
                 if (s.elastic && !swa)
                 {

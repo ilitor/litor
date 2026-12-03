@@ -56,7 +56,7 @@ Resumo das medicoes em **RTX 3060 12 GB** e **GTX 1070 8 GB**. Dados detalhados 
   - **Model Hub** integrado com busca no Hugging Face, filtros por arquitetura, ficha tecnica e downloads retomaveis.
   - **Busca web autonoma** (`web_search` / `web_fetch`): o modelo decide quando consultar a web ou ler URLs e cita fontes inline.
   - **Deteccao automatica e pastas personalizadas**: escaneia automaticamente `models/`, `~/Models`, **Unsloth**, **LM Studio**, **Ollama** (manifests e blobs), **Hugging Face Hub**, **llama.cpp**, **Jan** e **GPT4All**, alem de pastas personalizadas no Painel (`POST /api/model-dirs`), CLI (`--models-dir`) ou `LITOR_MODEL_DIRS`.
-  - **Painel de telemetria ao vivo**: VRAM, RAM, temperatura, tok/s, uso exato de contexto, troca a quente de modelo, perfil (`basico`, `mediano`, `alto`), slots paralelos (`1 / 2 / 4 / 8`) e checkbox **Modo Turbo** opt-in (`POST /api/runtime`).
+  - **Painel de telemetria ao vivo**: VRAM, RAM, temperatura, tok/s, uso exato de contexto, troca a quente de modelo, perfil (`basico`, `mediano`, `alto`), slots paralelos (`1 / 2 / 4 / 8`), **seletor de Cache KV (`Q8 Lossless` / `Q4 256K Longo`)**, checkbox **Modo Turbo** opt-in (`POST /api/runtime`) e **verificador de atualizacoes via GitHub Releases** (opt-in, verificado por SHA-256, preserva `models/` e `data/`).
 
 ## Inicio rapido (Windows)
 
@@ -79,6 +79,8 @@ Opcoes de linha de comando:
 - `LITOR.bat --rapido` - pular menu e iniciar com a ultima configuracao salva.
 - `LITOR.bat --red` - escutar em `0.0.0.0` para acesso na rede local.
 - `LITOR.bat --turbo` / `--lossless` - ativar Modo Turbo v2 opt-in ou forcar modo 100% lossless.
+- `LITOR.bat --kv-q4` / `--kv-q8` - escolher `Q4 256K Longo` (Full-Attention Q4 + SWA Q8, economiza ~2 GB VRAM a 256K) ou cache KV `Q8 Lossless` padrao no Inkling.
+- `LITOR.bat --no-update-check` - desativar a verificacao de releases ao iniciar (ou alternar em **Painel -> Atualizacoes do LITOR**).
 
 ## Compilacao manual do motor CUDA
 
@@ -101,6 +103,7 @@ O servidor expoe APIs compativeis e o LITOR Studio em `http://127.0.0.1:8095`:
 - `GET /v1/models` e `GET /v1/telemetry` - modelos ativos e telemetria ao vivo.
 - `GET / POST /api/runtime` - troca a quente de modelo, perfil, contexto, slots paralelos e Modo Turbo.
 - `GET / POST /api/model-dirs` - listar pastas detectadas automaticamente e adicionar/remover/reescanear caminhos personalizados.
+- `GET / POST /api/update` - consultar GitHub Releases, ignorar versoes, configurar verificacao automatica, baixar/verificar SHA-256 e aplicar atualizacoes.
 - `GET /api/hf/search`, `GET /api/hf/downloads` - Model Hub do Hugging Face.
 
 ## Estrutura do projeto e idiomas

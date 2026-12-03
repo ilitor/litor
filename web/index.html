@@ -6,7 +6,7 @@
 <title>LITOR Studio</title>
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="web/vendor/katex/dist/katex.min.css">
-<link rel="stylesheet" href="web/styles.css?v=15">
+<link rel="stylesheet" href="web/styles.css?v=17">
 <script src="web/theme.js?v=2"></script>
 </head>
 <body>
@@ -44,6 +44,10 @@
       <div class="live-speed" id="live-speed" hidden>
         <span class="mono" id="live-speed-val">0.0</span><span>tok/s</span>
       </div>
+      <button class="update-pill" id="update-pill" type="button" hidden aria-haspopup="dialog" aria-controls="update-modal" data-tip="Nueva actualización de LITOR disponible" data-i18n-tip="update.pill_tip">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7"/></svg>
+        <span class="mono" id="update-pill-ver">v1.1.0</span>
+      </button>
       <button class="lang-btn" id="lang-btn" type="button" aria-haspopup="dialog" aria-controls="lang-modal" aria-label="Idioma" data-i18n-aria="top.lang_aria" data-tip="Idioma de la interfaz (EN / ES / PT)" data-i18n-tip="top.lang_tip">
         <span class="lang-btn__flag" id="lang-btn-flag" aria-hidden="true"></span>
         <span class="lang-btn__code mono" id="lang-btn-code">EN</span>
@@ -438,6 +442,10 @@
           <div class="qd-head"><span data-i18n="drawer.parallel">Solicitudes paralelas</span><span class="mono" id="qd-par-lbl">-</span></div>
           <div class="ctx-grid" id="qd-par"></div>
         </div>
+        <div class="qd-section" id="qd-kv-wrap">
+          <div class="qd-head"><span data-i18n="kv.title">Caché KV</span><span class="mono" id="qd-kv-lbl">Q8</span></div>
+          <div class="kv-grid" id="qd-kv"></div>
+        </div>
         <div class="qd-section">
           <label class="turbo-toggle" for="qd-turbo">
             <input type="checkbox" id="qd-turbo">
@@ -608,6 +616,12 @@
             </div>
           </div>
 
+          <div class="rp-block" id="p-kv-wrap">
+            <div class="rp-label"><span data-i18n="kv.title">Caché KV</span><span class="mono muted" id="p-kv-lbl">Q8</span></div>
+            <div class="kv-grid" id="p-kv"></div>
+            <span class="rp-hint" data-i18n="kv.hint">Q4 comprime solo el KV de atención full manteniendo SWA local en Q8 lossless, dejando más expertos en VRAM a 128K-256K.</span>
+          </div>
+
           <div class="rp-block">
             <label class="turbo-toggle" for="p-turbo">
               <input type="checkbox" id="p-turbo">
@@ -633,6 +647,25 @@
               <span class="api-item__k">Anthropic API</span>
               <code class="mono" id="api-anthropic">http://127.0.0.1:8095</code>
               <button class="btn-copy" data-copy-el="api-anthropic" type="button" data-i18n="panel.copy">Copiar</button>
+            </div>
+          </div>
+
+          <div class="upd-strip" id="p-upd-strip">
+            <div class="upd-strip__info">
+              <span class="upd-strip__title" data-i18n="update.panel_title">Actualizaciones de LITOR</span>
+              <span class="upd-strip__meta mono">
+                <span id="p-upd-ver">v1.1.0</span>
+                <span aria-hidden="true">·</span>
+                <span class="upd-strip__st" id="p-upd-status" data-st="ok" data-i18n="update.status_up_to_date">Al día</span>
+              </span>
+            </div>
+            <div class="upd-strip__acts">
+              <label class="upd-auto">
+                <input type="checkbox" id="p-upd-auto" checked>
+                <span data-i18n="update.panel_auto">Buscar al iniciar</span>
+              </label>
+              <button class="btn-ghost btn-xs" id="p-upd-check" type="button" data-i18n="update.panel_check">Buscar ahora</button>
+              <button class="btn-primary btn-primary--auto btn-xs" id="p-upd-open" type="button" hidden data-i18n="update.panel_review">Ver actualización</button>
             </div>
           </div>
         </article>
@@ -899,6 +932,49 @@
   </div>
 </dialog>
 
+<dialog class="modal upd-modal" id="update-modal" aria-labelledby="upd-title">
+  <div class="modal__box">
+    <div class="modal__head">
+      <h3 id="upd-title" data-i18n="update.modal_title">Actualización de LITOR</h3>
+      <button class="btn-icon btn-icon--sm" id="upd-close" type="button" aria-label="Cerrar" data-i18n-aria="drawer.close">
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l8 8M14 6l-8 8"/></svg>
+      </button>
+    </div>
+    <div class="upd-vers">
+      <div class="upd-ver">
+        <span class="upd-ver__k" data-i18n="update.cur_ver">Instalada</span>
+        <strong class="mono" id="upd-cur-ver">v1.1.0</strong>
+      </div>
+      <span class="upd-arrow mono" aria-hidden="true">-&gt;</span>
+      <div class="upd-ver upd-ver--new">
+        <span class="upd-ver__k" data-i18n="update.new_ver">Última versión</span>
+        <strong class="mono" id="upd-new-ver">v1.1.0</strong>
+      </div>
+    </div>
+    <div class="upd-meta mono muted" id="upd-meta"></div>
+    <pre class="upd-notes" id="upd-notes"></pre>
+    <p class="upd-safe" data-i18n="update.safe_note">Tus modelos, chats y configuración en data/ se conservan intactos.</p>
+    <div class="upd-prog" id="upd-prog-wrap" hidden>
+      <div class="upd-prog__row">
+        <span class="mono" id="upd-prog-lbl"></span>
+        <button class="btn-ghost btn-xs" id="upd-cancel" type="button" data-i18n="update.btn_cancel">Cancelar</button>
+      </div>
+      <div class="upd-prog__track"><div class="upd-prog__fill" id="upd-prog-fill"></div></div>
+    </div>
+    <div class="upd-msg" id="upd-msg" hidden></div>
+    <div class="modal__foot upd-foot">
+      <div class="modal__btns">
+        <button class="btn-ghost btn-xs" id="upd-skip" type="button" data-i18n="update.btn_skip">Omitir esta versión</button>
+        <a class="btn-ghost btn-xs upd-link" id="upd-gh" href="https://github.com/ilitor/litor/releases" target="_blank" rel="noopener noreferrer" data-i18n="update.btn_gh">Ver en GitHub</a>
+      </div>
+      <div class="modal__btns">
+        <button class="btn-ghost" id="upd-later" type="button" data-i18n="update.btn_later">Más tarde</button>
+        <button class="btn-primary btn-primary--auto" id="upd-action" type="button" data-i18n="update.btn_now">Descargar y actualizar</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
 <dialog class="modal" id="words-modal" aria-labelledby="words-title">
   <form method="dialog" class="modal__box">
     <div class="modal__head">
@@ -956,6 +1032,6 @@
 
 <script src="web/vendor/katex/dist/katex.min.js" defer></script>
 <script src="web/i18n.js?v=2" defer></script>
-<script src="web/app.js?v=17" defer></script>
+<script src="web/app.js?v=19" defer></script>
 </body>
 </html>

@@ -4328,6 +4328,8 @@ class Service:
         self.embedder = None
         self.embedder_lock = threading.Lock()
         self.hub_dl = None
+        self.updater = None
+        self.relaunch_args: list[str] = []
         self.restore_after_load = None
         self.stop_ids = end_token_ids(tokenizer)
 
@@ -5110,6 +5112,7 @@ class Service:
         profile, ctx_arg = rp.detect_profile_from_args(cur_args)
         parallel_arg = rp.detect_parallel_from_args(cur_args)
         turbo = rp.detect_turbo_from_args(cur_args, cur_env, is_qwen35=(self.model_arch == "qwen35"))
+        kv_mode = rp.detect_kv_mode_from_env(cur_env, is_lfm2=(self.model_arch in ("lfm2moe", "lfm2")), is_qwen35=(self.model_arch == "qwen35"))
         ctx = self.reported_ctx() or ctx_arg
         parallel = int(self.engine.info.get("batch_slots") or parallel_arg or 1)
         found = self.catalog.models() if self.catalog is not None else []
@@ -5137,6 +5140,8 @@ class Service:
             "ctx": ctx,
             "parallel": parallel,
             "turbo": turbo,
+            "kv_mode": kv_mode,
+            "kv_modes": list(rp.KV_MODES),
             "sampling_defaults": model_card_sampling(
                 self.model_arch,
                 True,
@@ -5153,6 +5158,44 @@ class Service:
         if getattr(self, "remember_model_in", None):
             return Path(self.remember_model_in).resolve().parent
         return ROOT / "data"
+
+    def updater_manager(self):
+        if self.updater is None:
+            from server.updater import UpdateManager
+            self.updater = UpdateManager(ROOT, self.model_dirs_data_dir())
+        return self.updater
+
+    def update_state(self, force: bool = False) -> dict:
+        return self.updater_manager().status(force=force)
+
+    def handle_update_action(self, body: dict) -> dict:
+        mgr = self.updater_manager()
+        act = str(body.get("action") or "check").strip().lower()
+        if act == "check":
+            return mgr.check(force=True)
+        if act == "prefs":
+            return mgr.set_prefs(
+                auto_check=body.get("auto_check") if isinstance(body.get("auto_check"), bool) else None,
+                skip_version=body.get("skip_version") if isinstance(body.get("skip_version"), str) else None,
+                clear_skip=bool(body.get("clear_skip")),
+            )
+        if act == "download":
+            return mgr.start_download()
+        if act == "cancel":
+            return mgr.cancel_download()
+        if act == "apply":
+            if any(getattr(self.engine, "slot_busy", ())) or self.jobs.any_running():
+                raise GpuBusy("a request is still running; try again when it has finished", retry_after=2)
+            res = self.unload()
+            if res == "busy":
+                raise GpuBusy("a request is still running; try again when it has finished", retry_after=2)
+            out = mgr.apply_staged(os.getpid(), self.relaunch_args)
+            def _delayed_exit():
+                time.sleep(0.8)
+                os._exit(0)
+            threading.Thread(target=_delayed_exit, daemon=True, name="litor-update-exit").start()
+            return out
+        raise ValueError(f"unknown update action: {act}")
 
     def model_dirs_state(self) -> dict:
         if self.catalog is not None:
@@ -5200,7 +5243,7 @@ class Service:
         st = self.runtime_state()
         return {**st["model_dirs"], "models": st["models"]}
 
-    def apply_runtime(self, model=None, profile=None, ctx=None, parallel=None, turbo=None) -> dict:
+    def apply_runtime(self, model=None, profile=None, ctx=None, parallel=None, turbo=None, kv_mode=None) -> dict:
         from server import runtime_profiles as rp
         self.last_request_at = time.time()
         with self.fifo:
@@ -5211,8 +5254,10 @@ class Service:
             cur_profile, cur_ctx = rp.detect_profile_from_args(cur_args)
             cur_parallel = rp.detect_parallel_from_args(cur_args)
             cur_turbo = rp.detect_turbo_from_args(cur_args, cur_env, is_qwen35=(self.model_arch == "qwen35"))
+            cur_kv = rp.detect_kv_mode_from_env(cur_env, is_lfm2=(self.model_arch in ("lfm2moe", "lfm2")), is_qwen35=(self.model_arch == "qwen35"))
             want_profile = rp.normalize_profile(profile) if profile is not None else cur_profile
             want_turbo = bool(turbo) if isinstance(turbo, bool) else cur_turbo
+            want_kv = rp.normalize_kv_mode(kv_mode) if kv_mode is not None else cur_kv
             target_name = model if isinstance(model, str) and model.strip() else self.model
             m = self.catalog.get(target_name) if self.catalog is not None else None
             if model is not None and m is None and target_name not in self.model_names():
@@ -5248,7 +5293,9 @@ class Service:
                 base_args, str(model_path), want_profile, want_ctx, model_size,
                 is_lfm2=is_lfm2, parallel=want_parallel, is_qwen35=is_qwen35, turbo=want_turbo,
             )
-            new_env = rp.apply_runtime_env(cur_env, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo)
+            if is_lfm2 or is_qwen35:
+                want_kv = "q8"
+            new_env = rp.apply_runtime_env(cur_env, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo, kv_mode=want_kv)
             if switching_model:
                 tdir = self.catalog.tokenizer_dir(m)
                 tok, template = pack_tokenizer(tdir), template_of(tdir, arch)
@@ -5282,7 +5329,7 @@ class Service:
                     saved = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
                     info_d = saved.get("info") if isinstance(saved.get("info"), dict) else {}
                     info_d["arch"] = arch
-                    saved.update(model=str(model_path), info=info_d, profile=want_profile, ctx=want_ctx, parallel=want_parallel, turbo=want_turbo)
+                    saved.update(model=str(model_path), info=info_d, profile=want_profile, ctx=want_ctx, parallel=want_parallel, turbo=want_turbo, kv_mode=want_kv)
                     p.write_text(json.dumps(saved, indent=2), encoding="utf-8")
                 except (OSError, ValueError):
                     pass
@@ -5292,7 +5339,7 @@ class Service:
                     if cp.is_file():
                         cfg = json.loads(cp.read_text(encoding="utf-8"))
                         cfg["args"] = rp.strip_parallel_args(new_args)
-                        cfg["env"] = rp.apply_runtime_env(cfg.get("env") if isinstance(cfg.get("env"), dict) else {}, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo)
+                        cfg["env"] = rp.apply_runtime_env(cfg.get("env") if isinstance(cfg.get("env"), dict) else {}, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo, kv_mode=want_kv)
                         if want_parallel > 1:
                             cfg["parallel"] = want_parallel
                         else:
@@ -7743,6 +7790,12 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.model_dirs_state())
                 return
+            if path == "/api/update":
+                if self._authorized():
+                    qs = parse_qs(urlsplit(self.path).query)
+                    force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+                    self._json(200, svc.update_state(force=force))
+                return
             if path == "/api/stats":
                 if self._authorized():
                     self._json(200, svc.stats_state())
@@ -7890,6 +7943,7 @@ def make_handler(svc: Service):
                         "metrics": svc.metrics(all_requests=all_reqs),
                         "runtime": svc.runtime_state(),
                         "status": svc.v1_status(),
+                        "update": svc.update_state(),
                     })
                 return
             if path in ("", "/full") or (path == "/api-monitor" and svc.api_monitor):
@@ -8035,10 +8089,25 @@ def make_handler(svc: Service):
             if path == "/config":
                 self._config_post()
                 return
-            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs") and not self._control_body():
+            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs", "/api/update") and not self._control_body():
                 return
 
-            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs") and not self._own_page("the runtime can be changed"):
+            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs", "/api/update") and not self._own_page("the runtime can be changed"):
+                return
+
+            if path == "/api/update":
+                try:
+                    body = json.loads(getattr(self, "control", b"") or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError("expected JSON object")
+                    res = svc.handle_update_action(body)
+                    self._json(200, res)
+                except ValueError as e:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                except (GpuBusy, EngineStarting, EngineDied, EngineStuck) as e:
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                except OSError as e:
+                    self._json(500, {"error": {"type": "server_error", "message": str(e)}})
                 return
 
             if path == "/api/model-dirs":
@@ -8065,6 +8134,7 @@ def make_handler(svc: Service):
                         body.get("ctx"),
                         body.get("parallel"),
                         body.get("turbo"),
+                        body.get("kv_mode"),
                     )
                     self._json(200, res)
                 except ValueError as e:
@@ -9885,6 +9955,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)
+    svc.relaunch_args = []
+    if a.host not in ("127.0.0.1", "localhost", "::1"):
+        svc.relaunch_args.append("--red")
+    if not a.open:
+        svc.relaunch_args.append("--no-browser")
+    svc.updater_manager().start_background_check()
     httpd = serve(svc, host=a.host, port=a.port)
     bound_port = httpd.server_address[1]
     svc.start_idle_unload()
