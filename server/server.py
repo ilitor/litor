@@ -5111,8 +5111,9 @@ class Service:
         cur_env = dict(self.engine.spawn[4]) if (getattr(self.engine, "spawn", None) and len(self.engine.spawn) > 4 and isinstance(self.engine.spawn[4], dict)) else {}
         profile, ctx_arg = rp.detect_profile_from_args(cur_args)
         parallel_arg = rp.detect_parallel_from_args(cur_args)
-        turbo = rp.detect_turbo_from_args(cur_args, cur_env, is_qwen35=(self.model_arch == "qwen35"))
-        kv_mode = rp.detect_kv_mode_from_env(cur_env, is_lfm2=(self.model_arch in ("lfm2moe", "lfm2")), is_qwen35=(self.model_arch == "qwen35"))
+        is_q4_cur = self.model_arch == "qwen4exp"
+        turbo = rp.detect_turbo_from_args(cur_args, cur_env, is_qwen35=(self.model_arch == "qwen35"), is_qwen4=is_q4_cur)
+        kv_mode = rp.detect_kv_mode_from_env(cur_env, is_lfm2=(self.model_arch in ("lfm2moe", "lfm2")), is_qwen35=(self.model_arch == "qwen35"), is_qwen4=is_q4_cur, args=cur_args)
         ctx = self.reported_ctx() or ctx_arg
         parallel = int(self.engine.info.get("batch_slots") or parallel_arg or 1)
         found = self.catalog.models() if self.catalog is not None else []
@@ -5149,6 +5150,7 @@ class Service:
             ),
             "profiles": [rp.PROFILES[k] for k in rp.PROFILE_ORDER],
             "contexts": list(rp.CONTEXT_OPTIONS),
+            "qwen4_contexts": list(rp.QWEN4_CONTEXT_OPTIONS),
             "parallels": list(rp.PARALLEL_OPTIONS),
             "models": models,
             "model_dirs": self.model_dirs_state(),
@@ -5253,8 +5255,8 @@ class Service:
             cur_env = dict(self.engine.spawn[4]) if (getattr(self.engine, "spawn", None) and len(self.engine.spawn) > 4 and isinstance(self.engine.spawn[4], dict)) else {}
             cur_profile, cur_ctx = rp.detect_profile_from_args(cur_args)
             cur_parallel = rp.detect_parallel_from_args(cur_args)
-            cur_turbo = rp.detect_turbo_from_args(cur_args, cur_env, is_qwen35=(self.model_arch == "qwen35"))
-            cur_kv = rp.detect_kv_mode_from_env(cur_env, is_lfm2=(self.model_arch in ("lfm2moe", "lfm2")), is_qwen35=(self.model_arch == "qwen35"))
+            cur_turbo = rp.detect_turbo_from_args(cur_args, cur_env, is_qwen35=(self.model_arch == "qwen35"), is_qwen4=(self.model_arch == "qwen4exp"))
+            cur_kv = rp.detect_kv_mode_from_env(cur_env, is_lfm2=(self.model_arch in ("lfm2moe", "lfm2")), is_qwen35=(self.model_arch == "qwen35"), is_qwen4=(self.model_arch == "qwen4exp"), args=cur_args)
             want_profile = rp.normalize_profile(profile) if profile is not None else cur_profile
             want_turbo = bool(turbo) if isinstance(turbo, bool) else cur_turbo
             want_kv = rp.normalize_kv_mode(kv_mode) if kv_mode is not None else cur_kv
@@ -5276,26 +5278,30 @@ class Service:
                 arch = self.model_arch or "inkling2"
             is_lfm2 = arch in ("lfm2moe", "lfm2")
             is_qwen35 = arch == "qwen35"
+            is_qwen4 = arch == "qwen4exp"
             switching_model = m is not None and m.id not in self.model_names()
-            want_parallel = rp.normalize_parallel(parallel if parallel is not None else cur_parallel, is_lfm2=is_lfm2, is_qwen35=is_qwen35)
+            want_parallel = rp.normalize_parallel(parallel if parallel is not None else cur_parallel, is_lfm2=is_lfm2, is_qwen35=is_qwen35, is_qwen4=is_qwen4)
             raw_ctx = ctx
-            if switching_model and (raw_ctx is None or (is_qwen35 and int(raw_ctx) == cur_ctx and self.model_arch != "qwen35")):
+            if switching_model and (raw_ctx is None or ((is_qwen35 or is_qwen4) and int(raw_ctx) == cur_ctx and self.model_arch != arch)):
                 raw_ctx = None
             elif raw_ctx is None:
                 raw_ctx = rp.PROFILES[want_profile]["default_ctx"] if profile is not None else cur_ctx
+            if is_lfm2:
+                want_kv = "q8"
             want_ctx = rp.normalize_ctx(
                 raw_ctx,
                 want_profile, is_lfm2=is_lfm2, is_qwen35=is_qwen35, model_bytes=model_size,
-                parallel=want_parallel,
+                parallel=want_parallel, is_qwen4=is_qwen4, kv_mode=want_kv,
             )
+            if is_qwen4 and int(want_ctx) > 524288 and rp.gpu_total_mib() <= 18000:
+                want_kv = "q4"
             base_args = self.catalog.base_args if self.catalog is not None else cur_args
             new_args = rp.apply_runtime_args(
                 base_args, str(model_path), want_profile, want_ctx, model_size,
                 is_lfm2=is_lfm2, parallel=want_parallel, is_qwen35=is_qwen35, turbo=want_turbo,
+                is_qwen4=is_qwen4, kv_mode=want_kv,
             )
-            if is_lfm2 or is_qwen35:
-                want_kv = "q8"
-            new_env = rp.apply_runtime_env(cur_env, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo, kv_mode=want_kv)
+            new_env = rp.apply_runtime_env(cur_env, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo, kv_mode=want_kv, is_qwen4=is_qwen4)
             if switching_model:
                 tdir = self.catalog.tokenizer_dir(m)
                 tok, template = pack_tokenizer(tdir), template_of(tdir, arch)
@@ -5339,7 +5345,7 @@ class Service:
                     if cp.is_file():
                         cfg = json.loads(cp.read_text(encoding="utf-8"))
                         cfg["args"] = rp.strip_parallel_args(new_args)
-                        cfg["env"] = rp.apply_runtime_env(cfg.get("env") if isinstance(cfg.get("env"), dict) else {}, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo, kv_mode=want_kv)
+                        cfg["env"] = rp.apply_runtime_env(cfg.get("env") if isinstance(cfg.get("env"), dict) else {}, is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=want_turbo, kv_mode=want_kv, is_qwen4=is_qwen4)
                         if want_parallel > 1:
                             cfg["parallel"] = want_parallel
                         else:
@@ -5770,9 +5776,27 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
+    def _qwen4_template_kwargs(self, kwargs: dict) -> dict:
+        tpl_src = getattr(self.template, "source", "") or ""
+        if self.model_arch != "qwen4exp" and "Supported efforts are xhigh, high, low and off" not in tpl_src:
+            return kwargs
+        kw = dict(kwargs)
+        eff = kw.get("reasoning_effort")
+        eff_s = str(eff).strip().lower() if eff is not None else ""
+        if kw.get("enable_thinking") is False or eff_s in ("off", "none", "minimal", "disabled", "false"):
+            kw["enable_thinking"] = False
+            kw.pop("reasoning_effort", None)
+            return kw
+        if eff_s == "medium":
+            kw["reasoning_effort"] = "high"
+        elif eff_s and eff_s not in ("xhigh", "high", "low"):
+            kw["reasoning_effort"] = "high"
+        return kw
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         if self.family == "inkling2":
             return self.template.render(messages, tools=tools, **inkling_family.template_kwargs(kwargs))
+        kwargs = self._qwen4_template_kwargs(kwargs)
         if "bos_token" not in kwargs and "bos_token" in getattr(self.template, "source", ""):
             bos_id = (getattr(self.tok, "special_ids", None) or {}).get("tokenizer.ggml.bos_token_id")
             if isinstance(bos_id, int) and 0 <= bos_id < len(self.tok.tokens):
@@ -5997,7 +6021,8 @@ class Service:
             req["litor_prefix"] = self.resolve_prefix(req["litor_prefix"], messages, tools, kwargs, ids, bool(images))
         tpl_src = getattr(self.template, "source", None)
         can_think = self.family == "inkling2" or not isinstance(tpl_src, str) or "<think>" in tpl_src
-        return ids, can_think and (kwargs.get("enable_thinking", True) is not False), max_new
+        qkw = self._qwen4_template_kwargs(kwargs)
+        return ids, can_think and (qkw.get("enable_thinking", True) is not False), max_new
 
     PREFIX_END = "\u0001litor-prefix-end\u0001"
 
@@ -6025,10 +6050,11 @@ class Service:
 
         def head_ids(msgs):
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
-            effort = kwargs.get("reasoning_effort")
-            off = kwargs.get("enable_thinking") is False
-            kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+            qkw = self._qwen4_template_kwargs(kwargs)
+            effort = qkw.get("reasoning_effort")
+            off = qkw.get("enable_thinking") is False
+            kw = ({k: v for k, v in qkw.items() if k not in ("reasoning_effort", "enable_thinking")}
+                  if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(qkw))
             kw["add_generation_prompt"] = False
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)

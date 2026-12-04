@@ -20,7 +20,7 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:138.0) Gecko/20100101
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 SPLIT_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.I)
 QUANT_RE = re.compile(
-    r"(UD-[A-Z0-9_]+|AD-[A-Z0-9_]+|NVFP4|MXFP4|PTQ[0-9]_[A-Z0-9_]+|IQ[0-9]_[A-Z0-9]+|Q[0-9]_[A-Z0-9_]+|BF16|F16|F32)",
+    r"(UD-[A-Z0-9_]+|AD-[A-Z0-9_]+|NVFP4|MXFP4|PTQ[0-9]_[A-Z0-9_]+|PQ[0-9]_[A-Z0-9_]+|IQ[0-9]_[A-Z0-9]+|Q[0-9]_[A-Z0-9_]+|BF16|F16|F32)",
     re.I,
 )
 
@@ -30,11 +30,12 @@ VERIFIED_AUTHORS = {
     "prism-ml",
 }
 
-SUPPORTED_CHAT_ARCHS = {"inkling2", "inkling2_loop", "lfm2moe", "lfm2", "qwen35"}
+SUPPORTED_CHAT_ARCHS = {"inkling2", "inkling2_loop", "lfm2moe", "lfm2", "qwen35", "qwen4exp"}
 SUPPORTED_EMBED_ARCHS = {"mistral_contrastive"}
 INKLING_BAD_QUANTS = {"IQ3_S", "IQ1_M"}
 LFM2_BAD_QUANTS = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "NVFP4", "MXFP4"}
-QWEN35_OK_QUANTS = {"Q2_0", "Q4_0"}
+QWEN35_OK_QUANTS = {"Q2_0", "PQ2_0", "PTQ1_0", "Q4_0"}
+SPLIT_PARTS_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.I)
 
 EXPAND_PARAMS = (
     "expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=lastModified"
@@ -43,6 +44,7 @@ EXPAND_PARAMS = (
 )
 
 RECOMMENDED_QUERIES = (
+    ("Qwen4-35B-A3B", 6),
     ("Inkling-2-Mini", 8),
     ("Ternary-Bonsai", 4),
     ("Mistral-Multimodal-Embed-1B", 4),
@@ -86,6 +88,8 @@ def _infer_arch(repo_id: str, gguf: dict, tags: list[str]) -> str:
         return arch
     low = repo_id.lower()
     tset = {str(t).lower() for t in (tags or ())}
+    if "qwen4" in low or "qwen3.8-flash-next" in low or "qwen4_moe" in tset or "qwen4exp" in tset:
+        return "qwen4exp"
     if "mistral-multimodal-embed" in low or "clipstral" in low or "mistral_contrastive" in tset:
         return "mistral_contrastive"
     if "inkling-2" in low or "inkling2" in low:
@@ -359,14 +363,20 @@ def _classify_gguf_file(path: str, size: int, arch: str, repo_compat: bool, kind
         role = "mmproj"
         compat = arch in ("inkling2", "inkling2_loop")
         why = "" if compat else "proyector de visión (solo modelos Inkling-2)"
-    elif low.startswith(("dspark", "dflash")):
+    elif low.startswith(("dspark", "dflash", "mtp-")):
         role = "draft"
         compat = False
-        why = "archivo auxiliar de draft (no es el modelo principal)"
+        why = "archivo auxiliar de draft/MTP (no es el modelo principal)"
     elif SPLIT_RE.search(filename):
-        role = "split"
-        compat = False
-        why = "GGUF dividido en múltiples partes (LITOR lee archivos únicos)"
+        m_sp = SPLIT_PARTS_RE.match(filename)
+        if arch == "qwen4exp" and m_sp and int(m_sp.group(2)) == 1:
+            role = "model"
+            compat = repo_compat
+            why = ""
+        else:
+            role = "split"
+            compat = False
+            why = "GGUF dividido en múltiples partes (se descarga desde la parte 1 en Qwen4)"
     elif not repo_compat:
         compat = False
         why = f"arquitectura {arch or 'desconocida'} aún no soportada por litor-engine"
@@ -378,7 +388,7 @@ def _classify_gguf_file(path: str, size: int, arch: str, repo_compat: bool, kind
         why = f"cuantización {quant} no soportada en LFM2"
     elif arch == "qwen35" and quant not in QWEN35_OK_QUANTS:
         compat = False
-        why = f"cuantización {quant} no soportada en qwen35 (usá Q2_0 o Q4_0)"
+        why = f"cuantización {quant} no soportada en qwen35 (usá PTQ1_0, PQ2_0, Q2_0 o Q4_0)"
 
     local_id = installed_map.get(filename.lower())
     url = f"{HF_WEB}/{repo_id}/resolve/main/{urllib.parse.quote(path, safe='/')}"
@@ -426,6 +436,20 @@ def model_detail(repo_id: str, installed_map: dict[str, str] | None = None) -> d
 
     meta, tree, readme = raw
     summary = _summarize_repo(meta, set(imap))
+    split_sizes: dict[tuple[str, int], int] = {}
+    for entry in (tree or ()):
+        if entry.get("type") != "file":
+            continue
+        p = str(entry.get("path") or "")
+        if not p.lower().endswith(".gguf"):
+            continue
+        fn_only = p.rsplit("/", 1)[-1]
+        m_sp = SPLIT_PARTS_RE.match(fn_only)
+        if m_sp:
+            parent = p.rsplit("/", 1)[0] if "/" in p else ""
+            key = (f"{parent}/{m_sp.group(1)}".lstrip("/"), int(m_sp.group(3)))
+            sz = int(entry.get("size") or (entry.get("lfs") or {}).get("size") or 0)
+            split_sizes[key] = split_sizes.get(key, 0) + sz
     files = []
     for entry in (tree or ()):
         if entry.get("type") != "file":
@@ -433,7 +457,14 @@ def model_detail(repo_id: str, installed_map: dict[str, str] | None = None) -> d
         p = str(entry.get("path") or "")
         if not p.lower().endswith(".gguf"):
             continue
+        fn_only = p.rsplit("/", 1)[-1]
+        m_sp = SPLIT_PARTS_RE.match(fn_only)
+        if summary["arch"] == "qwen4exp" and m_sp and int(m_sp.group(2)) > 1:
+            continue
         sz = int(entry.get("size") or (entry.get("lfs") or {}).get("size") or 0)
+        if summary["arch"] == "qwen4exp" and m_sp and int(m_sp.group(2)) == 1:
+            parent = p.rsplit("/", 1)[0] if "/" in p else ""
+            sz = split_sizes.get((f"{parent}/{m_sp.group(1)}".lstrip("/"), int(m_sp.group(3))), sz)
         files.append(_classify_gguf_file(p, sz, summary["arch"], summary["compatible"], summary["kind"], imap, rid))
 
     def file_rank(f: dict):
@@ -498,52 +529,74 @@ class HubDownloader:
             self._cancels[job_id] = cancel_ev
 
         def worker():
-            dest = self.models_dir / filename
-            part = dest.with_name(dest.name + ".part")
+            m_sp = SPLIT_PARTS_RE.match(filename)
+            if m_sp and int(m_sp.group(2)) == 1 and int(m_sp.group(3)) > 1:
+                parent = path.rsplit("/", 1)[0] if "/" in path else ""
+                stem, total_parts = m_sp.group(1), int(m_sp.group(3))
+                items = [
+                    (
+                        f"{parent}/{stem}-{idx:05d}-of-{total_parts:05d}.gguf".lstrip("/"),
+                        f"{stem}-{idx:05d}-of-{total_parts:05d}.gguf",
+                    )
+                    for idx in range(1, total_parts + 1)
+                ]
+            else:
+                items = [(path, filename)]
             try:
                 self.models_dir.mkdir(parents=True, exist_ok=True)
                 if kind == "embed":
                     from server.clipstral import ensure_tokenizer_file
                     ensure_tokenizer_file(None, self.data_dir / "clipstral")
-                have = part.stat().st_size if part.exists() else 0
-                headers = {"User-Agent": USER_AGENT}
-                if have:
-                    headers["Range"] = f"bytes={have}-"
-                req = urllib.request.Request(dl_url, headers=headers)
                 from server import websearch
-                with websearch.safe_public_urlopen(req, timeout=60) as r:
-                    if have and r.status != 206:
-                        have = 0
-                    total = have + int(r.headers.get("Content-Length", 0))
-                    free = shutil.disk_usage(self.models_dir).free
-                    if total > have and (total - have) > free:
-                        raise OSError(f"espacio insuficiente en disco ({(total - have) / (1 << 30):.1f} GB requeridos, {free / (1 << 30):.1f} GB libres)")
-                    with self._lock:
-                        self._jobs[job_id]["total"] = total
-                        self._jobs[job_id]["done"] = have
-                    t0 = time.monotonic()
-                    done = have
-                    with open(part, "ab" if have else "wb") as f:
-                        while True:
-                            if cancel_ev.is_set():
+                done_prev = 0
+                t0 = time.monotonic()
+                for item_path, item_name in items:
+                    dest = self.models_dir / item_name
+                    if dest.is_file() and dest.stat().st_size > 0:
+                        done_prev += dest.stat().st_size
+                        continue
+                    part = dest.with_name(dest.name + ".part")
+                    item_url = f"{HF_WEB}/{repo}/resolve/main/{urllib.parse.quote(item_path, safe='/')}"
+                    have = part.stat().st_size if part.exists() else 0
+                    headers = {"User-Agent": USER_AGENT}
+                    if have:
+                        headers["Range"] = f"bytes={have}-"
+                    req = urllib.request.Request(item_url, headers=headers)
+                    with websearch.safe_public_urlopen(req, timeout=60) as r:
+                        if have and r.status != 206:
+                            have = 0
+                        item_total = have + int(r.headers.get("Content-Length", 0))
+                        free = shutil.disk_usage(self.models_dir).free
+                        if item_total > have and (item_total - have) > free:
+                            raise OSError(f"espacio insuficiente en disco ({(item_total - have) / (1 << 30):.1f} GB requeridos, {free / (1 << 30):.1f} GB libres)")
+                        with self._lock:
+                            self._jobs[job_id]["total"] = done_prev + item_total
+                            self._jobs[job_id]["done"] = done_prev + have
+                        done_cur = have
+                        with open(part, "ab" if have else "wb") as f:
+                            while True:
+                                if cancel_ev.is_set():
+                                    with self._lock:
+                                        self._jobs[job_id]["status"] = "cancelled"
+                                        self._jobs[job_id]["speed_mbs"] = 0.0
+                                    return
+                                chunk = r.read(2 << 20)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                done_cur += len(chunk)
+                                dt = max(time.monotonic() - t0, 1e-3)
+                                tot_cur = done_prev + done_cur
+                                tot_all = done_prev + (item_total or done_cur)
                                 with self._lock:
-                                    self._jobs[job_id]["status"] = "cancelled"
-                                    self._jobs[job_id]["speed_mbs"] = 0.0
-                                return
-                            chunk = r.read(2 << 20)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            done += len(chunk)
-                            dt = max(time.monotonic() - t0, 1e-3)
-                            with self._lock:
-                                self._jobs[job_id].update(
-                                    done=done,
-                                    total=total or done,
-                                    pct=round(100.0 * done / max(total, 1), 1),
-                                    speed_mbs=round((done - have) / dt / (1 << 20), 2),
-                                )
-                part.replace(dest)
+                                    self._jobs[job_id].update(
+                                        done=tot_cur,
+                                        total=tot_all,
+                                        pct=round(100.0 * tot_cur / max(tot_all, 1), 1),
+                                        speed_mbs=round((tot_cur - have) / dt / (1 << 20), 2),
+                                    )
+                    part.replace(dest)
+                    done_prev += dest.stat().st_size
                 with self._lock:
                     self._jobs[job_id].update(status="done", pct=100.0, speed_mbs=0.0, error="")
             except Exception as e:

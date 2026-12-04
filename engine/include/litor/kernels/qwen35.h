@@ -20,12 +20,14 @@ namespace litor::kernels
                                  int n_parts, int n_in, void *dst);
 
     bool qwen35_q2_is_t128(const void *src, int n_in, int n_out);
+    bool qwen35_is_t128(int ggml_type, const void *src, int n_in, int n_out);
     size_t qwen35_t128_bytes(int n_in, int n_out);
     void qwen35_repack_t128(const void *src, int n_in, int n_out, void *dst);
     void qwen35_repack_t128_concat(const void *const *srcs, const int *n_outs,
-                                   int n_parts, int n_in, void *dst);
+                                   int n_parts, int n_in, void *dst,
+                                   int ggml_type = 42);
     void qwen35_repack_t128_rows(const void *src, int n_in, const int32_t *rows,
-                                 int n_rows, void *dst);
+                                 int n_rows, void *dst, int ggml_type = 42);
 
     void qwen35_rms_norm(const float *x, const float *gamma, float *out, int n_cols,
                          int n_rows, float eps, void *stream);
@@ -55,12 +57,23 @@ namespace litor::kernels
     void qwen35_rope(float *x, int rows, int head_dim, int n_rot, float rope_base,
                      const int32_t *pos, void *stream);
 
+    size_t qwen35_kv_row_bytes(int kv_dim, int kv_mode);
+
     void qwen35_attn_prep_append(const float *q_full, const float *k_in,
                                  const float *v_in, const float *q_norm,
                                  const float *k_norm, float *q_out, void *k_cache,
                                  void *v_cache, const int32_t *pos, int n_tokens,
                                  int n_head, int n_head_kv, int head_dim, int n_rot,
                                  float eps, float rope_base, bool q8, void *stream);
+
+    void qwen35_attn_prep_append_kv(const float *q_full, const float *k_in,
+                                    const float *v_in, const float *q_norm,
+                                    const float *k_norm, float *q_out,
+                                    void *k_cache, void *v_cache,
+                                    const int32_t *pos, int n_tokens, int n_head,
+                                    int n_head_kv, int head_dim, int n_rot,
+                                    float eps, float rope_base, int kv_mode,
+                                    void *stream);
 
     void qwen35_attn_prep_append_f16(const void *q_full_f16, const void *k_in_f16,
                                      const void *v_in_f16, const float *q_norm,
@@ -70,6 +83,16 @@ namespace litor::kernels
                                      int n_head_kv, int head_dim, int n_rot,
                                      float eps, float rope_base, bool q8,
                                      void *stream);
+
+    void qwen35_attn_prep_append_f16_kv(const void *q_full_f16,
+                                        const void *k_in_f16,
+                                        const void *v_in_f16, const float *q_norm,
+                                        const float *k_norm, float *q_out,
+                                        void *k_cache, void *v_cache,
+                                        const int32_t *pos, int n_tokens,
+                                        int n_head, int n_head_kv, int head_dim,
+                                        int n_rot, float eps, float rope_base,
+                                        int kv_mode, void *stream);
 
     void qwen35_attn_gate(const float *attn, const float *q_full, float *out,
                           int n_head_rows, int head_dim, void *stream);
@@ -166,10 +189,21 @@ namespace litor::kernels
                                  int n_head_kv, int n_ctx, float scale, bool q8,
                                  void *scratch, void *stream);
 
+    void qwen35_attention_decode_kv(const float *q, const void *k_cache,
+                                    const void *v_cache, const int32_t *pos,
+                                    float *out, int n_tokens, int n_head,
+                                    int n_head_kv, int n_ctx, float scale,
+                                    int kv_mode, void *scratch, void *stream);
+
     void qwen35_attention_prefill(const float *q, const void *k_cache,
                                   const void *v_cache, int first, int n_tokens,
                                   int n_head, int n_head_kv, float scale, bool q8,
                                   float *out, void *stream);
+
+    void qwen35_attention_prefill_kv(const float *q, const void *k_cache,
+                                     const void *v_cache, int first, int n_tokens,
+                                     int n_head, int n_head_kv, float scale,
+                                     int kv_mode, float *out, void *stream);
 
     void qwen35_gdn_prefill(float *state, float *conv, const float *ab,
                             const float *dt, const float *ssm_a, float *out,

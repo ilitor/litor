@@ -387,6 +387,35 @@ __global__ void sampler_full_vocab_kernel(const float* __restrict__ logits, int 
     const float mx = sv[0];
     const int best_id = si[0] < n_vocab ? si[0] : 0;
     const float thr = p.min_p > 0.0f ? (mx + logf(p.min_p)) : __int_as_float(0xff800000);
+    if (p.gumbel) {
+        float gb = __int_as_float(0xff800000);
+        int gi = best_id;
+        for (int v = tid; v < n_vocab; v += blockDim.x) {
+            const float s = score(v);
+            if (s < thr) continue;
+            const float g = (float) ((double) (s - mx) * (double) inv_t -
+                                     log(gumbel_exp(p.seed, p.counter + (uint64_t) t, (uint32_t) v)));
+            if (g > gb || (g == gb && v < gi)) { gb = g; gi = v; }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, gb, off);
+            const int oi = __shfl_down_sync(0xFFFFFFFFu, gi, off);
+            if (ov > gb || (ov == gb && oi < gi)) { gb = ov; gi = oi; }
+        }
+        if (lane == 0) { sv[warp] = gb; si[warp] = gi; }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+            int wi = lane < nw ? si[lane] : n_vocab;
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
+                const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) out[t] = wi < n_vocab ? wi : best_id;
+        }
+        return;
+    }
     float ls = 0.0f;
     for (int v = tid; v < n_vocab; v += blockDim.x) {
         const float s = score(v);
@@ -1190,7 +1219,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
-    } else if (p.top_k <= 0 && (p.top_p <= 0.0f || p.top_p >= 1.0f) && !p.gumbel) {
+    } else if (p.top_k <= 0 && (p.top_p <= 0.0f || p.top_p >= 1.0f)) {
         sampler_full_vocab_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, n_tokens, history, history_len, p, out);
     } else if (sampled_path() == SampledPath::Old) {

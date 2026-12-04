@@ -153,7 +153,7 @@
   "turbo.short_sub": "Boosts Inkling decode & prefill with minimal quality loss. Off = 100% lossless.",
   "turbo.full_title": "Turbo Mode (L2-RMS pruning + Q4 attention)",
   "turbo.full_pill": "high tok/s",
-  "turbo.full_sub": "Layer-aware L2-RMS routing + prefill zero-skip + outer cold cap + NVFP4 compaction on Inkling MoE (and spec 5 on Bonsai). Off = 100% lossless.",
+  "turbo.full_sub": "Layer-aware L2-RMS routing + prefill zero-skip + outer cold cap + NVFP4 compaction on Inkling MoE (100% lossless overlap on Qwen4 and spec 5 on Bonsai). Off = 100% lossless.",
   "profile.basico.label": "Basic",
   "profile.basico.tag": "Light · leaves room for the system",
   "profile.mediano.label": "Balanced",

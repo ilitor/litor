@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(litor VERSION 1.0.0 LANGUAGES CXX)
+project(litor VERSION 1.0.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -54,7 +54,9 @@ add_library(litor_kernels STATIC
   src/kernels/cuda/inkling_experts.cu
   src/kernels/cuda/lfm2_kernels.cu
   src/kernels/cuda/clipstral_kernels.cu
-  src/kernels/cuda/qwen35_kernels.cu)
+  src/kernels/cuda/qwen35_kernels.cu
+  src/kernels/cuda/qwen4_kernels.cu
+  src/program/qwen4/q4_cpu_avx2.cpp)
 target_include_directories(litor_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
 target_link_libraries(litor_kernels PUBLIC litor_core)
 set_source_files_properties(
@@ -62,6 +64,15 @@ set_source_files_properties(
   src/kernels/cuda/dense.cu
   src/kernels/cuda/qwen35_kernels.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+if(MSVC)
+  set_source_files_properties(
+    src/program/qwen4/q4_cpu_avx2.cpp
+    PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+  set_source_files_properties(
+    src/program/qwen4/q4_cpu_avx2.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+endif()
 
 add_executable(litor-engine src/program/inkling.cpp)
 if(MSVC)

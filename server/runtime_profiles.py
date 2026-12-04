@@ -28,12 +28,36 @@ def gpu_total_mib() -> int:
     return _GPU_VRAM_MIB
 
 
-def qwen35_ctx_limit(model_bytes: int = 0, gpu_mib: int | None = None, parallel: int = 1) -> int:
+def qwen35_ctx_limit(
+    model_bytes: int = 0,
+    gpu_mib: int | None = None,
+    parallel: int = 1,
+    kv_mode: str = "q8",
+) -> int:
     vram_mib = int(gpu_mib) if (isinstance(gpu_mib, (int, float)) and gpu_mib > 0) else gpu_total_mib()
-    weights_mib = (int(model_bytes) // MIB) if model_bytes > 0 else 7600
     slots = max(1, min(int(parallel or 1), 8))
+    if normalize_kv_mode(kv_mode) == "q4":
+        weights_mib = max(6700, min(int(model_bytes) // MIB, 7400)) if model_bytes > 0 else 6800
+        kv_avail = vram_mib - weights_mib - 1500 - slots * 420
+        per_slot = kv_avail // slots
+        if per_slot >= 5200:
+            return 262144
+        if per_slot >= 2700:
+            return 131072
+        if per_slot >= 1450:
+            return 65536
+        if per_slot >= 720:
+            return 32768
+        if per_slot >= 360:
+            return 16384
+        if per_slot >= 180:
+            return 8192
+        return 4096
+    weights_mib = (int(model_bytes) // MIB) if model_bytes > 0 else 7600
     kv_avail = vram_mib - weights_mib - 2200 - slots * 165
     per_slot = kv_avail // slots
+    if per_slot >= 10000:
+        return 262144
     if per_slot >= 5200:
         return 131072
     if per_slot >= 2950:
@@ -81,6 +105,7 @@ PROFILES = {
 
 PROFILE_ORDER = ("basico", "mediano", "alto")
 CONTEXT_OPTIONS = (32768, 65536, 131072, 262144)
+QWEN4_CONTEXT_OPTIONS = (32768, 65536, 131072, 262144, 524288, 1048576)
 PARALLEL_OPTIONS = (1, 2, 4, 8)
 KV_MODES = ("q8", "q4")
 DEFAULT_PARALLEL = 4
@@ -111,6 +136,20 @@ TURBO_INKLING_ENV = {
     "LITOR_INK_COLD_MASS": "0.30",
     "LITOR_INK_EXP_NVFP4": "1",
 }
+LOSSLESS_QWEN4_ENV = {
+    "LITOR_Q4_DRAFT_PROXY": "1",
+    "LITOR_Q4_COLD_MIN": "0.0",
+    "LITOR_Q4_COLD_CAP": "0",
+    "LITOR_Q4_COLD_MASS": "0.0",
+    "LITOR_Q4_GPU_MISS_PCT": "33",
+}
+TURBO_QWEN4_ENV = {
+    "LITOR_Q4_DRAFT_PROXY": "1",
+    "LITOR_Q4_COLD_MIN": "0.0",
+    "LITOR_Q4_COLD_CAP": "0",
+    "LITOR_Q4_COLD_MASS": "0.0",
+    "LITOR_Q4_GPU_MISS_PCT": "20",
+}
 
 
 def normalize_profile(name: str | None) -> str:
@@ -128,16 +167,24 @@ def normalize_ctx(
     model_bytes: int = 0,
     gpu_mib: int | None = None,
     parallel: int = 1,
+    is_qwen4: bool = False,
+    kv_mode: str = "q8",
 ) -> int:
-    limit = qwen35_ctx_limit(model_bytes, gpu_mib, parallel=parallel) if is_qwen35 else (128000 if is_lfm2 else (262144 if fast_gpu else 172032))
+    if is_qwen4:
+        limit = 1048576
+        if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) and int(ctx) >= 4096:
+            return min(int(ctx), limit)
+        p_id = normalize_profile(profile)
+        return 32768 if p_id == "basico" else (65536 if p_id == "mediano" else 131072)
+    limit = qwen35_ctx_limit(model_bytes, gpu_mib, parallel=parallel, kv_mode=kv_mode) if is_qwen35 else (128000 if is_lfm2 else (262144 if fast_gpu else 172032))
     if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) and int(ctx) >= 4096:
         return min(int(ctx), limit)
     default_ctx = min(32768, limit) if is_qwen35 else PROFILES[normalize_profile(profile)]["default_ctx"]
     return min(default_ctx, limit)
 
 
-def normalize_parallel(parallel, is_lfm2: bool = False, is_qwen35: bool = False) -> int:
-    if is_lfm2:
+def normalize_parallel(parallel, is_lfm2: bool = False, is_qwen35: bool = False, is_qwen4: bool = False) -> int:
+    if is_lfm2 or is_qwen4:
         return 1
     cap = 8 if is_qwen35 else 16
     if isinstance(parallel, (int, float)) and not isinstance(parallel, bool) and int(parallel) >= 1:
@@ -179,6 +226,8 @@ def apply_runtime_args(
     parallel: int | None = None,
     is_qwen35: bool = False,
     turbo: bool = False,
+    is_qwen4: bool = False,
+    kv_mode: str = "q8",
 ) -> list[str]:
     p = PROFILES[normalize_profile(profile)]
     drop_val = {
@@ -186,9 +235,9 @@ def apply_runtime_args(
         "--expert-min", "--conversation-cache-mib", "--conversation-cache-slots",
         "--batch", "--slots", "--parallel", "--spec", "--kv", "--prefill",
     }
-    if is_qwen35:
+    if is_qwen35 or is_qwen4:
         drop_val.add("--embed-swap")
-    drop_flag = {"--vision", "--vram-elastic"} if (is_lfm2 or is_qwen35) else set()
+    drop_flag = {"--vision", "--vram-elastic"} if (is_lfm2 or is_qwen35 or is_qwen4) else set()
     kept: list[str] = []
     i = 0
     while i < len(base_args):
@@ -202,8 +251,16 @@ def apply_runtime_args(
         kept.append(a)
         i += 1
     args = ["-m", str(model_path), "--ctx", str(int(ctx))]
+    if is_qwen4:
+        q4_kv = normalize_kv_mode(kv_mode)
+        if int(ctx) > 524288 and gpu_total_mib() <= 18000:
+            q4_kv = "q4"
+        args += ["--spec", "2", "--kv", q4_kv, "--prefill", "1024", "--vram-reserve-mib", str(p["vram_reserve_mib"])]
+        args += kept
+        return args
     if is_qwen35:
-        args += ["--spec", "5" if turbo else "4", "--kv", "q8", "--prefill", "1024"]
+        q35_kv = normalize_kv_mode(kv_mode)
+        args += ["--spec", "5" if turbo else "4", "--kv", q35_kv, "--prefill", "1024"]
         par = normalize_parallel(parallel, is_lfm2=False, is_qwen35=True)
         if par > 1:
             args += ["--batch", str(par)]
@@ -235,25 +292,66 @@ def apply_runtime_env(
     is_qwen35: bool = False,
     turbo: bool = False,
     kv_mode: str = "q8",
+    is_qwen4: bool = False,
 ) -> dict[str, str]:
     env = dict(base_env or {})
+    if is_qwen4:
+        for k in LOSSLESS_INKLING_ENV:
+            env.pop(k, None)
+        env.update(TURBO_QWEN4_ENV if turbo else LOSSLESS_QWEN4_ENV)
+        return env
     if is_lfm2 or is_qwen35:
         for k in LOSSLESS_INKLING_ENV:
             env.pop(k, None)
+        for k in LOSSLESS_QWEN4_ENV:
+            env.pop(k, None)
         return env
+    for k in LOSSLESS_QWEN4_ENV:
+        env.pop(k, None)
     env.update(TURBO_INKLING_ENV if turbo else LOSSLESS_INKLING_ENV)
     env["LITOR_INK_KV_Q4"] = "1" if normalize_kv_mode(kv_mode) == "q4" else "0"
     env["LITOR_INK_SWA_Q4"] = "0"
     return env
 
 
-def detect_kv_mode_from_env(env: dict[str, str] | None = None, is_lfm2: bool = False, is_qwen35: bool = False) -> str:
-    if is_lfm2 or is_qwen35:
+def detect_kv_mode_from_env(
+    env: dict[str, str] | None = None,
+    is_lfm2: bool = False,
+    is_qwen35: bool = False,
+    is_qwen4: bool = False,
+    args: list[str] | None = None,
+) -> str:
+    if is_lfm2:
+        return "q8"
+    if is_qwen35 or is_qwen4:
+        a = list(args or ())
+        for i, tok in enumerate(a):
+            if tok == "--kv" and i + 1 < len(a):
+                return normalize_kv_mode(a[i + 1])
         return "q8"
     return "q4" if str((env or {}).get("LITOR_INK_KV_Q4") or "") == "1" else "q8"
 
 
-def detect_turbo_from_args(args: list[str], env: dict[str, str] | None = None, is_qwen35: bool = False) -> bool:
+def detect_turbo_from_args(args: list[str], env: dict[str, str] | None = None, is_qwen35: bool = False, is_qwen4: bool = False) -> bool:
+    if is_qwen4:
+        if "--expert-min" in args:
+            return True
+        for i, a in enumerate(args):
+            if a == "--spec" and i + 1 < len(args):
+                try:
+                    if int(args[i + 1]) >= 3:
+                        return True
+                except ValueError:
+                    pass
+        e = env or {}
+        try:
+            if int(e.get("LITOR_Q4_GPU_MISS_PCT") or 33) <= 25:
+                return True
+            if float(e.get("LITOR_Q4_COLD_MIN") or 0.0) > 0.0 and float(e.get("LITOR_Q4_COLD_MASS") or 0.0) > 0.0:
+                return True
+        except ValueError:
+            pass
+        return False
     if is_qwen35:
         for i, a in enumerate(args):
             if a == "--spec" and i + 1 < len(args):

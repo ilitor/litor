@@ -33,6 +33,8 @@ namespace qwen35
     cx int ty_f32 = 0;
     cx int ty_q4_0 = 2;
     cx int ty_q2_0 = 42;
+    cx int ty_pq2_0 = 142;
+    cx int ty_ptq1_0 = 143;
     cx int short_prompt = 16;
     cx int history_max = 256;
 
@@ -215,17 +217,17 @@ namespace qwen35
         }
 
         size_t bytes = 0;
-        if (type == ty_q2_0)
+        if (type == ty_q2_0 || type == ty_pq2_0 || type == ty_ptq1_0)
         {
             bool ok_t128 = true;
             for (size_t i = 0; i < srcs.size() && ok_t128; ++i)
-                ok_t128 = qwen35_q2_is_t128(srcs[i], n_in, n_outs[i]);
+                ok_t128 = qwen35_is_t128(type, srcs[i], n_in, n_outs[i]);
             if (!ok_t128)
-                throw std::runtime_error("qwen35: Q2_0 matrix not ternary group-128: " + names[0]);
+                throw std::runtime_error("qwen35: matrix not ternary group-128: " + names[0]);
             bytes = qwen35_t128_bytes(n_in, total_out);
             std::vector<u8> tmp(bytes);
             qwen35_repack_t128_concat(srcs.data(), n_outs.data(), (int)srcs.size(),
-                                      n_in, tmp.data());
+                                      n_in, tmp.data(), type);
             void *d = nullptr;
             cuda_ok(cudaMalloc(&d, bytes), "cudaMalloc t128");
             cuda_ok(cudaMemcpy(d, tmp.data(), bytes, cudaMemcpyHostToDevice),
@@ -347,7 +349,7 @@ namespace qwen35
         const size_t bytes = qwen35_t128_bytes(m.hp.n_embd, n_rows);
         std::vector<u8> tmp(bytes);
         qwen35_repack_t128_rows(f.tensor_data(*t), m.hp.n_embd, ids.data(), n_rows,
-                                tmp.data());
+                                tmp.data(), (int)t->type);
         void *d = nullptr;
         cuda_ok(cudaMalloc(&d, bytes), "cudaMalloc draft_head");
         cuda_ok(cudaMemcpy(d, tmp.data(), bytes, cudaMemcpyHostToDevice),
@@ -365,7 +367,8 @@ namespace qwen35
         m.vram_bytes += bytes + (size_t)n_rows * sizeof(i32);
     }
 
-    il fn load_model(const GgufFile &f) -> model
+    il fn load_model(const GgufFile &f, int n_ctx = 0, int kv_mode = 1,
+                     int batch_slots = 1) -> model
     {
         model m;
         hparams &hp = m.hp;
@@ -521,7 +524,18 @@ namespace qwen35
         m.embd_row_bytes = iq_row_bytes(m.embd_type, hp.n_embd);
         const size_t embd_bytes = m.embd_row_bytes * embd->shape[1];
         size_t vram_free = 0, vram_total = 0;
-        if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess && vram_free > embd_bytes + (2048ULL << 20))
+        const int n_ctx_a = n_ctx > 0 ? ((n_ctx + 255) & ~255) : 0;
+        const int slots = std::clamp(batch_slots, 1, logit_rows);
+        int n_full = m.mtp.on ? 1 : 0;
+        for (int l = 0; l < hp.n_layer; ++l)
+            if (!hp.recurrent(l))
+                ++n_full;
+        const size_t est_kv = (size_t)slots * (size_t)n_full * 2 * (size_t)n_ctx_a *
+                              qwen35_kv_row_bytes(hp.kv_dim(), kv_mode);
+        const size_t keep_margin =
+            n_ctx_a > 0 ? (est_kv + (size_t)slots * (450ULL << 20) + (1280ULL << 20))
+                        : (2048ULL << 20);
+        if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess && vram_free > embd_bytes + keep_margin)
         {
             void *d = nullptr;
             cuda_ok(cudaMalloc(&d, embd_bytes), "cudaMalloc embd");
@@ -561,7 +575,7 @@ namespace qwen35
     struct state
     {
         int n_ctx = 0;
-        bool kv_q8 = true;
+        int kv_mode = 1;
         int batch_slots = 1;
         int active_slot = 0;
         size_t vram_bytes = 0;
@@ -617,13 +631,13 @@ namespace qwen35
         }
     };
 
-    il fn make_state(const model &m, int n_ctx, bool kv_q8,
+    il fn make_state(const model &m, int n_ctx, int kv_mode,
                      int batch_slots = 1) -> state
     {
         const hparams &hp = m.hp;
         state s;
         s.n_ctx = (n_ctx + 255) & ~255;
-        s.kv_q8 = kv_q8;
+        s.kv_mode = kv_mode;
         s.batch_slots = std::clamp(batch_slots, 1, logit_rows);
 
         auto take_f = [&](size_t n) -> float *
@@ -640,7 +654,7 @@ namespace qwen35
         const size_t ssm_n = (size_t)hp.value_dim() * hp.d_state;
         const size_t conv_n = (size_t)hp.conv_channels() * (hp.d_conv - 1);
         const size_t kv_bytes =
-            (size_t)s.n_ctx * dense_kv_row_bytes(hp.kv_dim(), kv_q8);
+            (size_t)s.n_ctx * qwen35_kv_row_bytes(hp.kv_dim(), kv_mode);
 
         s.ssm.resize(hp.n_layer, nullptr);
         s.conv_hist.resize(hp.n_layer, nullptr);
@@ -992,14 +1006,14 @@ namespace qwen35
             g_q35_prof.d_attn, stream,
             [&]
             {
-                qwen35_attn_prep_append(s.q_full, s.k, s.v, l.q_norm, l.k_norm, s.q,
-                                        kc, vc, s.pos, t, hp.n_head, hp.n_head_kv,
-                                        hd, hp.n_rot, hp.eps, hp.rope_base, s.kv_q8,
-                                        stream);
-                qwen35_attention_decode(s.q, kc, vc, s.pos, s.att, t, hp.n_head,
-                                        hp.n_head_kv, s.n_ctx,
-                                        1.0f / std::sqrt((float)hd), s.kv_q8,
-                                        s.attn_scratch, stream);
+                qwen35_attn_prep_append_kv(s.q_full, s.k, s.v, l.q_norm, l.k_norm, s.q,
+                                           kc, vc, s.pos, t, hp.n_head, hp.n_head_kv,
+                                           hd, hp.n_rot, hp.eps, hp.rope_base, s.kv_mode,
+                                           stream);
+                qwen35_attention_decode_kv(s.q, kc, vc, s.pos, s.att, t, hp.n_head,
+                                           hp.n_head_kv, s.n_ctx,
+                                           1.0f / std::sqrt((float)hd), s.kv_mode,
+                                           s.attn_scratch, stream);
             });
         g_q35_prof.time(
             g_q35_prof.d_quant, stream,
@@ -1257,7 +1271,7 @@ namespace qwen35
                          hp.n_head, p.k_rows, hp.n_head_kv, stream);
     }
 
-    il fn chunk_attn(const model &m, const layer &l, u8 *kc, u8 *vc, bool kv_q8,
+    il fn chunk_attn(const model &m, const layer &l, u8 *kc, u8 *vc, int kv_mode,
                      prefill_buf &p, int first, int t, bool kv_only,
                      cudaStream_t stream) -> void
     {
@@ -1276,15 +1290,15 @@ namespace qwen35
                 g_q35_prof.pf_attn, stream,
                 [&]
                 {
-                    qwen35_attn_prep_append_f16(
+                    qwen35_attn_prep_append_f16_kv(
                         p.q_full, p.k, p.v, l.q_norm, l.k_norm,
                         kv_only ? nullptr : p.q, kc, vc, p.pos, t, hp.n_head,
-                        hp.n_head_kv, hd, hp.n_rot, hp.eps, hp.rope_base, kv_q8,
+                        hp.n_head_kv, hd, hp.n_rot, hp.eps, hp.rope_base, kv_mode,
                         stream);
                     if (!kv_only)
-                        qwen35_attention_prefill(
+                        qwen35_attention_prefill_kv(
                             p.q, kc, vc, first, t, hp.n_head, hp.n_head_kv,
-                            1.0f / std::sqrt((float)hd), kv_q8, p.att, stream);
+                            1.0f / std::sqrt((float)hd), kv_mode, p.att, stream);
                 });
         }
         else
@@ -1300,15 +1314,15 @@ namespace qwen35
                 g_q35_prof.pf_attn, stream,
                 [&]
                 {
-                    qwen35_attn_prep_append(
+                    qwen35_attn_prep_append_kv(
                         p.q_full, p.k, p.v, l.q_norm, l.k_norm,
                         kv_only ? nullptr : p.q, kc, vc, p.pos, t, hp.n_head,
-                        hp.n_head_kv, hd, hp.n_rot, hp.eps, hp.rope_base, kv_q8,
+                        hp.n_head_kv, hd, hp.n_rot, hp.eps, hp.rope_base, kv_mode,
                         stream);
                     if (!kv_only)
-                        qwen35_attention_prefill(
+                        qwen35_attention_prefill_kv(
                             p.q, kc, vc, first, t, hp.n_head, hp.n_head_kv,
-                            1.0f / std::sqrt((float)hd), kv_q8, p.att, stream);
+                            1.0f / std::sqrt((float)hd), kv_mode, p.att, stream);
                 });
         }
         if (kv_only)
@@ -1452,7 +1466,7 @@ namespace qwen35
                     { prefill_t128_gemm_f16(l.ssm_out, p, p.a, t, stream); });
             }
             else
-                chunk_attn(m, l, s.k_cache[i], s.v_cache[i], s.kv_q8, p, first, t,
+                chunk_attn(m, l, s.k_cache[i], s.v_cache[i], s.kv_mode, p, first, t,
                            false, stream);
             g_q35_prof.time(
                 g_q35_prof.pf_norm, stream,
@@ -1515,7 +1529,7 @@ namespace qwen35
                        stream);
         prefill_q4_slice(d.eh_proj, 0, d.eh_proj.n_out, p, p.cat, p.x, t, stream);
         qwen35_rms_norm(p.x, d.block.attn_norm, p.xn, emb, t, hp.eps, stream);
-        chunk_attn(m, d.block, s.mtp_k, s.mtp_v, s.kv_q8, p, first, t, !draft,
+        chunk_attn(m, d.block, s.mtp_k, s.mtp_v, s.kv_mode, p, first, t, !draft,
                    stream);
         if (!draft)
             return;
@@ -2389,10 +2403,10 @@ namespace qwen35
     il fn run(const GgufFile &file, const options &o) -> int
     {
         const auto t0 = steady::now();
-        model m = load_model(file);
+        model m = load_model(file, o.n_ctx, o.kv_mode, o.batch_slots);
         const int spec =
             o.spec >= 0 ? (m.mtp.on ? o.spec : 0) : (m.mtp.on ? 4 : 0);
-        state s = make_state(m, o.n_ctx, o.kv_q8, o.batch_slots);
+        state s = make_state(m, o.n_ctx, o.kv_mode, o.batch_slots);
         cudaStream_t stream = nullptr;
         cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
                 "cudaStreamCreate");
@@ -2414,7 +2428,9 @@ namespace qwen35
             "GB (chunk %d), %.1f s; %.0f MiB free\n",
             o.model.c_str(), m.embd_inv_hadamard ? "+hadamard" : "", m.hp.n_layer,
             m.hp.n_vocab, m.mtp.draft_ids ? m.mtp.draft_head.n_out : m.hp.n_vocab,
-            (int)m.mtp.on, spec, s.kv_q8 ? "q8" : "f16", s.batch_slots,
+            (int)m.mtp.on, spec,
+            s.kv_mode == 2 ? "q4" : (s.kv_mode == 1 ? "q8" : "f16"),
+            s.batch_slots,
             m.vram_bytes / 1e9, s.vram_bytes / 1e9, s.n_ctx, pf.vram_bytes / 1e9,
             pf.n, seconds(t0, steady::now()), free_b / 1048576.0);
         std::fflush(info_out);

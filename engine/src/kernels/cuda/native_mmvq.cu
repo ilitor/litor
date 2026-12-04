@@ -2490,9 +2490,11 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             validate_pointer(y);
             validate_stream(stream);
 
-            bool all = true;
-            for (int j = 0; all && j < ncols; j += q8sm60::MAX_COLS) {
-                const int nj = ncols - j < q8sm60::MAX_COLS ? ncols - j : q8sm60::MAX_COLS;
+            int step = q8sm60::MAX_COLS;
+            while (step > 1 && q8sm60::smem_bytes(step, n_in) > q8sm60::MAX_SMEM) --step;
+            bool all = q8sm60::smem_bytes(step, n_in) <= q8sm60::MAX_SMEM;
+            for (int j = 0; all && j < ncols; j += step) {
+                const int nj = ncols - j < step ? ncols - j : step;
                 all = q8sm60::launch(found->second.qs, found->second.d,
                                      static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K),
                                      y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, static_cast<cudaStream_t>(stream));
@@ -2795,7 +2797,7 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
     if (!q8_sm60_on() || !weights || !native_q8_0_packed_eligible(n_in, n_out)) return false;
     if (q8_packed_registry().count(weights)) return true;
 
-    if (q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) > q8sm60::MAX_SMEM || reinterpret_cast<std::uintptr_t>(weights) % 16 != 0)
+    if (q8sm60::smem_bytes(1, n_in) > q8sm60::MAX_SMEM || reinterpret_cast<std::uintptr_t>(weights) % 16 != 0)
         return native_q8_0_sm60_pack(weights, n_in, n_out, what);
     const std::size_t bytes = std::size_t(n_in / 32) * std::size_t(n_out) * 34;
     std::vector<uint8_t> blocks(bytes), planes(bytes);
@@ -3802,7 +3804,12 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
 
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 4");
+    if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 8");
+    if (ncols > 4) {
+        native_quantize_q8_1(x, x_q8_1, n_in, ncols, stream);
+        native_q8_1_interleave(x_q8_1, x_il, n_in, ncols, stream);
+        return;
+    }
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_pointer(x_il);

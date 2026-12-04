@@ -2,6 +2,7 @@
 #include "inkling/bench.h"
 #include "lfm2/lfm2.h"
 #include "qwen35/qwen35.h"
+#include "qwen4/qwen4.h"
 
 fn main(int argc, char **argv) -> int
 try
@@ -59,6 +60,8 @@ try
             return clipstral::run(file, o);
         if (av->s == "qwen35")
             return qwen35::run(file, o);
+        if (av->s == "qwen4exp")
+            return qwen4::run(file, o);
     }
     model_t m = load_model(file);
     const hparams &hp = m.hp;
@@ -117,17 +120,7 @@ try
                 ? ((size_t)g_vram_reserve_mib << 20)
                 : (s.elastic ? std::min(cache_reserve, (size_t)256 << 20)
                              : cache_reserve);
-#ifdef _WIN32
-        static const size_t wddm_pad = []
-        {
-            const char *v = std::getenv("LITOR_INK_WDDM_PAD_MIB");
-            const long mb = v ? std::atol(v) : 384;
-            return mb > 0 ? ((size_t)mb << 20) : 0;
-        }();
-        const size_t safe_reserve = init_reserve + wddm_pad;
-#else
-        const size_t safe_reserve = init_reserve;
-#endif
+        const size_t safe_reserve = std::max(init_reserve, elastic_wddm_pad());
         const size_t exp_budget =
             o.cache_mib >= 0
                 ? (size_t)o.cache_mib << 20

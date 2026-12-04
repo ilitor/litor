@@ -112,11 +112,11 @@ const fmtK = (n) => {
   if (v >= 1024) return `${(v / 1024).toFixed(v >= 10240 ? 0 : 1)}K`;
   return fmt(v);
 };
-const fmtCtx = (n) => (n >= 1024 ? `${Math.round(n / 1024)}K` : String(n || 0));
+const fmtCtx = (n) => (n >= 1048576 ? `${Math.round(n / 1048576)}M` : (n >= 1024 ? `${Math.round(n / 1024)}K` : String(n || 0)));
 const newId = () => "session-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
 
 function quantBadge(file) {
-  const m = String(file || "").match(/(UD-[A-Z0-9_]+|AD-[A-Z0-9_]+|IQ[0-9]_[A-Z0-9]+|Q[0-9]_[A-Z0-9_]+)/i);
+  const m = String(file || "").match(/(UD-[A-Z0-9_]+|AD-[A-Z0-9_]+|PTQ[0-9]_[A-Z0-9_]+|PQ[0-9]_[A-Z0-9_]+|IQ[0-9]_[A-Z0-9]+|Q[0-9]_[A-Z0-9_]+)/i);
   return m ? m[1].toUpperCase() : "GGUF";
 }
 
@@ -984,8 +984,12 @@ function renderRuntimeWidgets(modelBox, tierBox, ctxBox, parBox, applyBtn, count
     const k = profEl.id === "qd-prof-pct" ? "runtime.gpu_short" : "runtime.gpu_reserve";
     profEl.textContent = activeP ? t(k, { pct: activeP.pct, mib: activeP.vram_reserve_mib }) : "-";
   }
+  const archCtx = draftModelArch();
+  const ctxList = archCtx === "qwen4exp"
+    ? (runtime.qwen4_contexts || [32768, 65536, 131072, 262144, 524288, 1048576])
+    : (runtime.contexts || [32768, 65536, 131072, 262144]);
   ctxBox.innerHTML = "";
-  for (const c of (runtime.contexts || [32768, 65536, 131072, 262144])) {
+  for (const c of ctxList) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "ctx-opt" + (Number(draft.ctx) === c ? " is-selected" : "");
@@ -1110,11 +1114,11 @@ function draftModelArch() {
 function renderKvBoxes(box, lbl, wrap) {
   if (!box || !runtime) return;
   const arch = draftModelArch();
-  const hide = arch === "qwen35" || arch === "lfm2" || arch === "lfm2moe";
+  const hide = arch === "lfm2" || arch === "lfm2moe";
   if (wrap) wrap.hidden = hide;
   if (hide) return;
   const cur = String(draft.kv_mode || runtime.kv_mode || "q8");
-  if (lbl) lbl.textContent = cur === "q4" ? "Q4 (Full)" : "Q8 (Lossless)";
+  if (lbl) lbl.textContent = cur === "q4" ? (arch === "qwen4exp" ? "Q4 (1M)" : (arch === "qwen35" ? "Q4 (256K)" : "Q4 (Full)")) : "Q8 (Lossless)";
   box.innerHTML = "";
   const opts = [
     { id: "q8", title: t("kv.q8"), sub: t("kv.q8_sub") },

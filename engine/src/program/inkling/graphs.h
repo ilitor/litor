@@ -73,7 +73,7 @@ namespace
         static const size_t pad = []
         {
             const char *v = std::getenv("LITOR_INK_WDDM_PAD_MIB");
-            const long mb = v ? std::atol(v) : 384;
+            const long mb = v ? std::atol(v) : 256;
             return mb > 0 ? ((size_t)mb << 20) : 0;
         }();
         return pad;
@@ -152,7 +152,8 @@ namespace
             hard_shed = s.vram_bytes + need - s.vram_limit;
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-        const size_t fit_keep = std::min(g_elastic_reserve, (size_t)256 << 20) + elastic_wddm_pad();
+        const size_t base_keep = std::min(g_elastic_reserve, (size_t)256 << 20);
+        const size_t fit_keep = s.vram_limit ? base_keep : std::max(base_keep, elastic_wddm_pad());
         const size_t soft_shed = free_b < need + fit_keep ? (need + fit_keep - free_b) : 0;
         const size_t shed = std::max(hard_shed, soft_shed);
         if (shed > 0)
@@ -175,7 +176,7 @@ namespace
     fn grow_experts(const model_t &m, state_t &s, size_t keep) -> void
     {
         const hparams &hp = m.hp;
-        const size_t min_free = keep + elastic_wddm_pad();
+        const size_t min_free = s.vram_limit ? keep : std::max(keep, elastic_wddm_pad());
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         if (free_b <= min_free + arena_chunk)

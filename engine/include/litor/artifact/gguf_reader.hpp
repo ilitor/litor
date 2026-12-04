@@ -97,7 +97,8 @@ namespace litor
             return "Q1_0";
         case 42:
             return "Q2_0";
-
+        case 142:
+            return "PQ2_0";
         case 143:
             return "PTQ1_0";
         case 144:
@@ -222,7 +223,10 @@ namespace litor
             elems = 64;
             bytes = 18;
             return true;
-
+        case 142:
+            elems = 128;
+            bytes = 34;
+            return true;
         case 143:
             elems = 128;
             bytes = 28;

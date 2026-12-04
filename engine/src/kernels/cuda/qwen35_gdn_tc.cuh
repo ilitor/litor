@@ -401,15 +401,15 @@ k_gdn_tc_qk(const void* __restrict__ hv, u16* __restrict__ kq,
                      + 8 * (lane >> 4);
     const u16* bh_ = im + (16 * np_ + 8 * (lane >> 4) + (lane & 7)) * gtc_kp
                      + 8 * ((lane >> 3) & 1);
-    u32 c[2][2] = {};
+    float c[2][4] = {};
 #pragma unroll
     for (int kk = 0; kk < gtc_hs / 16; ++kk)
     {
         u32 ah[4], bh[4];
         gtc_ldsm_x4(ah, ah_ + 16 * kk);
         gtc_ldsm_x4(bh, bh_ + 16 * kk);
-        gtc_mma_f16_f16(c[0], ah, bh[0], bh[1]);
-        gtc_mma_f16_f16(c[1], ah, bh[2], bh[3]);
+        gtc_mma_f16(c[0], ah, bh[0], bh[1]);
+        gtc_mma_f16(c[1], ah, bh[2], bh[3]);
     }
     float* g = (pr ? qk_out : kk_out)
                + ((size_t) ch * nk + qh) * gtc_ch * gtc_ch;
@@ -418,16 +418,12 @@ k_gdn_tc_qk(const void* __restrict__ hv, u16* __restrict__ kq,
 #pragma unroll
     for (int j = 0; j < 2; ++j)
     {
-        const float2 f0 =
-            __half22float2(*reinterpret_cast<const __half2*>(&c[j][0]));
-        const float2 f1 =
-            __half22float2(*reinterpret_cast<const __half2*>(&c[j][1]));
         const int t0_ = 16 * mt + gid, t1_ = t0_ + 8;
         const int col0 = 16 * np_ + 8 * j + 2 * tig, col1 = col0 + 1;
-        g[t0_ * gtc_ch + col0] = col0 <= t0_ ? f0.x * sc_inv : 0.0f;
-        g[t0_ * gtc_ch + col1] = col1 <= t0_ ? f0.y * sc_inv : 0.0f;
-        g[t1_ * gtc_ch + col0] = col0 <= t1_ ? f1.x * sc_inv : 0.0f;
-        g[t1_ * gtc_ch + col1] = col1 <= t1_ ? f1.y * sc_inv : 0.0f;
+        g[t0_ * gtc_ch + col0] = col0 <= t0_ ? c[j][0] * sc_inv : 0.0f;
+        g[t0_ * gtc_ch + col1] = col1 <= t0_ ? c[j][1] * sc_inv : 0.0f;
+        g[t1_ * gtc_ch + col0] = col0 <= t1_ ? c[j][2] * sc_inv : 0.0f;
+        g[t1_ * gtc_ch + col1] = col1 <= t1_ ? c[j][3] * sc_inv : 0.0f;
     }
 }
 
@@ -453,8 +449,8 @@ k_gdn_tc_prep_v(const float* __restrict__ ab, const float* __restrict__ dtb,
     {
         const float* abt = ab + (tb + i) * 2 * (i64) nv;
         const float x = abt[vh] + dtb[vh];
-        gam = (x > 20.0f ? x : log1pf(__expf(x))) * ssm_a[vh];
-        b = 1.0f / (1.0f + __expf(-abt[nv + vh]));
+        gam = (x > 20.0f ? x : log1pf(expf(x))) * ssm_a[vh];
+        b = 1.0f / (1.0f + expf(-abt[nv + vh]));
     }
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1)
@@ -473,13 +469,13 @@ k_gdn_tc_prep_v(const float* __restrict__ ab, const float* __restrict__ dtb,
         {
             const float gt = __shfl_sync(0xffffffffu, gam, t);
             const float p =
-                (i <= t ? __expf(gt - gam) * __ldg(sqk + t * gtc_ch + i) : 0.0f)
+                (i <= t ? expf(gt - gam) * __ldg(sqk + t * gtc_ch + i) : 0.0f)
                 * 64.0f;
             ph[t * gtc_ch + i] = __half_as_ushort(__float2half_rn(p));
         }
         const float gl = __shfl_sync(0xffffffffu, gam, gtc_ch - 1);
         sc[((i64) ch * nv + vh) * gtc_ch + i] =
-            make_float4(b, __expf(gam), __expf(gl - gam), gam);
+            make_float4(b, expf(gam), expf(gl - gam), gam);
         return;
     }
     const float* skk = kk_in + qk_base;

@@ -140,25 +140,33 @@ def reasoning_repeat_coverage(text):
     return len(covered) / (len(words) - start)
 
 CONTENT_LOOP_CHECK_EVERY = 256
-CONTENT_LOOP_COVERAGE = 0.55
+CONTENT_LOOP_COVERAGE = 0.72
+_HTML_SVG_RE = re.compile(r"<svg\b[^>]*>.*?</svg>", re.S | re.I)
+_HTML_TAG_ATTR_RE = re.compile(r"<([a-z][a-z0-9:_-]*)\b[^>]*>", re.I)
+
+def _strip_markup_boilerplate(text: str) -> str:
+    s = _HTML_SVG_RE.sub(" ", text)
+    return _HTML_TAG_ATTR_RE.sub(" ", s)
 
 def content_repeat_coverage(text):
     tail = text[-6144:].lower()
     if len(tail) >= LOOP_TAIL_CHARS and any(tail[-LOOP_TAIL_CHARS + p:] == tail[-LOOP_TAIL_CHARS:-p]
                                             for p in range(1, LOOP_TAIL_PERIOD + 1)):
         return 1.0
-    if len(tail) >= 240:
-        anchor = tail[-32:]
-        pos = tail.rfind(anchor, 0, len(tail) - 32)
+    if len(tail) >= 320:
+        anchor = tail[-40:]
+        pos = tail.rfind(anchor, 0, len(tail) - 40)
         while pos >= 0:
-            p = len(tail) - 32 - pos
+            p = len(tail) - 40 - pos
             if p > 2048:
                 break
-            if p >= 32 and len(tail) >= 3 * p and tail[-p:] == tail[-2 * p:-p] == tail[-3 * p:-2 * p]:
-                return 1.0
+            if p >= 48 and len(tail) >= 3 * p and tail[-p:] == tail[-2 * p:-p] == tail[-3 * p:-2 * p]:
+                if len(_strip_markup_boilerplate(tail[-p:]).strip()) >= 24:
+                    return 1.0
             pos = tail.rfind(anchor, 0, pos)
-    words = re.findall(r"\w+|[^\w\s]", text[-32768:].lower())[-8000:]
-    width, window = 16, 900
+    cleaned = _strip_markup_boilerplate(text[-32768:]).lower()
+    words = re.findall(r"[a-z0-9_]+", cleaned)[-8000:]
+    width, window = 18, 900
     if len(words) < window:
         return 0.0
     grams = [tuple(words[i:i + width]) for i in range(len(words) - width + 1)]
@@ -166,7 +174,7 @@ def content_repeat_coverage(text):
     start = max(0, len(words) - window)
     covered = set()
     for i in range(start, len(grams)):
-        if counts[grams[i]] >= 3:
+        if counts[grams[i]] >= 4:
             covered.update(range(i, i + width))
     return len(covered) / (len(words) - start)
 

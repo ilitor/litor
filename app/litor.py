@@ -36,13 +36,18 @@ from server import updater as upd
 EXPERT_TYPES = {6, 7, 8, 12, 13, 16, 17, 18, 19, 20, 22, 39, 40, 42}
 LFM2_MATS = {0, 1, 2, 6, 8, 11, 12, 13, 14, 20, 23, 30}
 LFM2_EXPERTS = {8, 12, 13, 14}
-QWEN35_MATS = {0, 2, 42}
-QWEN35_EMBD = {0, 1, 2, 8, 12, 14, 30, 42}
+QWEN35_MATS = {0, 2, 42, 142, 143}
+QWEN35_EMBD = {0, 1, 2, 8, 12, 14, 30, 42, 142, 143}
 CLIPSTRAL_TYPES = {0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39, 40, 42}
 HELPERS = {"dflash"}
 MMPROJ_FILE = "mmproj-F16.gguf"
 
 DOWNLOAD_CATALOG = [
+    (
+        "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+        "~6.2 GB · Qwen3.5 27B ternario PTQ1_0 compacto + MTP (256K en 16 GB con KV Q4)",
+        "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+    ),
     (
         "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
         "~7.9 GB · Qwen3.5 27B ternario lossless (~130 tok/s decode, 1400+ tok/s prefill)",
@@ -212,11 +217,14 @@ def quick_arch(path: Path):
 
 
 def classify(path: Path):
+    sno, stot, _, siblings = mdl.split_info(path)
+    if stot > 1 and sno != 1:
+        return None
     try:
         arch = quick_arch(path)
         if arch is None or arch in HELPERS:
             return None
-        if arch not in ("inkling2", "inkling2_loop", "lfm2moe", "lfm2", "qwen35", "mistral_contrastive", "clip"):
+        if arch not in ("inkling2", "inkling2_loop", "lfm2moe", "lfm2", "qwen35", "qwen4exp", "mistral_contrastive", "clip"):
             return dict(kind="model", ok=False, why=f"arquitectura no soportada ({arch})")
         g = GGUFFile(path)
     except (OSError, ValueError) as e:
@@ -229,8 +237,21 @@ def classify(path: Path):
         if bad:
             return dict(kind="embed", ok=False, why=f"cuantización no soportada ({', '.join(bad)})", arch=arch)
         return dict(kind="embed", ok=True, iq3=False, arch=arch)
-    if int(meta.get("split.count", 1) or 1) > 1:
+    if stot > 1:
+        if arch != "qwen4exp":
+            return dict(kind="model", ok=False, why=f"dividido en {stot} archivos")
+        missing = [s.name for s in siblings if not s.is_file()]
+        if missing:
+            return dict(kind="model", ok=False, why=f"falta parte {', '.join(missing)}", arch=arch)
+    elif int(meta.get("split.count", 1) or 1) > 1 and arch != "qwen4exp":
         return dict(kind="model", ok=False, why=f"dividido en {meta['split.count']} archivos")
+    if arch == "qwen4exp":
+        bad_m = sorted({t.type_name for t in g.tensors if len(t.shape) == 2 and t.type_id not in mdl.QWEN4_MATS})
+        experts = [t for t in g.tensors if t.name.endswith("_exps.weight") and len(t.shape) == 3]
+        bad_e = sorted({t.type_name for t in experts if t.type_id not in mdl.QWEN4_EXPERTS})
+        if bad_m or bad_e:
+            return dict(kind="model", ok=False, why=f"cuantización no soportada ({', '.join(bad_m + bad_e)})", arch=arch)
+        return dict(kind="model", ok=True, iq3=False, arch=arch)
     if arch == "qwen35":
         bad_m = sorted({
             t.type_name for t in g.tensors
@@ -280,7 +301,11 @@ def scan():
                 continue
             if c["kind"] == "embed":
                 continue
-            models.append(dict(c, path=p, name=label or p.name, where=where, size=sz))
+            sno, stot, stem, siblings = mdl.split_info(p)
+            if stot > 1 and sno != 1:
+                continue
+            tot_sz = sum(s.stat().st_size for s in siblings if s.is_file()) if stot > 1 else sz
+            models.append(dict(c, path=p, name=label or (stem if stot > 1 else p.name), where=where, size=tot_sz))
     return models, projectors
 
 
@@ -459,24 +484,28 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
     arch = info.get("arch") or "inkling2"
     is_lfm2 = arch in ("lfm2moe", "lfm2")
     is_qwen35 = arch == "qwen35"
+    is_qwen4 = arch == "qwen4exp"
     fast = card["cc"] >= 8.6
     gpu_mib = int(card["vram"] // rp.MIB) if card.get("vram") else None
-    eff_par = rp.normalize_parallel(parallel, is_lfm2=is_lfm2, is_qwen35=is_qwen35)
+    eff_par = rp.normalize_parallel(parallel, is_lfm2=is_lfm2, is_qwen35=is_qwen35, is_qwen4=is_qwen4)
     eff_ctx = rp.normalize_ctx(
         ctx, profile, is_lfm2=is_lfm2, fast_gpu=fast, is_qwen35=is_qwen35,
-        model_bytes=model.stat().st_size, gpu_mib=gpu_mib, parallel=eff_par,
+        model_bytes=model.stat().st_size, gpu_mib=gpu_mib, parallel=eff_par, is_qwen4=is_qwen4,
+        kv_mode=kv_mode,
     )
     base_args = []
-    if mmproj and not is_lfm2 and not is_qwen35:
+    if mmproj and not is_lfm2 and not is_qwen35 and not is_qwen4:
         base_args.append("--vision")
-    if not is_qwen35:
+    if not is_qwen35 and not is_qwen4:
         base_args += ["--embed-swap", str(DATA / "palabras.txt")]
     args = rp.apply_runtime_args(
         base_args, str(model), profile, eff_ctx, model.stat().st_size,
-        is_lfm2=is_lfm2, parallel=eff_par, is_qwen35=is_qwen35, turbo=turbo,
+        is_lfm2=is_lfm2, parallel=eff_par, is_qwen35=is_qwen35, turbo=turbo, is_qwen4=is_qwen4,
+        kv_mode=kv_mode,
     )
-    cache = 0 if is_qwen35 else rp.conv_cache_mib(model.stat().st_size, profile)
-    tok = DATA / "tokenizer" / f"{model.stem}-{model.stat().st_size}"
+    cache = 0 if (is_qwen35 or is_qwen4) else rp.conv_cache_mib(model.stat().st_size, profile)
+    clean_stem = mdl.split_info(model)[2]
+    tok = DATA / "tokenizer" / f"{clean_stem}-{model.stat().st_size}"
     lib_dirs = [str(exe.parent)]
     if (HOME / "engine").is_dir():
         lib_dirs.append(str(HOME / "engine"))
@@ -485,17 +514,17 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
         "args": rp.strip_parallel_args(args),
         "env": rp.apply_runtime_env(
             {"CUDA_CACHE_MAXSIZE": "4294967296", "CUDA_VISIBLE_DEVICES": str(card["index"])},
-            is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=turbo, kv_mode=kv_mode,
+            is_lfm2=is_lfm2, is_qwen35=is_qwen35, turbo=turbo, kv_mode=kv_mode, is_qwen4=is_qwen4,
         ),
         "cwd": str(DATA),
         "tokenizer": str(tok / "tokenizer"),
-        "model_name": model.stem if (is_lfm2 or is_qwen35) else "inkling-2-mini",
+        "model_name": clean_stem if (is_lfm2 or is_qwen35 or is_qwen4) else "inkling-2-mini",
         "arch": arch,
         "fit_max_tokens": True,
         "answer_room": False,
         "log": str(LOG),
         "lib_dirs": lib_dirs,
-        "vram_elastic": not is_lfm2 and not is_qwen35,
+        "vram_elastic": not is_lfm2 and not is_qwen35 and not is_qwen4,
         "model_dirs": [str(p) for _, p in model_folders()],
         "switch_on_request": False,
         "remember_model_in": str(SAVED),
@@ -503,7 +532,7 @@ def engine_config(card: dict, model: Path, info: dict, mmproj: Path | None, prof
     if eff_par > 1:
         cfg["parallel"] = eff_par
     vis_exe = find_vision_exe()
-    if mmproj and vis_exe and not is_lfm2 and not is_qwen35:
+    if mmproj and vis_exe and not is_lfm2 and not is_qwen35 and not is_qwen4:
         cfg["vision"] = {
             "exe": str(vis_exe),
             "mmproj": str(mmproj),
@@ -640,8 +669,17 @@ def choose_interactive(card: dict, saved: dict, argv: list[str]):
     arch_sel = info.get("arch") or ""
     is_lfm2 = arch_sel in ("lfm2moe", "lfm2")
     is_qwen35 = arch_sel == "qwen35"
+    is_qwen4 = arch_sel == "qwen4exp"
     gpu_mib = int(card["vram"] // rp.MIB) if card.get("vram") else None
-    par_hint = rp.normalize_parallel(saved.get("parallel", 2 if is_qwen35 else rp.DEFAULT_PARALLEL), is_lfm2=is_lfm2, is_qwen35=is_qwen35)
+    par_hint = rp.normalize_parallel(saved.get("parallel", 2 if is_qwen35 else rp.DEFAULT_PARALLEL), is_lfm2=is_lfm2, is_qwen35=is_qwen35, is_qwen4=is_qwen4)
+    kv_hint = "q4" if "--kv-q4" in argv else ("q8" if "--kv-q8" in argv else None)
+    if kv_hint is None:
+        for i in range(len(argv) - 1):
+            if argv[i] == "--kv":
+                kv_hint = rp.normalize_kv_mode(argv[i + 1])
+                break
+    if kv_hint is None:
+        kv_hint = rp.normalize_kv_mode(saved.get("kv_mode"))
     ctx = rp.normalize_ctx(
         saved.get("ctx") if saved.get("profile") == profile else None,
         profile,
@@ -651,8 +689,10 @@ def choose_interactive(card: dict, saved: dict, argv: list[str]):
         model_bytes=model_path.stat().st_size if model_path.is_file() else 0,
         gpu_mib=gpu_mib,
         parallel=par_hint,
+        is_qwen4=is_qwen4,
+        kv_mode=kv_hint,
     )
-    mmproj = None if (is_lfm2 or is_qwen35) else projector_for(model_path, projectors)
+    mmproj = None if (is_lfm2 or is_qwen35 or is_qwen4) else projector_for(model_path, projectors)
     return model_path, info, mmproj, profile, ctx
 
 
@@ -746,7 +786,8 @@ def main(argv: list[str]) -> int:
     arch_sel = info.get("arch") or ""
     is_lfm2 = arch_sel in ("lfm2moe", "lfm2")
     is_qwen35 = arch_sel == "qwen35"
-    parallel = rp.normalize_parallel(saved.get("parallel", 2 if is_qwen35 else rp.DEFAULT_PARALLEL), is_lfm2=is_lfm2, is_qwen35=is_qwen35)
+    is_qwen4 = arch_sel == "qwen4exp"
+    parallel = rp.normalize_parallel(saved.get("parallel", 2 if is_qwen35 else rp.DEFAULT_PARALLEL), is_lfm2=is_lfm2, is_qwen35=is_qwen35, is_qwen4=is_qwen4)
     turbo = True if "--turbo" in argv else (False if "--lossless" in argv else bool(saved.get("turbo", False)))
     kv_arg = "q4" if "--kv-q4" in argv else ("q8" if "--kv-q8" in argv else None)
     if kv_arg is None:
@@ -754,7 +795,9 @@ def main(argv: list[str]) -> int:
             if argv[i] == "--kv":
                 kv_arg = rp.normalize_kv_mode(argv[i + 1])
                 break
-    kv_mode = "q8" if (is_lfm2 or is_qwen35) else (kv_arg if kv_arg is not None else rp.normalize_kv_mode(saved.get("kv_mode")))
+    kv_mode = "q8" if is_lfm2 else (kv_arg if kv_arg is not None else rp.normalize_kv_mode(saved.get("kv_mode")))
+    if is_qwen4 and int(ctx) > 524288 and (card.get("vram", 0) // rp.MIB) <= 18000:
+        kv_mode = "q4"
     saved.update(
         model=str(model),
         info=info,

@@ -1325,6 +1325,40 @@ template<> struct S27<8> {
         return r.d * d8_1 * ((float) sumi);
     }
 };
+template<> struct S27<14> {
+    struct W { int vl; int vh; int8_t sc[2]; float d; };
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q6_K* b = (const block_q6_K*) vbq + kbx;
+        const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+        const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+        W r;
+        r.vl = get_int_b2(b->ql, iqs);
+        r.vh = get_int_b2(b->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+        r.sc[0] = b->scales[scale_offset];
+        r.sc[1] = b->scales[scale_offset + 4];
+        r.d = __half2float(b->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+        int u[QR6_K];
+        float d8[QR6_K];
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            u[i] = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+            d8[i] = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+        }
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            const int vil = (r.vl >> (4 * i)) & 0x0F0F0F0F;
+            const int vih = ((r.vh >> (4 * i)) << 4) & 0x30303030;
+            const int vi = __vsubss4(vil | vih, 0x20202020);
+            sumf += d8[i] * (LITOR_DP4A(vi, u[i], 0) * (int) r.sc[i]);
+        }
+        return r.d * sumf;
+    }
+};
 
 template<int TY> struct SplitK : S27<TY> {
     template<bool STAGE_GRID = false>
@@ -1334,9 +1368,11 @@ template<int TY> struct SplitK : S27<TY> {
 };
 template<> inline constexpr bool kSplit<12> = true;
 template<> inline constexpr bool kSplit<13> = true;
+template<> inline constexpr bool kSplit<14> = true;
 template<> inline constexpr bool kSplit<8> = true;
 template<> struct Split<12> : SplitK<12> {};
 template<> struct Split<13> : SplitK<13> {};
+template<> struct Split<14> : SplitK<14> {};
 template<> struct Split<8> : SplitK<8> {};
 template<> inline constexpr bool kSplit<40> = true;
 template<> struct Split<40> {
@@ -2241,12 +2277,12 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
                 const float sd = L.tail_off ? ((const float*) (grp_ptr[g] + L.tail_off))[2] : 1.0f;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if (hb == 20) {
+        if (hb <= 20) {
             const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
             for (int e = e0; e < e1; e += GRP_NC) {
                 const int n = min(GRP_NC, e1 - e);
-                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
-                const int words = n * (20 * 9);
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * hb);
+                const int words = n * (hb * 9);
                 if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
                 for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
                 iq_sync_lds();
@@ -2257,14 +2293,19 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                         row_dot_multi<TD, 1, true, STAGE_TQ>(wr, s_hq, off1, 1, nb, lane, s1, s_grid);
                         if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0] * sd;
                     } else if (n == 2) {
-                        const int off2[2] = { 0, 20 };
+                        const int off2[2] = { 0, hb };
                         float s2[2];
                         row_dot_multi<TD, 2, true, STAGE_TQ>(wr, s_hq, off2, 2, nb, lane, s2, s_grid);
                         if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane] * sd;
+                    } else if (n == 3) {
+                        const int off3[3] = { 0, hb, 2 * hb };
+                        float s3[3];
+                        row_dot_multi<TD, 3, true, STAGE_TQ>(wr, s_hq, off3, 3, nb, lane, s3, s_grid);
+                        if (lane < 3) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s3[lane] * sd;
                     } else {
                         int off[GRP_NC];
 #pragma unroll
-                        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
+                        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * hb;
                         float s[GRP_NC];
                         row_dot_multi<TD, GRP_NC, false, STAGE_TQ>(wr, s_hq, off, n, nb, lane, s, s_grid);
 #pragma unroll
@@ -2892,6 +2933,64 @@ __device__ void dq_iq4_xs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
     }
 }
+struct block_pq2_0 {
+    __half d;
+    uint8_t qs[32];
+};
+static_assert(sizeof(block_pq2_0) == 34, "block_pq2_0");
+
+struct block_ptq1_0 {
+    uint8_t qs[24];
+    uint8_t qh[2];
+    __half d;
+};
+static_assert(sizeof(block_ptq1_0) == 28, "block_ptq1_0");
+
+template<typename dst_t>
+__device__ void dq_pq2_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const int b = tid >> 4, l = tid & 15;
+    const block_pq2_0* x = (const block_pq2_0*) vx + ibs * 2 + b;
+    const float d = __half2float(x->d);
+    dst_t* out = yy + b * 128 + l * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = l * 8 + j;
+        const int code = (x->qs[i >> 2] >> ((i & 3) * 2)) & 3;
+        out[j] = cvt<dst_t>(d * (float) (code - 1));
+    }
+}
+
+template<typename dst_t>
+__device__ void dq_ptq1_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    constexpr uint8_t pow3[5] = {1, 3, 9, 27, 81};
+    const int b = tid >> 4, l = tid & 15;
+    const block_ptq1_0* x = (const block_ptq1_0*) vx + ibs * 2 + b;
+    const float d = __half2float(x->d);
+    dst_t* out = yy + b * 128;
+    const uint8_t b0 = x->qs[l];
+#pragma unroll
+    for (int n = 0; n < 5; ++n) {
+        const uint8_t q = (uint8_t) (b0 * pow3[n]);
+        out[n * 16 + l] = cvt<dst_t>(d * (float) ((int) (((uint32_t) q * 3u) >> 8) - 1));
+    }
+    if (l < 8) {
+        const uint8_t b1 = x->qs[16 + l];
+#pragma unroll
+        for (int n = 0; n < 5; ++n) {
+            const uint8_t q = (uint8_t) (b1 * pow3[n]);
+            out[80 + n * 8 + l] = cvt<dst_t>(d * (float) ((int) (((uint32_t) q * 3u) >> 8) - 1));
+        }
+    } else if (l < 10) {
+        const int h = l - 8;
+        const uint8_t bh = x->qh[h];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const uint8_t q = (uint8_t) (bh * pow3[n]);
+            out[120 + n * 2 + h] = cvt<dst_t>(d * (float) ((int) (((uint32_t) q * 3u) >> 8) - 1));
+        }
+    }
+}
+
 template<typename dst_t>
 __device__ void dq_q2_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 
@@ -3154,6 +3253,8 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 10: dq_q2_k(vx, ibs, y, tid); break;
         case 11: dq_q3_k(vx, ibs, y, tid); break;
         case 42: dq_q2_0(vx, ibs, y, tid); break;
+        case 142: dq_pq2_0(vx, ibs, y, tid); break;
+        case 143: dq_ptq1_0(vx, ibs, y, tid); break;
         case 12: dq_q4_k(vx, ibs, y, tid); break;
         case 13: dq_q5_k(vx, ibs, y, tid); break;
         case 14: dq_q6_k(vx, ibs, y, tid); break;
@@ -5046,7 +5147,7 @@ bool iq_old_kernels() { return g_old_kernels; }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
 
-bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30 || t == 14; }
+bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30 || t == 14 || t == 142 || t == 143; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
@@ -5061,6 +5162,8 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
+        case 142: return (size_t) (n / 128) * sizeof(block_pq2_0);
+        case 143: return (size_t) (n / 128) * sizeof(block_ptq1_0);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
         case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
         case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
@@ -6134,6 +6237,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
     else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);
+    else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);
     else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
     else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);
     else i8_launch<42, false>(tm, a, s);

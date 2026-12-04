@@ -86,6 +86,19 @@ namespace
             }
             return true;
         }
+
+        fn release() -> void
+        {
+            if (!base)
+                return;
+            resize(0);
+            ok(cuMemAddressFree(
+                   static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(base)),
+                   reserved),
+               "cuMemAddressFree");
+            base = nullptr;
+            reserved = mapped = chunk = 0;
+        }
 #else
         static fn supported() -> bool
         {
@@ -99,6 +112,11 @@ namespace
         fn resize(size_t) -> bool
         {
             return false;
+        }
+        fn release() -> void
+        {
+            base = nullptr;
+            reserved = mapped = chunk = 0;
         }
 #endif
 

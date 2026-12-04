@@ -96,6 +96,8 @@ def pre_tokenizer_kind(pre) -> str | None:
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p == "qwen35":
         return "qwen35"
+    if p == "qwen4":
+        return "qwen4"
     if p == "qwen2":
         return "qwen2"
     if p.startswith("deepseek"):
@@ -117,7 +119,7 @@ class Tokenizer:
                                       "running it with the wrong rule would change what it reads." % (pre,))
         self.token_types = token_types
         self.special_ids = special_ids or {}
-        self.ignore_merges = pre_tokenizer_kind(pre) in ("gpt4o", "llama3")
+        self.ignore_merges = pre_tokenizer_kind(pre) in ("gpt4o", "llama3", "qwen4")
         self.ids = {t: i for i, t in enumerate(tokens)}
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
@@ -399,6 +401,7 @@ def extract(gguf_path, out_dir) -> dict:
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
+    kind = pre_tokenizer_kind(tk.pre)
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -407,9 +410,9 @@ def extract(gguf_path, out_dir) -> dict:
         "special_ids": tk.special_ids,
         "add_bos_token": False,
 
-        "pre_pattern": (LLAMA3_PATTERN if pre_tokenizer_kind(tk.pre) == "llama3"
-                        else GPT4O_PATTERN if tk.ignore_merges else QWEN35_PATTERN),
-        "pre_pattern_source": "the model's tokenizer.json (Split)" if tk.ignore_merges else
+        "pre_pattern": (LLAMA3_PATTERN if kind == "llama3"
+                        else GPT4O_PATTERN if kind == "gpt4o" else QWEN35_PATTERN),
+        "pre_pattern_source": "the model's tokenizer.json (Split)" if kind == "gpt4o" else
                               ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
         "ignore_merges": tk.ignore_merges,
     }

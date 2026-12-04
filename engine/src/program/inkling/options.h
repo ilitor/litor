@@ -31,6 +31,7 @@ namespace
         std::string embed_swap;
         int spec = -1;
         bool kv_q8 = true;
+        int kv_mode = 1;
         int prefill = 512;
         bool no_graph = false;
     };
@@ -104,9 +105,10 @@ namespace
             else if (a == "--kv")
             {
                 const std::string v = value();
-                if (v != "q8" && v != "f16")
-                    throw std::runtime_error("--kv q8 or f16");
-                o.kv_q8 = v == "q8";
+                if (v != "q8" && v != "q4" && v != "f16")
+                    throw std::runtime_error("--kv q8, q4 or f16");
+                o.kv_mode = v == "q4" ? 2 : (v == "q8" ? 1 : 0);
+                o.kv_q8 = o.kv_mode != 0;
             }
             else if (a == "--prefill")
                 o.prefill = std::clamp(std::stoi(value()), 1, 4096);

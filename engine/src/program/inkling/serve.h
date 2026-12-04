@@ -63,7 +63,7 @@ namespace
             {
                 const size_t q = std::min(f.back().find(',', p), f.back().size());
                 const long v = std::stol(f.back().substr(p, q - p));
-                if (v < 0 || v > 0x7fffffffL || ids.size() >= (1u << 20))
+                if (v < 0 || v > 0x7fffffffL || ids.size() >= (1u << 20) + 1u)
                     return err = "token id out of range", false;
                 ids.push_back((i32)v);
                 p = q + 1;

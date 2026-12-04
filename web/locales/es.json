@@ -153,7 +153,7 @@
   "turbo.short_sub": "Acelera decode y prefill en Inkling con mínima pérdida. Apagado = 100% lossless.",
   "turbo.full_title": "Modo Turbo (poda L2-RMS + atención Q4)",
   "turbo.full_pill": "altos tok/s",
-  "turbo.full_sub": "Ruteo por capas con renormalización L2-RMS + prefill skip + cap cold externo + compactación NVFP4 en Inkling MoE (y spec 5 en Bonsai). Desactivado = 100% lossless.",
+  "turbo.full_sub": "Ruteo por capas con renormalización L2-RMS + prefill skip + cap cold externo + compactación NVFP4 en Inkling MoE (100% lossless en Qwen4 y spec 5 en Bonsai). Desactivado = 100% lossless.",
   "profile.basico.label": "Básico",
   "profile.basico.tag": "Ligero · deja margen al sistema",
   "profile.mediano.label": "Mediano",

@@ -472,7 +472,7 @@ def check_request_sampling(req) -> None:
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
 
 FAMILY_MODEL_NAMES = {
-    "qwen4exp": "qwen3.8-flash-next",
+    "qwen4exp": "qwen4-35b-a3b",
     "qwen35moe": "qwen3.6-35b-a3b",
     "inkling2": "inkling-2-mini",
     "inkling2_loop": "inkling-2-mini",
