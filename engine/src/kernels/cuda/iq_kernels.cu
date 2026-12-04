@@ -277,6 +277,88 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
     return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
 }
 
+__device__ __forceinline__ float vec_dot_iq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                    const int& kbx, const int& iqs) {
+    const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
+    const uint16_t qh = bq1->qh[iqs];
+    const float delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+    int sumi = 0, sumy = 0;
+#pragma unroll
+    for (int il = 0; il < 4; ++il) {
+        const uint32_t grid = iq1s_grid_gpu[bq1->qs[4 * iqs + il] | (((qh >> (3 * il)) & 7) << 8)];
+        const int grid0 = (int) (grid & 0x0F0F0F0Fu);
+        const int grid1 = (int) ((grid >> 4) & 0x0F0F0F0Fu);
+        const int u0 = get_int_b4(bq8_1[iqs].qs, 2 * il + 0);
+        const int u1 = get_int_b4(bq8_1[iqs].qs, 2 * il + 1);
+        sumi = ggml_cuda_dp4a(grid0, u0, sumi);
+        sumi = ggml_cuda_dp4a(grid1, u1, sumi);
+        sumy = ggml_cuda_dp4a(0x01010101, u0, sumy);
+        sumy = ggml_cuda_dp4a(0x01010101, u1, sumy);
+    }
+    const float d = __half2float(bq1->d) * (float) (2 * ((qh >> 12) & 7) + 1) * __low2float(bq8_1[iqs].ds);
+    return d * ((float) sumi + delta * (float) sumy);
+}
+
+__device__ __forceinline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q2_K* bq2 = (const block_q2_K*) vbq + kbx;
+    const int n = iqs >> 2, shift = 2 * (iqs & 3);
+    int s0 = 0, s1 = 0, m0 = 0, m1 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int q0 = (int) (((uint32_t) get_int_b4(bq2->qs, 8 * n + j) >> shift) & 0x03030303u);
+        const int u0 = get_int_b4(bq8_1[iqs].qs, j);
+        s0 = ggml_cuda_dp4a(q0, u0, s0);
+        m0 = ggml_cuda_dp4a(0x01010101, u0, m0);
+        const int q1 = (int) (((uint32_t) get_int_b4(bq2->qs, 8 * n + j + 4) >> shift) & 0x03030303u);
+        const int u1 = get_int_b4(bq8_1[iqs].qs, j + 4);
+        s1 = ggml_cuda_dp4a(q1, u1, s1);
+        m1 = ggml_cuda_dp4a(0x01010101, u1, m1);
+    }
+    const uint8_t sc0 = bq2->scales[2 * iqs + 0], sc1 = bq2->scales[2 * iqs + 1];
+    const float dall = __low2float(bq2->dm), dmin = __high2float(bq2->dm);
+    const float d8 = __low2float(bq8_1[iqs].ds);
+    return d8 * (dall * (float) (s0 * (sc0 & 0xF) + s1 * (sc1 & 0xF)) -
+                 dmin * (float) (m0 * (sc0 >> 4) + m1 * (sc1 >> 4)));
+}
+
+__device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q3_K* bq3 = (const block_q3_K*) vbq + kbx;
+    const int n = iqs >> 2, shift = 2 * (iqs & 3);
+    const uint32_t m4 = (1u << iqs) * 0x01010101u;
+    int s0 = 0, s1 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t q0 = ((uint32_t) get_int_b2(bq3->qs, 8 * n + j) >> shift) & 0x03030303u;
+        const int h0 = __vcmpne4((int) ((uint32_t) get_int_b2(bq3->hmask, j) & m4), 0);
+        const int w0 = __vsub4((int) q0, (~h0) & 0x04040404);
+        s0 = ggml_cuda_dp4a(w0, get_int_b4(bq8_1[iqs].qs, j), s0);
+        const uint32_t q1 = ((uint32_t) get_int_b2(bq3->qs, 8 * n + j + 4) >> shift) & 0x03030303u;
+        const int h1 = __vcmpne4((int) ((uint32_t) get_int_b2(bq3->hmask, j + 4) & m4), 0);
+        const int w1 = __vsub4((int) q1, (~h1) & 0x04040404);
+        s1 = ggml_cuda_dp4a(w1, get_int_b4(bq8_1[iqs].qs, j + 4), s1);
+    }
+    auto q3_sc = [&](int is) -> int {
+        const int us = is < 4  ? ((bq3->scales[is] & 0xF) | (((bq3->scales[is + 8] >> 0) & 3) << 4)) :
+                       is < 8  ? ((bq3->scales[is] & 0xF) | (((bq3->scales[is + 4] >> 2) & 3) << 4)) :
+                       is < 12 ? ((bq3->scales[is - 8] >> 4) | (((bq3->scales[is] >> 4) & 3) << 4)) :
+                                 ((bq3->scales[is - 8] >> 4) | (((bq3->scales[is - 4] >> 6) & 3) << 4));
+        return us - 32;
+    };
+    return __half2float(bq3->d) * __low2float(bq8_1[iqs].ds) * (float) (s0 * q3_sc(2 * iqs) + s1 * q3_sc(2 * iqs + 1));
+}
+
+__device__ __forceinline__ float vec_dot_bf16_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const uint16_t* b = (const uint16_t*) vbq + (size_t) kbx * 32 + iqs * 16;
+    const int8_t* q = bq8_1->qs + iqs * 16;
+    float s = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) s = fmaf(__uint_as_float((uint32_t) b[j] << 16), (float) q[j], s);
+    return s * __low2float(bq8_1->ds);
+}
+
 __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
     const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
@@ -735,6 +817,14 @@ template<> struct Fmt<22> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_s_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<19> { static constexpr int qk = 256, ipb = 8, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_s_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<10> { static constexpr int qk = 256, ipb = 8, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_K_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<11> { static constexpr int qk = 256, ipb = 8, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q3_K_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<30> { static constexpr int qk = 32, ipb = 2, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_bf16_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<12> { static constexpr int qk = 256, ipb = QI4_K / VDR_Q4_K, step = VDR_Q4_K;
@@ -769,17 +859,17 @@ LITOR_TQP_FMT(149)
 #undef LITOR_TQP_FMT
 
 #ifdef LITOR_Q6K_EXPERTS
-#define LITOR_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define LITOR_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(30) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
 #else
-#define LITOR_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define LITOR_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(30) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
 #endif
 
 #ifdef LITOR_Q6K_EXPERTS
-#define LITOR_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
+#define LITOR_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(30) X(42) X(10) X(11) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
 #else
-#define LITOR_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
+#define LITOR_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(30) X(42) X(10) X(11) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
 #endif
-#define LITOR_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+#define LITOR_MMVQ_FMTS(X) X(10) X(11) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
@@ -6144,7 +6234,7 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
 
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
-           L.n_ff % 128 == 0 && ((L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&
+           L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();
 }
 
@@ -6233,14 +6323,23 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
-    if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
-    else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
-    else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
-    else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);
-    else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);
-    else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
-    else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);
-    else i8_launch<42, false>(tm, a, s);
+    switch (L.d_type) {
+        case 16: i8_launch<16, false>(tm, a, s); break;
+        case 17: i8_launch<17, false>(tm, a, s); break;
+        case 18: i8_launch<18, false>(tm, a, s); break;
+        case 20: i8_launch<20, false>(tm, a, s); break;
+        case 21: i8_launch<21, false>(tm, a, s); break;
+        case 22: i8_launch<22, false>(tm, a, s); break;
+        case 23: i8_launch<23, false>(tm, a, s); break;
+        case 29: i8_launch<29, false>(tm, a, s); break;
+        case 6: i8_launch<6, false>(tm, a, s); break;
+        case 7: i8_launch<7, false>(tm, a, s); break;
+        case 8: i8_launch<8, false>(tm, a, s); break;
+        case 12: i8_launch<12, false>(tm, a, s); break;
+        case 13: i8_launch<13, false>(tm, a, s); break;
+        case 14: i8_launch<14, false>(tm, a, s); break;
+        default: i8_launch<42, false>(tm, a, s); break;
+    }
     check("native_expert_i8/down");
 }
 

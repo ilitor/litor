@@ -528,6 +528,31 @@ class HubDownloader:
             self._jobs[job_id] = job
             self._cancels[job_id] = cancel_ev
 
+        def _probe_sizes(dl_items: list[tuple[str, str]], websearch_mod) -> list[int]:
+            known: dict[str, int] = {}
+            cached = _cache_get(f"detail|{repo}")
+            if cached is not None:
+                _, tree, _ = cached
+                for entry in (tree or ()):
+                    if entry.get("type") == "file":
+                        ep = str(entry.get("path") or "")
+                        sz = int(entry.get("size") or (entry.get("lfs") or {}).get("size") or 0)
+                        if ep and sz > 0:
+                            known[ep] = sz
+            sizes: list[int] = []
+            for ipath, _ in dl_items:
+                sz = known.get(ipath, 0)
+                if sz <= 0 and len(dl_items) > 1:
+                    iurl = f"{HF_WEB}/{repo}/resolve/main/{urllib.parse.quote(ipath, safe='/')}"
+                    try:
+                        hreq = urllib.request.Request(iurl, headers={"User-Agent": USER_AGENT}, method="HEAD")
+                        with websearch_mod.safe_public_urlopen(hreq, timeout=20) as hr:
+                            sz = int(hr.headers.get("Content-Length", 0))
+                    except Exception:
+                        sz = 0
+                sizes.append(sz)
+            return sizes
+
         def worker():
             m_sp = SPLIT_PARTS_RE.match(filename)
             if m_sp and int(m_sp.group(2)) == 1 and int(m_sp.group(3)) > 1:
@@ -548,29 +573,65 @@ class HubDownloader:
                     from server.clipstral import ensure_tokenizer_file
                     ensure_tokenizer_file(None, self.data_dir / "clipstral")
                 from server import websearch
+                expected_sizes = _probe_sizes(items, websearch)
+                known_all = len(items) > 1 and all(s > 0 for s in expected_sizes)
+                if known_all:
+                    need_bytes = 0
+                    for (_, iname), exp_sz in zip(items, expected_sizes):
+                        dpath = self.models_dir / iname
+                        ppath = dpath.with_name(dpath.name + ".part")
+                        if dpath.is_file() and dpath.stat().st_size == exp_sz:
+                            continue
+                        have_p = ppath.stat().st_size if ppath.exists() else 0
+                        need_bytes += max(0, exp_sz - min(have_p, exp_sz))
+                    free = shutil.disk_usage(self.models_dir).free
+                    if need_bytes > free:
+                        raise OSError(f"espacio insuficiente en disco ({need_bytes / (1 << 30):.1f} GB requeridos, {free / (1 << 30):.1f} GB libres)")
+                total_known = sum(expected_sizes) if known_all else 0
+                pending_renames: list[tuple[Path, Path]] = []
                 done_prev = 0
+                session_bytes = 0
                 t0 = time.monotonic()
-                for item_path, item_name in items:
+                for idx, (item_path, item_name) in enumerate(items):
+                    exp_sz = expected_sizes[idx]
                     dest = self.models_dir / item_name
-                    if dest.is_file() and dest.stat().st_size > 0:
+                    part = dest.with_name(dest.name + ".part")
+                    if dest.is_file() and dest.stat().st_size > 0 and (exp_sz <= 0 or dest.stat().st_size == exp_sz):
                         done_prev += dest.stat().st_size
                         continue
-                    part = dest.with_name(dest.name + ".part")
-                    item_url = f"{HF_WEB}/{repo}/resolve/main/{urllib.parse.quote(item_path, safe='/')}"
                     have = part.stat().st_size if part.exists() else 0
+                    if exp_sz > 0 and have == exp_sz:
+                        pending_renames.append((part, dest))
+                        done_prev += exp_sz
+                        continue
+                    if exp_sz > 0 and have > exp_sz:
+                        have = 0
+                    item_url = f"{HF_WEB}/{repo}/resolve/main/{urllib.parse.quote(item_path, safe='/')}"
                     headers = {"User-Agent": USER_AGENT}
                     if have:
                         headers["Range"] = f"bytes={have}-"
                     req = urllib.request.Request(item_url, headers=headers)
-                    with websearch.safe_public_urlopen(req, timeout=60) as r:
+                    try:
+                        resp = websearch.safe_public_urlopen(req, timeout=60)
+                    except urllib.error.HTTPError as he:
+                        if he.code == 416 and have:
+                            have = 0
+                            req = urllib.request.Request(item_url, headers={"User-Agent": USER_AGENT})
+                            resp = websearch.safe_public_urlopen(req, timeout=60)
+                        else:
+                            raise
+                    with resp as r:
                         if have and r.status != 206:
                             have = 0
                         item_total = have + int(r.headers.get("Content-Length", 0))
+                        if exp_sz <= 0:
+                            expected_sizes[idx] = item_total
                         free = shutil.disk_usage(self.models_dir).free
                         if item_total > have and (item_total - have) > free:
                             raise OSError(f"espacio insuficiente en disco ({(item_total - have) / (1 << 30):.1f} GB requeridos, {free / (1 << 30):.1f} GB libres)")
+                        tot_all = total_known if known_all else (done_prev + item_total)
                         with self._lock:
-                            self._jobs[job_id]["total"] = done_prev + item_total
+                            self._jobs[job_id]["total"] = tot_all
                             self._jobs[job_id]["done"] = done_prev + have
                         done_cur = have
                         with open(part, "ab" if have else "wb") as f:
@@ -585,18 +646,21 @@ class HubDownloader:
                                     break
                                 f.write(chunk)
                                 done_cur += len(chunk)
+                                session_bytes += len(chunk)
                                 dt = max(time.monotonic() - t0, 1e-3)
                                 tot_cur = done_prev + done_cur
-                                tot_all = done_prev + (item_total or done_cur)
+                                tot_est = total_known if known_all else (done_prev + (item_total or done_cur))
                                 with self._lock:
                                     self._jobs[job_id].update(
                                         done=tot_cur,
-                                        total=tot_all,
-                                        pct=round(100.0 * tot_cur / max(tot_all, 1), 1),
-                                        speed_mbs=round((tot_cur - have) / dt / (1 << 20), 2),
+                                        total=tot_est,
+                                        pct=round(100.0 * tot_cur / max(tot_est, 1), 1),
+                                        speed_mbs=round(session_bytes / dt / (1 << 20), 2),
                                     )
+                    pending_renames.append((part, dest))
+                    done_prev += part.stat().st_size
+                for part, dest in reversed(pending_renames):
                     part.replace(dest)
-                    done_prev += dest.stat().st_size
                 with self._lock:
                     self._jobs[job_id].update(status="done", pct=100.0, speed_mbs=0.0, error="")
             except Exception as e:

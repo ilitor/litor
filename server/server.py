@@ -4969,13 +4969,18 @@ class Service:
             return self.hub_dl
 
     def installed_gguf_map(self) -> dict[str, str]:
+        from server.models import split_info
         out: dict[str, str] = {}
         if self.catalog is not None:
             for m in self.catalog.models():
-                out[m.path.name.lower()] = m.id
+                if not m.why:
+                    out[m.path.name.lower()] = m.id
         models_dir = ROOT / "models"
         if models_dir.is_dir():
             for p in models_dir.glob("*.gguf"):
+                sno, stot, _, sibs = split_info(p)
+                if stot > 1 and (sno != 1 or not all(s.is_file() and s.stat().st_size > 0 for s in sibs)):
+                    continue
                 out.setdefault(p.name.lower(), p.stem)
         return out
 

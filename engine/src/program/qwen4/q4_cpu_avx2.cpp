@@ -1,5 +1,9 @@
 #include "litor/kernels/q4_cpu.h"
 
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "litor/quant/litor-quant-common.h"
+
 #include <immintrin.h>
 
 #include <cmath>
@@ -756,6 +760,310 @@ fn dot_q5_1(const blk_q5_1 *x, int nb, const void *const *act, int nt,
         res[t] = hsum8(acc[t]) + sm[t];
 }
 
+il fn acc_iq_sub(const __m256i g, const u8 sb[4], const __m256i sc, int ib,
+                 int h, const void *const *act, int nt,
+                 __m256i *sumi) noexcept -> void
+{
+    const __m256i sgn =
+        _mm256_or_si256(bytes_from_bits32(sb), _mm256_set1_epi8(1));
+    for (int t = 0; t < nt; ++t)
+    {
+        const auto *y = static_cast<const blk_q8_k *>(act[t]) + ib;
+        const __m256i yv =
+            _mm256_loadu_si256((const __m256i *)(y->qs + 32 * h));
+        const __m256i ys = _mm256_sign_epi8(yv, sgn);
+        sumi[t] = _mm256_add_epi32(
+            sumi[t], _mm256_madd_epi16(_mm256_maddubs_epi16(g, ys), sc));
+    }
+}
+
+il fn acc_iq1_sub(const __m256i g, const __m256i delta, const __m256i sc,
+                  int ib, int h, const void *const *act, int nt,
+                  __m256i *sumi) noexcept -> void
+{
+    const __m256i g8 = _mm256_and_si256(_mm256_slli_epi16(g, 3),
+                                        _mm256_set1_epi8((i8)0xf8));
+    const __m256i w = _mm256_add_epi8(g8, delta);
+    const __m256i ax = _mm256_sign_epi8(w, w);
+    for (int t = 0; t < nt; ++t)
+    {
+        const auto *y = static_cast<const blk_q8_k *>(act[t]) + ib;
+        const __m256i yv =
+            _mm256_loadu_si256((const __m256i *)(y->qs + 32 * h));
+        const __m256i sy = _mm256_sign_epi8(yv, w);
+        sumi[t] = _mm256_add_epi32(
+            sumi[t], _mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), sc));
+    }
+}
+
+il fn iq_fin_blk(float xd, int ib, const void *const *act, int nt,
+                 const __m256i *sumi, __m256 *acc) noexcept -> void
+{
+    for (int t = 0; t < nt; ++t)
+    {
+        const auto *y = static_cast<const blk_q8_k *>(act[t]) + ib;
+        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(xd * y->d),
+                                 _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+    }
+}
+
+fn dot_iq2_xxs(const block_iq2_xxs *x, int nb, const void *const *act, int nt,
+               float *res) -> void
+{
+    __m256 acc[max_nt];
+    for (int t = 0; t < nt; ++t)
+        acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i)
+    {
+        const float xd = h2f(x[i].d) * 0.125f;
+        __m256i sumi[max_nt];
+        for (int t = 0; t < nt; ++t)
+            sumi[t] = _mm256_setzero_si256();
+        for (int h = 0; h < 8; ++h)
+        {
+            const u16 *q2 = x[i].qs + 4 * h;
+            const auto *aux8 = reinterpret_cast<const u8 *>(q2);
+            const u32 aux32 = (u32)q2[2] | ((u32)q2[3] << 16);
+            const __m256i g = _mm256_set_epi64x(
+                (long long)iq2xxs_grid[aux8[3]],
+                (long long)iq2xxs_grid[aux8[2]],
+                (long long)iq2xxs_grid[aux8[1]],
+                (long long)iq2xxs_grid[aux8[0]]);
+            const u8 sb[4] = {
+                ksigns_iq2xs[(aux32 >> 0) & 127],
+                ksigns_iq2xs[(aux32 >> 7) & 127],
+                ksigns_iq2xs[(aux32 >> 14) & 127],
+                ksigns_iq2xs[(aux32 >> 21) & 127]};
+            const __m256i sc = _mm256_set1_epi16((i16)(2 * (aux32 >> 28) + 1));
+            acc_iq_sub(g, sb, sc, i, h, act, nt, sumi);
+        }
+        iq_fin_blk(xd, i, act, nt, sumi, acc);
+    }
+    for (int t = 0; t < nt; ++t)
+        res[t] = hsum8(acc[t]);
+}
+
+fn dot_iq2_xs(const block_iq2_xs *x, int nb, const void *const *act, int nt,
+              float *res) -> void
+{
+    __m256 acc[max_nt];
+    for (int t = 0; t < nt; ++t)
+        acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i)
+    {
+        const float xd = h2f(x[i].d) * 0.125f;
+        __m256i sumi[max_nt];
+        for (int t = 0; t < nt; ++t)
+            sumi[t] = _mm256_setzero_si256();
+        for (int h = 0; h < 8; ++h)
+        {
+            const u16 *q2 = x[i].qs + 4 * h;
+            const __m256i g = _mm256_set_epi64x(
+                (long long)iq2xs_grid[q2[3] & 511],
+                (long long)iq2xs_grid[q2[2] & 511],
+                (long long)iq2xs_grid[q2[1] & 511],
+                (long long)iq2xs_grid[q2[0] & 511]);
+            const u8 sb[4] = {
+                ksigns_iq2xs[q2[0] >> 9], ksigns_iq2xs[q2[1] >> 9],
+                ksigns_iq2xs[q2[2] >> 9], ksigns_iq2xs[q2[3] >> 9]};
+            const int ls0 = 2 * (x[i].scales[h] & 0xf) + 1;
+            const int ls1 = 2 * (x[i].scales[h] >> 4) + 1;
+            const __m256i sc = set_m128i(_mm_set1_epi16((i16)ls1),
+                                         _mm_set1_epi16((i16)ls0));
+            acc_iq_sub(g, sb, sc, i, h, act, nt, sumi);
+        }
+        iq_fin_blk(xd, i, act, nt, sumi, acc);
+    }
+    for (int t = 0; t < nt; ++t)
+        res[t] = hsum8(acc[t]);
+}
+
+fn dot_iq2_s(const block_iq2_s *x, int nb, const void *const *act, int nt,
+             float *res) -> void
+{
+    __m256 acc[max_nt];
+    for (int t = 0; t < nt; ++t)
+        acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i)
+    {
+        const float xd = h2f(x[i].d) * 0.125f;
+        __m256i sumi[max_nt];
+        for (int t = 0; t < nt; ++t)
+            sumi[t] = _mm256_setzero_si256();
+        for (int h = 0; h < 8; ++h)
+        {
+            const u8 *qs = x[i].qs + 4 * h;
+            const u32 qh = x[i].qh[h];
+            const __m256i g = _mm256_set_epi64x(
+                (long long)iq2s_grid[qs[3] | ((qh << 2) & 0x300)],
+                (long long)iq2s_grid[qs[2] | ((qh << 4) & 0x300)],
+                (long long)iq2s_grid[qs[1] | ((qh << 6) & 0x300)],
+                (long long)iq2s_grid[qs[0] | ((qh << 8) & 0x300)]);
+            const u8 *sb = x[i].qs + 32 + 4 * h;
+            const int ls0 = 2 * (x[i].scales[h] & 0xf) + 1;
+            const int ls1 = 2 * (x[i].scales[h] >> 4) + 1;
+            const __m256i sc = set_m128i(_mm_set1_epi16((i16)ls1),
+                                         _mm_set1_epi16((i16)ls0));
+            acc_iq_sub(g, sb, sc, i, h, act, nt, sumi);
+        }
+        iq_fin_blk(xd, i, act, nt, sumi, acc);
+    }
+    for (int t = 0; t < nt; ++t)
+        res[t] = hsum8(acc[t]);
+}
+
+fn dot_iq3_xxs(const block_iq3_xxs *x, int nb, const void *const *act, int nt,
+               float *res) -> void
+{
+    __m256 acc[max_nt];
+    for (int t = 0; t < nt; ++t)
+        acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i)
+    {
+        const float xd = h2f(x[i].d) * 0.25f;
+        __m256i sumi[max_nt];
+        for (int t = 0; t < nt; ++t)
+            sumi[t] = _mm256_setzero_si256();
+        for (int h = 0; h < 8; ++h)
+        {
+            const u8 *q3 = x[i].qs + 8 * h;
+            u32 aux32 = 0;
+            std::memcpy(&aux32, x[i].qs + 64 + 4 * h, 4);
+            const __m256i g = _mm256_setr_epi32(
+                (int)iq3xxs_grid[q3[0]], (int)iq3xxs_grid[q3[1]],
+                (int)iq3xxs_grid[q3[2]], (int)iq3xxs_grid[q3[3]],
+                (int)iq3xxs_grid[q3[4]], (int)iq3xxs_grid[q3[5]],
+                (int)iq3xxs_grid[q3[6]], (int)iq3xxs_grid[q3[7]]);
+            const u8 sb[4] = {
+                ksigns_iq2xs[(aux32 >> 0) & 127],
+                ksigns_iq2xs[(aux32 >> 7) & 127],
+                ksigns_iq2xs[(aux32 >> 14) & 127],
+                ksigns_iq2xs[(aux32 >> 21) & 127]};
+            const __m256i sc = _mm256_set1_epi16((i16)(2 * (aux32 >> 28) + 1));
+            acc_iq_sub(g, sb, sc, i, h, act, nt, sumi);
+        }
+        iq_fin_blk(xd, i, act, nt, sumi, acc);
+    }
+    for (int t = 0; t < nt; ++t)
+        res[t] = hsum8(acc[t]);
+}
+
+fn dot_iq3_s(const block_iq3_s *x, int nb, const void *const *act, int nt,
+             float *res) -> void
+{
+    __m256 acc[max_nt];
+    for (int t = 0; t < nt; ++t)
+        acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i)
+    {
+        const float xd = h2f(x[i].d);
+        __m256i sumi[max_nt];
+        for (int t = 0; t < nt; ++t)
+            sumi[t] = _mm256_setzero_si256();
+        for (int h = 0; h < 8; ++h)
+        {
+            const u8 *qs = x[i].qs + 8 * h;
+            const u32 qh = x[i].qh[h];
+            const __m256i g = _mm256_setr_epi32(
+                (int)iq3s_grid[qs[0] | (((qh >> 0) & 1) << 8)],
+                (int)iq3s_grid[qs[1] | (((qh >> 1) & 1) << 8)],
+                (int)iq3s_grid[qs[2] | (((qh >> 2) & 1) << 8)],
+                (int)iq3s_grid[qs[3] | (((qh >> 3) & 1) << 8)],
+                (int)iq3s_grid[qs[4] | (((qh >> 4) & 1) << 8)],
+                (int)iq3s_grid[qs[5] | (((qh >> 5) & 1) << 8)],
+                (int)iq3s_grid[qs[6] | (((qh >> 6) & 1) << 8)],
+                (int)iq3s_grid[qs[7] | (((qh >> 7) & 1) << 8)]);
+            const int ls =
+                1 + 2 * ((x[i].scales[h >> 1] >> (4 * (h & 1))) & 0xf);
+            const __m256i sc = _mm256_set1_epi16((i16)ls);
+            acc_iq_sub(g, x[i].signs + 4 * h, sc, i, h, act, nt, sumi);
+        }
+        iq_fin_blk(xd, i, act, nt, sumi, acc);
+    }
+    for (int t = 0; t < nt; ++t)
+        res[t] = hsum8(acc[t]);
+}
+
+fn dot_iq1_s(const block_iq1_s *x, int nb, const void *const *act, int nt,
+             float *res) -> void
+{
+    __m256 acc[max_nt];
+    for (int t = 0; t < nt; ++t)
+        acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i)
+    {
+        const float xd = h2f(x[i].d) * 0.125f;
+        __m256i sumi[max_nt];
+        for (int t = 0; t < nt; ++t)
+            sumi[t] = _mm256_setzero_si256();
+        for (int h = 0; h < 8; ++h)
+        {
+            const u16 qh = x[i].qh[h];
+            const u8 *qs = x[i].qs + 4 * h;
+            const __m256i g = _mm256_set_epi64x(
+                (long long)iq1s_grid[qs[3] | (((qh >> 9) & 7) << 8)],
+                (long long)iq1s_grid[qs[2] | (((qh >> 6) & 7) << 8)],
+                (long long)iq1s_grid[qs[1] | (((qh >> 3) & 7) << 8)],
+                (long long)iq1s_grid[qs[0] | (((qh >> 0) & 7) << 8)]);
+            const __m256i delta = _mm256_set1_epi8((qh & 0x8000) ? -1 : 1);
+            const __m256i sc =
+                _mm256_set1_epi16((i16)(2 * ((qh >> 12) & 7) + 1));
+            acc_iq1_sub(g, delta, sc, i, h, act, nt, sumi);
+        }
+        iq_fin_blk(xd, i, act, nt, sumi, acc);
+    }
+    for (int t = 0; t < nt; ++t)
+        res[t] = hsum8(acc[t]);
+}
+
+fn dot_iq1_m(const block_iq1_m *x, int nb, const void *const *act, int nt,
+             float *res) -> void
+{
+    __m256 acc[max_nt];
+    for (int t = 0; t < nt; ++t)
+        acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i)
+    {
+        u16 scw[4];
+        std::memcpy(scw, x[i].scales, 8);
+        const u16 d16 = (u16)((scw[0] >> 12) | ((scw[1] >> 8) & 0x00f0) |
+                              ((scw[2] >> 4) & 0x0f00) | (scw[3] & 0xf000));
+        const float xd = h2f(d16) * 0.125f;
+        __m256i sumi[max_nt];
+        for (int t = 0; t < nt; ++t)
+            sumi[t] = _mm256_setzero_si256();
+        for (int h = 0; h < 8; ++h)
+        {
+            const u8 *qs = x[i].qs + 4 * h;
+            const u8 qh0 = x[i].qh[2 * h + 0];
+            const u8 qh1 = x[i].qh[2 * h + 1];
+            const __m256i g = _mm256_set_epi64x(
+                (long long)iq1s_grid[qs[3] | (((qh1 >> 4) & 7) << 8)],
+                (long long)iq1s_grid[qs[2] | ((qh1 & 7) << 8)],
+                (long long)iq1s_grid[qs[1] | (((qh0 >> 4) & 7) << 8)],
+                (long long)iq1s_grid[qs[0] | ((qh0 & 7) << 8)]);
+            const long long d0 =
+                (qh0 & 0x08) ? -1ll : 0x0101010101010101ll;
+            const long long d1 =
+                (qh0 & 0x80) ? -1ll : 0x0101010101010101ll;
+            const long long d2 =
+                (qh1 & 0x08) ? -1ll : 0x0101010101010101ll;
+            const long long d3 =
+                (qh1 & 0x80) ? -1ll : 0x0101010101010101ll;
+            const __m256i delta = _mm256_set_epi64x(d3, d2, d1, d0);
+            const int tmp = scw[h >> 1] >> (6 * (h & 1));
+            const int sc0 = 2 * ((tmp >> 0) & 7) + 1;
+            const int sc1 = 2 * ((tmp >> 3) & 7) + 1;
+            const __m256i sc = set_m128i(_mm_set1_epi16((i16)sc1),
+                                         _mm_set1_epi16((i16)sc0));
+            acc_iq1_sub(g, delta, sc, i, h, act, nt, sumi);
+        }
+        iq_fin_blk(xd, i, act, nt, sumi, acc);
+    }
+    for (int t = 0; t < nt; ++t)
+        res[t] = hsum8(acc[t]);
+}
+
 il fn dot_dispatch(int ty, const u8 *row, int n, const void *const *act, int nt,
                    float *res) -> void
 {
@@ -790,6 +1098,34 @@ il fn dot_dispatch(int ty, const u8 *row, int n, const void *const *act, int nt,
     case 7:
         dot_q5_1(reinterpret_cast<const blk_q5_1 *>(row), n / 32, act, nt, res);
         break;
+    case 16:
+        dot_iq2_xxs(reinterpret_cast<const block_iq2_xxs *>(row), n / 256, act,
+                    nt, res);
+        break;
+    case 17:
+        dot_iq2_xs(reinterpret_cast<const block_iq2_xs *>(row), n / 256, act,
+                   nt, res);
+        break;
+    case 18:
+        dot_iq3_xxs(reinterpret_cast<const block_iq3_xxs *>(row), n / 256, act,
+                    nt, res);
+        break;
+    case 19:
+        dot_iq1_s(reinterpret_cast<const block_iq1_s *>(row), n / 256, act, nt,
+                  res);
+        break;
+    case 21:
+        dot_iq3_s(reinterpret_cast<const block_iq3_s *>(row), n / 256, act, nt,
+                  res);
+        break;
+    case 22:
+        dot_iq2_s(reinterpret_cast<const block_iq2_s *>(row), n / 256, act, nt,
+                  res);
+        break;
+    case 29:
+        dot_iq1_m(reinterpret_cast<const block_iq1_m *>(row), n / 256, act, nt,
+                  res);
+        break;
     default:
         for (int t = 0; t < nt; ++t)
             res[t] = 0.0f;
@@ -801,13 +1137,15 @@ il fn dot_dispatch(int ty, const u8 *row, int n, const void *const *act, int nt,
 
 fn q4_cpu_type_ok(int ty) noexcept -> bool
 {
-    return ty == 12 || ty == 13 || ty == 14 || ty == 20 || ty == 23 ||
-           ty == 8 || ty == 2 || ty == 7;
+    return ty == 12 || ty == 13 || ty == 14 || ty == 16 || ty == 17 ||
+           ty == 18 || ty == 19 || ty == 20 || ty == 21 || ty == 22 ||
+           ty == 23 || ty == 29 || ty == 8 || ty == 2 || ty == 7;
 }
 
 fn q4_cpu_act_kind(int ty) noexcept -> int
 {
-    if (ty == 12 || ty == 13 || ty == 14 || ty == 23)
+    if (ty == 12 || ty == 13 || ty == 14 || ty == 16 || ty == 17 ||
+        ty == 18 || ty == 19 || ty == 21 || ty == 22 || ty == 23 || ty == 29)
         return 1;
     if (ty == 7)
         return 3;

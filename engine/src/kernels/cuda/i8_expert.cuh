@@ -19,7 +19,7 @@ __host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t ==
 __host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }
 __host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
 __host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8; }
-__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 12 || t == 13 || t == 14; }
+__host__ __device__ constexpr bool i8_d_type(int t) { return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 6 || t == 8 || t == 7 || t == 12 || t == 13 || t == 14; }
 
 __host__ __device__ constexpr bool i8_min_type(int t) { return t == 12 || t == 13 || t == 7; }
 __host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 12 || t == 13 || t == 14 || t == 7); }
@@ -1095,12 +1095,27 @@ size_t i8_sm(int tm, bool gg = false) {
     if (gg && i8_gg_type(T) && tm != 8) return tm <= 2 ? I8Smem<T, 2, true>::bytes : tm == 3 ? I8Smem<T, 3, true>::bytes : I8Smem<T, 4, true>::bytes;
     return tm == 8 ? I8BSmem<T>::bytes : tm <= 2 ? I8Smem<T, 2>::bytes : tm == 3 ? I8Smem<T, 3>::bytes : I8Smem<T, 4>::bytes;
 }
+size_t i8_sm_dyn(int t, int tm, bool gg) {
+    switch (t) {
+        case 16: return i8_sm<16>(tm, gg);
+        case 17: return i8_sm<17>(tm, gg);
+        case 18: return i8_sm<18>(tm, gg);
+        case 20: return i8_sm<20>(tm, gg);
+        case 21: return i8_sm<21>(tm, gg);
+        case 22: return i8_sm<22>(tm, gg);
+        case 23: return i8_sm<23>(tm, gg);
+        case 29: return i8_sm<29>(tm, gg);
+        case 6: return i8_sm<6>(tm, gg);
+        case 7: return i8_sm<7>(tm, gg);
+        case 8: return i8_sm<8>(tm, gg);
+        case 12: return i8_sm<12>(tm, gg);
+        case 13: return i8_sm<13>(tm, gg);
+        case 14: return i8_sm<14>(tm, gg);
+        default: return i8_sm<42>(tm, gg);
+    }
+}
 size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
-    const size_t a = gu == 16 ? i8_sm<16>(tm, gg) : gu == 17 ? i8_sm<17>(tm, gg) : gu == 18 ? i8_sm<18>(tm, gg) : gu == 21 ? i8_sm<21>(tm, gg) : gu == 23 ? i8_sm<23>(tm, gg) :
-                     gu == 29 ? i8_sm<29>(tm, gg) : gu == 42 ? i8_sm<42>(tm, gg) : gu == 12 ? i8_sm<12>(tm, gg) : gu == 13 ? i8_sm<13>(tm, gg) : gu == 14 ? i8_sm<14>(tm, gg) :
-                     gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
-    const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
-                     dt == 14 ? i8_sm<14>(tm, gg) : i8_sm<42>(tm, gg);
+    const size_t a = i8_sm_dyn(gu, tm, gg), b = i8_sm_dyn(dt, tm, gg);
     return a > b ? a : b;
 }
 int i8_env_int(const char* name, int dflt);

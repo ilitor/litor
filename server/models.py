@@ -20,8 +20,10 @@ LFM2_MATS = {0, 1, 2, 6, 8, 11, 12, 13, 14, 20, 23, 30}
 LFM2_EXPERTS = {8, 12, 13, 14}
 QWEN35_MATS = {0, 2, 42, 142, 143}
 QWEN35_EMBD = {0, 1, 2, 8, 12, 14, 30, 42, 142, 143}
-QWEN4_MATS = {0, 1, 2, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 30}
-QWEN4_EXPERTS = {8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23}
+QWEN4_MATS = {0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30}
+QWEN4_EXPERTS = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30}
+QWEN4_EMBD = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30}
+QWEN4_PLE = {0, 1, 7, 8, 20, 24, 30, 43}
 CLIPSTRAL_TYPES = {0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39, 40, 42}
 
 
@@ -32,6 +34,43 @@ def split_info(path: Path) -> tuple[int, int, str, list[Path]]:
     stem, no, total = m.group(1), int(m.group(2)), int(m.group(3))
     siblings = [path.parent / f"{stem}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1)]
     return no, total, stem, siblings
+
+
+def _split_sig(path: Path) -> tuple[tuple[float, int], ...]:
+    _, stot, _, sibs = split_info(path)
+    if stot <= 1:
+        st = path.stat()
+        return ((st.st_mtime, st.st_size),)
+    sig: list[tuple[float, int]] = []
+    for s in sibs:
+        try:
+            st = s.stat()
+            sig.append((st.st_mtime, st.st_size))
+        except OSError:
+            sig.append((-1.0, -1))
+    return tuple(sig)
+
+
+def qwen4_check_tensors(tensors) -> str:
+    bad_m: set[str] = set()
+    bad_e: set[str] = set()
+    for t in tensors:
+        if t.name == "per_layer_token_embd.weight":
+            if t.type_id not in QWEN4_PLE:
+                return f"per-layer embeddings in {t.type_name}: unsupported by litor-qwen4"
+        elif t.name == "token_embd.weight":
+            if t.type_id not in QWEN4_EMBD:
+                return f"embedding table in {t.type_name}: unsupported by litor-qwen4"
+        elif t.name.endswith("_exps.weight") and len(t.shape) == 3:
+            if t.type_id not in QWEN4_EXPERTS:
+                bad_e.add(t.type_name)
+        elif len(t.shape) == 2 and t.type_id not in QWEN4_MATS:
+            bad_m.add(t.type_name)
+    if bad_m:
+        return f"matrices in {', '.join(sorted(bad_m))}: unsupported by litor-qwen4"
+    if bad_e:
+        return f"experts in {', '.join(sorted(bad_e))}: unsupported by litor-qwen4"
+    return ""
 
 def hf_hub_dir() -> Path | None:
     env = os.environ.get
@@ -297,13 +336,15 @@ def read(path: Path, family: str = "qwen35") -> Model:
                 m.why = f"experts in {', '.join(bad_e)}: litor-lfm2 runs Q4_K / Q5_K / Q6_K / Q8_0"
             return m
         if m.arch == "qwen4exp":
-            bad_m = sorted({t.type_name for t in g.tensors if len(t.shape) == 2 and t.type_id not in QWEN4_MATS})
-            experts = [t for t in g.tensors if t.name.endswith("_exps.weight") and len(t.shape) == 3]
-            bad_e = sorted({t.type_name for t in experts if t.type_id not in QWEN4_EXPERTS})
-            if bad_m:
-                m.why = f"matrices in {', '.join(bad_m)}: unsupported by litor-qwen4"
-            elif bad_e:
-                m.why = f"experts in {', '.join(bad_e)}: unsupported by litor-qwen4"
+            tensors = list(g.tensors)
+            if shard_total > 1:
+                for sib in siblings[1:]:
+                    try:
+                        tensors.extend(GGUFFile(sib).tensors)
+                    except (OSError, ValueError, KeyError, UnicodeError, struct.error) as e:
+                        m.why = f"split shard {sib.name} could not be read ({e})"
+                        return m
+            m.why = qwen4_check_tensors(tensors)
             return m
         experts = [t for t in g.tensors if t.name.endswith("_exps.weight") and len(t.shape) == 3]
         bad = sorted({t.type_name for t in experts if t.type_id not in INKLING_EXPERTS})
@@ -347,7 +388,7 @@ class Catalog:
         self.cache_root = Path(cache_root)
         self.base_args = list(base_args)
         self.family = family
-        self._seen: dict[Path, tuple[float, int, Model]] = {}
+        self._seen: dict[Path, tuple[tuple[tuple[float, int], ...], Model]] = {}
         self._lock = threading.Lock()
 
     def _merged_dirs(self) -> list[Path]:
@@ -414,13 +455,13 @@ class Catalog:
         with self._lock:
             for p in sorted(paths, key=lambda p: (not self._is_default(p), str(p).lower())):
                 try:
-                    st = p.stat()
+                    sig = _split_sig(p)
                 except OSError:
                     continue
                 seen = self._seen.get(p)
-                if seen is None or seen[:2] != (st.st_mtime, st.st_size):
-                    seen = self._seen[p] = (st.st_mtime, st.st_size, read(p, self.family))
-                out.append(seen[2])
+                if seen is None or seen[0] != sig:
+                    seen = self._seen[p] = (sig, read(p, self.family))
+                out.append(seen[1])
         stems = [aliases.get(_norm_key(m.path), split_info(m.path)[2]) for m in out]
         for m, nm in zip(out, stems):
             m.id = (self.default_name if self._is_default(m.path) else

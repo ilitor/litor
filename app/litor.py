@@ -246,11 +246,16 @@ def classify(path: Path):
     elif int(meta.get("split.count", 1) or 1) > 1 and arch != "qwen4exp":
         return dict(kind="model", ok=False, why=f"dividido en {meta['split.count']} archivos")
     if arch == "qwen4exp":
-        bad_m = sorted({t.type_name for t in g.tensors if len(t.shape) == 2 and t.type_id not in mdl.QWEN4_MATS})
-        experts = [t for t in g.tensors if t.name.endswith("_exps.weight") and len(t.shape) == 3]
-        bad_e = sorted({t.type_name for t in experts if t.type_id not in mdl.QWEN4_EXPERTS})
-        if bad_m or bad_e:
-            return dict(kind="model", ok=False, why=f"cuantización no soportada ({', '.join(bad_m + bad_e)})", arch=arch)
+        tensors = list(g.tensors)
+        if stot > 1:
+            for sib in siblings[1:]:
+                try:
+                    tensors.extend(GGUFFile(sib).tensors)
+                except (OSError, ValueError) as e:
+                    return dict(kind="model", ok=False, why=f"no se puede leer {sib.name} ({e})", arch=arch)
+        err = mdl.qwen4_check_tensors(tensors)
+        if err:
+            return dict(kind="model", ok=False, why=err, arch=arch)
         return dict(kind="model", ok=True, iq3=False, arch=arch)
     if arch == "qwen35":
         bad_m = sorted({
