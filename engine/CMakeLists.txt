@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(litor VERSION 1.0.4 LANGUAGES CXX)
+project(litor VERSION 0.0.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,7 +20,7 @@ endif()
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 
-add_compile_definitions(LITOR_VERSION="${PROJECT_VERSION}" LITOR_VERIFY_MAX_T=8 LITOR_Q6K_EXPERTS=1)
+add_compile_definitions(LITOR_VERIFY_MAX_T=8 LITOR_Q6K_EXPERTS=1)
 
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
   add_link_options(/OPT:REF /OPT:ICF)
@@ -82,5 +82,5 @@ if(MSVC)
 endif()
 target_include_directories(litor-engine PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_link_libraries(litor-engine PRIVATE litor_kernels CUDA::cudart CUDA::cublas CUDA::cuda_driver)
-target_compile_definitions(litor-engine PRIVATE LITOR_INK_VMM=1)
+target_compile_definitions(litor-engine PRIVATE LITOR_INK_VMM=1 LITOR_VERSION="${PROJECT_VERSION}")
 set_target_properties(litor-engine PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

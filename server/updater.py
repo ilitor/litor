@@ -35,7 +35,7 @@ def current_version(root: Path) -> str:
             return raw.lstrip("vV").strip()
     except OSError:
         pass
-    return "1.0.4"
+    return "0.0.5"
 
 
 def parse_version(tag: str | None) -> tuple[int, ...]:

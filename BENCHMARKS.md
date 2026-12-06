@@ -4,7 +4,7 @@
 
 Measured on RTX 3060 12 GB (`sm_86`, DDR4) and GTX 1070 8 GB (`sm_61`, DDR4). Back to [README](README.md).
 
-## Qwen4-35B-A3B (`qwen4exp`, RTX 3060 12 GB, `v1.0.4` 100% Lossless)
+## Qwen4-35B-A3B (`qwen4exp`, RTX 3060 12 GB, `v0.0.5` 100% Lossless)
 
 | Quant / Config | Active Ctx | KV | Prefill | Decode | Fidelity / Notes |
 |---|---|---|---|---|---|
@@ -17,19 +17,19 @@ Measured on RTX 3060 12 GB (`sm_86`, DDR4) and GTX 1070 8 GB (`sm_61`, DDR4). Ba
 | **`UD-Q4_K_XL` (1M Elastic)** | **1,048,576** | `Q4` | **518.3+ tok/s** (58K) | **40.8 tok/s** | **5/5 needles** @ 58,220 tok, `vram_elastic=1` |
 | **`UD-Q4_K_XL` (16 GB RAM `mmap`)** | 256K | `Q4` | **450+ tok/s** | **36.8 tok/s** | Zero-copy `mmap` AVX2 + `direct-nvme` PLE |
 
-### Qwen4 Fidelity Audit (`v1.0.2` vs Legacy Cold-Drop)
+### Qwen4 Fidelity Audit (`v0.0.3` vs Legacy Cold-Drop)
 
 | Check | KLD | Cosine | Max Diff | Result |
 |---|---:|---:|---:|---|
 | PLE `direct-nvme` vs `ram` | `0.000000` | `1.0000000` | `0.00000` | Bit-exact |
 | CPU AVX2 pool `1t` vs `6t` | `0.000000` | `1.0000000` | `0.00000` | Bit-exact |
-| `v1.0.2` Qwen4 Turbo (`cold=0`) | `0.000000` | `1.0000000` | `0.00000` | Zero wording loss |
+| `v0.0.3` Qwen4 Turbo (`cold=0`) | `0.000000` | `1.0000000` | `0.00000` | Zero wording loss |
 | Layer-guarded manual (`L6..31`, `0.065/0.12`) | `0.017496` | `0.9757449` | `4.57488` | Safe opt-in override |
 | Legacy unguarded Turbo (`0.10/0.22`) | `0.082169` | `0.9403277` | `5.94384` | Removed (caused typos) |
 
 ```text
 Qwen4 KLD vs Lossless (lower = better)
-v1.0.2 Turbo (lossless) |                                        | 0.0000
+v0.0.3 Turbo (lossless) |                                        | 0.0000
 L6..31 manual 0.065/0.12|########                                | 0.0175
 Old Turbo 0.10/0.22     |########################################| 0.0822
 ```
