@@ -452,39 +452,42 @@ namespace qwen4
                     resident = true;
                     mapped = std::move(gf);
                     mapped_base = mapped->tensor_data(*ti);
-                    return;
                 }
             }
-            resident = false;
             if (cache_rows > 0)
                 cache.init(cache_rows, row_bytes);
-            slab = alloc_aligned((size_t)max_inflight * 2 * page);
-            if (!slab)
-                throw std::runtime_error("ple: failed aligned slab alloc");
+            if (!resident)
+            {
+                slab = alloc_aligned((size_t)max_inflight * 2 * page);
+                if (!slab)
+                    throw std::runtime_error("ple: failed aligned slab alloc");
 #ifdef _WIN32
-            const int wlen =
-                MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-            std::wstring wpath((size_t)(wlen > 0 ? wlen : 1), L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(),
-                                wlen);
-            file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                               nullptr, OPEN_EXISTING,
-                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED |
-                                   FILE_FLAG_RANDOM_ACCESS,
-                               nullptr);
-            if (file == INVALID_HANDLE_VALUE)
-                throw std::runtime_error("ple: CreateFileW failed for " + path);
-            io_evs.resize(max_inflight, nullptr);
-            io_ovs.resize(max_inflight);
-            for (u32 k = 0; k < max_inflight; ++k)
-                io_evs[k] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                const int wlen = MultiByteToWideChar(
+                    CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+                std::wstring wpath((size_t)(wlen > 0 ? wlen : 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(),
+                                    wlen);
+                file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                   nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_NO_BUFFERING |
+                                       FILE_FLAG_OVERLAPPED |
+                                       FILE_FLAG_RANDOM_ACCESS,
+                                   nullptr);
+                if (file == INVALID_HANDLE_VALUE)
+                    throw std::runtime_error("ple: CreateFileW failed for " +
+                                             path);
+                io_evs.resize(max_inflight, nullptr);
+                io_ovs.resize(max_inflight);
+                for (u32 k = 0; k < max_inflight; ++k)
+                    io_evs[k] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 #else
-            fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-            if (fd < 0)
-                fd = ::open(path.c_str(), O_RDONLY);
-            if (fd < 0)
-                throw std::runtime_error("ple: open failed for " + path);
+                fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+                if (fd < 0)
+                    fd = ::open(path.c_str(), O_RDONLY);
+                if (fd < 0)
+                    throw std::runtime_error("ple: open failed for " + path);
 #endif
+            }
             bg_stop = false;
             bg_pending = false;
             bg_done = true;
@@ -496,16 +499,26 @@ namespace qwen4
             const size_t total = (size_t)n_tokens * n_heads;
             if (resident)
             {
+                std::lock_guard<std::mutex> lk(cache_mu);
                 for (size_t i = 0; i < total; ++i)
                 {
                     const u32 r = rows[i];
                     float *dst = out + i * dim;
-                    if (r < n_rows)
-                        ple_dequant_scaled(type,
-                                           mapped_base + (u64)r * row_bytes,
-                                           dim, scale, dst);
-                    else
+                    if (r >= n_rows)
+                    {
                         std::memset(dst, 0, (size_t)dim * sizeof(float));
+                        continue;
+                    }
+                    if (const u8 *hit = cache.find(r))
+                    {
+                        ++stat_hits;
+                        ple_dequant_scaled(type, hit, dim, scale, dst);
+                        continue;
+                    }
+                    ++stat_misses;
+                    const u8 *row_ptr = mapped_base + (u64)r * row_bytes;
+                    cache.insert(r, row_ptr);
+                    ple_dequant_scaled(type, row_ptr, dim, scale, dst);
                 }
                 return;
             }
@@ -651,12 +664,6 @@ namespace qwen4
 
         fn issue_async(const u32 *rows, int n_tokens) -> void
         {
-            if (resident)
-            {
-                bg_out.resize((size_t)n_tokens * n_heads * dim);
-                gather_sync(rows, n_tokens, bg_out.data());
-                return;
-            }
             std::unique_lock<std::mutex> lk(bg_mu);
             bg_cv.wait(lk, [&] { return bg_done; });
             bg_rows.assign(rows, rows + (size_t)n_tokens * n_heads);
@@ -668,12 +675,6 @@ namespace qwen4
 
         fn collect_async(float *dst, int n_tokens) -> void
         {
-            if (resident)
-            {
-                std::memcpy(dst, bg_out.data(),
-                            (size_t)n_tokens * n_heads * dim * sizeof(float));
-                return;
-            }
             std::unique_lock<std::mutex> lk(bg_mu);
             bg_cv.wait(lk, [&] { return bg_done; });
             std::memcpy(dst, bg_out.data(),

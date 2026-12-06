@@ -483,5 +483,21 @@
   "update.toast_restarting": "Installing update and restarting LITOR...",
   "update.toast_git_ok": "Updated via git pull. Restart LITOR.",
   "update.toast_git_rebuild": "Updated via git pull (engine/ changed, rebuild required).",
-  "update.busy_apply": "Wait for active generation to finish before updating."
+  "update.busy_apply": "Wait for active generation to finish before updating.",
+  "panel.kpi.prefill": "Prefill",
+  "panel.kpi.current": "current",
+  "panel.kpi.avg": "Avg",
+  "panel.kpi.min": "Min",
+  "panel.kpi.max": "Max",
+  "panel.kpi.turns": "{n} turns",
+  "msg.copy_user": "Copy message",
+  "hub.del_btn": "Delete from disk",
+  "hub.del_short": "Delete",
+  "hub.del_title": "Delete model from disk",
+  "hub.del_desc": "Permanently delete {id} from disk?",
+  "hub.del_warn": "This removes the GGUF file and all split shards from disk.",
+  "hub.del_confirm": "Delete permanently",
+  "hub.del_done": "Deleted {id} ({sz} freed)",
+  "hub.del_err": "Could not delete model",
+  "hub.del_active_err": "Unload or switch models before deleting the active model."
 }

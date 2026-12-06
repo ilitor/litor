@@ -437,45 +437,64 @@ __global__ void causal_softmax(float* scores, int keys, int first) {
     for (int i = threadIdx.x; i < keys; i += blockDim.x) s[i] = i < visible ? s[i] * inv : 0.0f;
 }
 
-__global__ void __launch_bounds__(GDN_S) gdn_window(float* state, const float* conv, const float* alpha,
-                                                    const float* beta, const float* dt, const float* ssm_a,
-                                                    float* out, int n_tokens, const int32_t* n_keep,
-                                                    int write_state, int h_k, int h_v, float eps) {
-    const int h = blockIdx.x, j = threadIdx.x, kh = h % h_k;
+__global__ void __launch_bounds__(GDN_S, 4) gdn_window(float* state, const float* conv, const float* alpha,
+                                                       const float* beta, const float* dt, const float* ssm_a,
+                                                       float* out, int n_tokens, const int32_t* n_keep,
+                                                       int write_state, int h_k, int h_v, float eps) {
+    const int h = blockIdx.x, jb = blockIdx.y, tid = threadIdx.x, kh = h % h_k;
+    const int warp = tid >> 5, lane = tid & 31, j = jb * 32 + lane, i0 = warp * 32;
     const size_t channels = (size_t) (2 * h_k + h_v) * GDN_S;
     const float inv_sqrt = rsqrtf((float) GDN_S);
-    __shared__ float qs[GDN_S], ks[GDN_S];
-    float s[GDN_S];
+    __shared__ float qs[GDN_S], ks[GDN_S], red[4][32];
+    float s[32];
+    const size_t stride_i = (size_t) h_v * GDN_S;
+    float* st_base = state + ((size_t) i0 * h_v + h) * GDN_S + j;
 #pragma unroll
-    for (int i = 0; i < GDN_S; ++i) s[i] = state[((size_t) i * h_v + h) * GDN_S + j];
+    for (int k = 0; k < 32; ++k) s[k] = st_base[(size_t) k * stride_i];
     const int n = n_keep ? n_keep[0] : n_tokens;
     for (int t = 0; t < n; ++t) {
         const float* c = conv + t * channels;
-        const float q = c[kh * GDN_S + j], k = c[(h_k + kh) * GDN_S + j];
-        const float qn = rsqrtf(block_sum(q * q) / GDN_S + eps / GDN_S);
-        const float kn = rsqrtf(block_sum(k * k) / GDN_S + eps / GDN_S);
-        qs[j] = __fmaf_rn(__fmul_rn(qn, q), inv_sqrt, 0.0f);
-        ks[j] = __fmaf_rn(__fmul_rn(kn, k), inv_sqrt, 0.0f);
+        const float k_v = c[(h_k + kh) * GDN_S + tid];
+        const float kn = rsqrtf(block_sum(k_v * k_v) / GDN_S + eps / GDN_S);
+        ks[tid] = __fmaf_rn(__fmul_rn(kn, k_v), inv_sqrt, 0.0f);
+        if (out) {
+            const float q_v = c[kh * GDN_S + tid];
+            const float qn = rsqrtf(block_sum(q_v * q_v) / GDN_S + eps / GDN_S);
+            qs[tid] = __fmaf_rn(__fmul_rn(qn, q_v), inv_sqrt, 0.0f);
+        }
         __syncthreads();
         const float b = 1.0f / (1.0f + expf(-beta[t * h_v + h]));
         const float a = __fadd_rn(alpha[t * h_v + h], dt[h]);
         const float g = expf((a > 20.0f ? a : log1pf(expf(a))) * ssm_a[h]);
-        float kv = 0.0f;
+        float kv_p = 0.0f;
 #pragma unroll
-        for (int i = 0; i < GDN_S; ++i) kv += s[i] * ks[i];
+        for (int k = 0; k < 32; ++k) kv_p = fmaf(s[k], ks[i0 + k], kv_p);
+        red[warp][lane] = kv_p;
+        __syncthreads();
+        const float kv = (red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]);
         const float delta = (c[(2 * h_k + h) * GDN_S + j] - g * kv) * b;
-        float o = 0.0f;
+        if (out) {
+            float o_p = 0.0f;
 #pragma unroll
-        for (int i = 0; i < GDN_S; ++i) {
-            s[i] = g * s[i] + ks[i] * delta;
-            o += s[i] * qs[i];
+            for (int k = 0; k < 32; ++k) {
+                s[k] = fmaf(ks[i0 + k], delta, g * s[k]);
+                o_p = fmaf(s[k], qs[i0 + k], o_p);
+            }
+            __syncthreads();
+            red[warp][lane] = o_p;
+            __syncthreads();
+            if (warp == 0)
+                out[((size_t) t * h_v + h) * GDN_S + j] =
+                    ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane])) * inv_sqrt;
+        } else {
+#pragma unroll
+            for (int k = 0; k < 32; ++k) s[k] = fmaf(ks[i0 + k], delta, g * s[k]);
         }
-        if (out) out[((size_t) t * h_v + h) * GDN_S + j] = o * inv_sqrt;
         __syncthreads();
     }
     if (!write_state) return;
 #pragma unroll
-    for (int i = 0; i < GDN_S; ++i) state[((size_t) i * h_v + h) * GDN_S + j] = s[i];
+    for (int k = 0; k < 32; ++k) st_base[(size_t) k * stride_i] = s[k];
 }
 
 __global__ void accept(const int32_t* window, const int32_t* picks, int n_tokens, const int32_t* pos, int eos,
@@ -733,8 +752,8 @@ void dense_gdn(float* state, const float* conv, const float* alpha, const float*
                const float* ssm_a, float* out, int n_tokens, const int32_t* n_keep, bool write_state, int h_k,
                int h_v, float eps, void* stream) {
     if (h_v % h_k) throw std::invalid_argument("dense_gdn: value heads must be a multiple of key heads");
-    gdn_window<<<h_v, GDN_S, 0, static_cast<cudaStream_t>(stream)>>>(state, conv, alpha, beta, dt, ssm_a, out,
-                                                                    n_tokens, n_keep, write_state, h_k, h_v, eps);
+    gdn_window<<<dim3(h_v, 4), GDN_S, 0, static_cast<cudaStream_t>(stream)>>>(state, conv, alpha, beta, dt, ssm_a, out,
+                                                                             n_tokens, n_keep, write_state, h_k, h_v, eps);
     check_launch("dense_gdn");
 }
 

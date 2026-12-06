@@ -4984,6 +4984,81 @@ class Service:
                 out.setdefault(p.name.lower(), p.stem)
         return out
 
+    def delete_model(self, model_id: str) -> dict:
+        from server.models import split_info
+        mid = str(model_id or "").strip()
+        if not mid:
+            raise ValueError("missing model id")
+        if self.catalog is None:
+            raise FileNotFoundError("model catalog unavailable")
+        m = self.catalog.get(mid)
+        if m is None:
+            raise FileNotFoundError(f"model not found: {mid}")
+        with self.status_lock:
+            busy_same = bool(self.status.get("busy")) and m.id == self.model
+        if m.id == self.model and (self.loaded() or busy_same):
+            raise GpuBusy("Cannot delete the currently loaded model. Unload or switch models first.")
+        if self.embedder is not None and self.embedder.loaded() and getattr(self.embedder, "_model_id", None) == m.id:
+            raise GpuBusy("Cannot delete the currently loaded embedding model. Unload it first.")
+        _, _, _, sibs = split_info(m.path)
+        sib_names = {s.name.lower() for s in sibs}
+        if self.hub_dl is not None:
+            jobs = self.hub_dl.status().get("jobs") or []
+            for j in jobs:
+                if j.get("status") == "downloading" and str(j.get("filename") or "").lower() in sib_names:
+                    raise GpuBusy("Cannot delete a model while it is downloading. Cancel the download first.")
+        roots: list[Path] = []
+        with self.catalog._lock:
+            cand_dirs = list(self.catalog.dirs) + [ROOT / "models"]
+        for d in cand_dirs:
+            try:
+                if d and d.exists():
+                    roots.append(d.resolve())
+            except OSError:
+                continue
+
+        def in_roots(p: Path) -> bool:
+            try:
+                par = p.parent.resolve()
+                res = p.resolve()
+            except OSError:
+                return False
+            return any(par.is_relative_to(r) and res.is_relative_to(r) for r in roots)
+
+        targets: list[Path] = []
+        seen_t: set[str] = set()
+        for s in sibs:
+            for cand in (s, Path(str(s) + ".part")):
+                key = os.path.normcase(os.path.abspath(str(cand)))
+                if key in seen_t:
+                    continue
+                seen_t.add(key)
+                if cand.exists() or cand.is_symlink():
+                    if cand.is_dir() or cand.suffix.lower() not in (".gguf", ".part") or not in_roots(cand):
+                        raise ValueError("model path is outside allowed model folders")
+                    targets.append(cand)
+        if not targets:
+            raise FileNotFoundError(f"model file not found on disk: {mid}")
+        freed = 0
+        removed: list[str] = []
+        for tpath in targets:
+            try:
+                if not tpath.is_symlink():
+                    freed += tpath.stat().st_size
+            except OSError:
+                pass
+            tpath.unlink()
+            removed.append(tpath.name)
+        with self.catalog._lock:
+            self.catalog._seen.pop(m.path, None)
+        return {
+            "ok": True,
+            "deleted": mid,
+            "files": removed,
+            "freed_bytes": freed,
+            "runtime": self.runtime_state(),
+        }
+
     def search_config_path(self) -> Path:
         if self.remember_model_in:
             return Path(self.remember_model_in).parent / "search.json"
@@ -5629,6 +5704,29 @@ class Service:
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
+    @staticmethod
+    def _speed_stats(samples: list[tuple[float, float, float]], live_cur: float | None = None) -> dict:
+        cur = round(float(live_cur), 1) if (live_cur is not None and live_cur > 0) else (
+            round(samples[-1][2], 1) if samples else None
+        )
+        rates = [r for _, _, r in samples]
+        if live_cur is not None and live_cur > 0:
+            rates.append(float(live_cur))
+        tot_tok = sum(t for t, _, _ in samples)
+        tot_sec = sum(sec for _, sec, _ in samples)
+        avg = round(tot_tok / tot_sec, 1) if tot_sec > 0 else cur
+        series = [round(r, 1) for _, _, r in samples[-24:]]
+        if live_cur is not None and live_cur > 0:
+            series.append(round(float(live_cur), 1))
+        return {
+            "current": cur,
+            "min": round(min(rates), 1) if rates else None,
+            "max": round(max(rates), 1) if rates else None,
+            "avg": avg,
+            "count": len(samples),
+            "series": series[-24:],
+        }
+
     def metrics(self, all_requests=False) -> dict:
         with self.status_lock:
             s = dict(self.status)
@@ -5685,8 +5783,34 @@ class Service:
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        dec_samples: list[tuple[float, float, float]] = []
+        pp_samples: list[tuple[float, float, float]] = []
+        for r in hist:
+            d_rate = r.get("decode_tok_s")
+            d_ms = r.get("decode_ms")
+            d_tok = r.get("engine_generated") or r.get("output_tokens") or 0
+            if d_rate and d_rate > 0:
+                d_sec = (float(d_ms) / 1000.0) if (d_ms and d_ms > 0) else (float(d_tok) / float(d_rate) if d_tok > 0 else 1.0)
+                dec_samples.append((float(d_rate) * d_sec, d_sec, float(d_rate)))
+            p_ms = r.get("prompt_ms")
+            p_read = r.get("prompt_read")
+            if p_read is None:
+                p_read = max(0, (r.get("prompt_tokens") or 0) - (r.get("reused") or 0))
+            p_rate = r.get("prefill_tok_s")
+            if (not p_rate or p_rate <= 0) and p_ms and p_ms > 0 and p_read and p_read > 0:
+                p_rate = float(p_read) / (float(p_ms) / 1000.0)
+            if p_rate and p_rate > 0:
+                p_sec = (float(p_ms) / 1000.0) if (p_ms and p_ms > 0) else (float(p_read) / float(p_rate) if p_read > 0 else 1.0)
+                pp_samples.append((float(p_rate) * p_sec, p_sec, float(p_rate)))
+        live_dec = live.get("tok_s") if state == "generating" else None
+        live_pp = live.get("prefill_tok_s_mean")
+        if (not live_pp or live_pp <= 0) and state == "reading" and live.get("prompt_read") and live.get("elapsed_s"):
+            live_pp = float(live["prompt_read"]) / max(float(live["elapsed_s"]), 0.05)
+        decode_stats = self._speed_stats(dec_samples, live_dec)
+        prefill_stats = self._speed_stats(pp_samples, live_pp if state == "reading" else None)
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
+                "decode_stats": decode_stats, "prefill_stats": prefill_stats,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
@@ -6705,6 +6829,12 @@ class Service:
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
+                                "prefill_tok_s": round(
+                                    (last["prompt_read"] if last.get("prompt_read") is not None else max(0, seen - (last.get("reused") or 0)))
+                                    / (last["prompt_ms"] / 1000), 1)
+                                if last.get("prompt_ms") and (
+                                    last["prompt_read"] if last.get("prompt_read") is not None else max(0, seen - (last.get("reused") or 0))
+                                ) > 0 else None,
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                                 if n and (last.get("generated") or 0) >= 2 and last.get("decode_ms") else None,
                                 "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_blobs": last.get("ram_blobs"),
@@ -8120,10 +8250,27 @@ def make_handler(svc: Service):
             if path == "/config":
                 self._config_post()
                 return
-            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs", "/api/update") and not self._control_body():
+            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs", "/api/update", "/api/hf/delete") and not self._control_body():
                 return
 
-            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs", "/api/update") and not self._own_page("the runtime can be changed"):
+            if path in ("/unload", "/load", "/api/runtime", "/api/model-dirs", "/api/update", "/api/hf/delete") and not self._own_page("the runtime can be changed"):
+                return
+
+            if path == "/api/hf/delete":
+                try:
+                    body = json.loads(getattr(self, "control", b"") or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError("expected JSON object")
+                    res = svc.delete_model(str(body.get("id") or ""))
+                    self._json(200, res)
+                except ValueError as e:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                except FileNotFoundError as e:
+                    self._json(404, {"error": {"type": "not_found_error", "message": str(e)}})
+                except GpuBusy as e:
+                    self._json(409, {"error": {"type": "conflict_error", "message": str(e)}})
+                except OSError as e:
+                    self._json(500, {"error": {"type": "server_error", "message": str(e)}})
                 return
 
             if path == "/api/update":

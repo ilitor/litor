@@ -22,6 +22,7 @@ ALLOWED_DOWNLOAD_HOSTS = (
     "codeload.github.com",
 )
 PRESERVED_TOP_DIRS = frozenset({"data", "models", ".git", ".venv"})
+PORTABLE_RUNTIME_BINS = ("cublasLt64_12.dll", "cublas64_12.dll", "cudart64_12.dll", "litor-vision.exe")
 VER_NUM_RE = re.compile(r"\d+")
 SHA256_LINE_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
 
@@ -34,7 +35,7 @@ def current_version(root: Path) -> str:
             return raw.lstrip("vV").strip()
     except OSError:
         pass
-    return "1.0.1"
+    return "1.0.4"
 
 
 def parse_version(tag: str | None) -> tuple[int, ...]:
@@ -65,6 +66,11 @@ def detect_install_mode(root: Path) -> str:
     return "source"
 
 
+def has_portable_runtime(root: Path) -> bool:
+    eng = root / "engine"
+    return (root / "python" / "python.exe").is_file() and all((eng / b).is_file() for b in PORTABLE_RUNTIME_BINS)
+
+
 def safe_download_url(url: str | None) -> bool:
     if not isinstance(url, str) or not url.strip():
         return False
@@ -78,21 +84,30 @@ def safe_download_url(url: str | None) -> bool:
     return any(host == h or host.endswith("." + h) for h in ALLOWED_DOWNLOAD_HOSTS)
 
 
-def pick_release_asset(release: dict) -> tuple[dict | None, dict | None]:
+def pick_release_asset(release: dict, prefer_delta: bool = False) -> tuple[dict | None, dict | None]:
     assets = release.get("assets") if isinstance(release.get("assets"), list) else []
-    zip_asset = None
-    sha_asset = None
+    full_zip = None
+    delta_zip = None
+    sha_by_name: dict[str, dict] = {}
+    any_sha = None
     for a in assets:
         if not isinstance(a, dict):
             continue
         name = str(a.get("name") or "")
         low = name.lower()
         if low.endswith(".zip") and ("win64" in low or "cuda" in low or "litor" in low):
-            if zip_asset is None or "win64" in low:
-                zip_asset = a
+            if "-update-" in low or low.endswith("-update.zip"):
+                delta_zip = a
+            elif full_zip is None or "win64" in low:
+                full_zip = a
         elif low.endswith(".sha256"):
-            sha_asset = a
-    return zip_asset, sha_asset
+            sha_by_name[low] = a
+            any_sha = a
+    chosen = (delta_zip or full_zip) if prefer_delta else (full_zip or delta_zip)
+    if not chosen:
+        return None, any_sha
+    zlow = str(chosen.get("name") or "").lower()
+    return chosen, sha_by_name.get(zlow + ".sha256") or any_sha
 
 
 def extract_sha256_from_text(text: str | None, asset_name: str = "") -> str | None:
@@ -193,11 +208,14 @@ def _fetch_release_web_fallback(repo: str, timeout: float = 5.0) -> dict:
     try:
         pg = requests.get(html_url, headers=hdrs, timeout=timeout)
         if pg.status_code == 200:
-            zip_a, _ = pick_release_asset({"assets": assets})
-            zname = str(zip_a.get("name") or "") if zip_a else ""
-            sha = extract_sha256_from_text(pg.text, zname) if zname else None
-            if sha and zname:
-                body = f"SHA-256: {sha}  {zname}"
+            lines = []
+            for a in assets:
+                zname = str(a.get("name") or "")
+                if zname.lower().endswith(".zip"):
+                    sha = extract_sha256_from_text(pg.text, zname)
+                    if sha:
+                        lines.append(f"{sha}  {zname}")
+            body = "\n".join(lines)
     except Exception:
         pass
     return {
@@ -346,7 +364,8 @@ class UpdateManager:
     def _summarize_release(self, rel: dict | None) -> dict:
         if not isinstance(rel, dict) or not rel.get("tag_name"):
             return {}
-        zip_a, sha_a = pick_release_asset(rel)
+        prefer_delta = has_portable_runtime(self.root)
+        zip_a, sha_a = pick_release_asset(rel, prefer_delta=prefer_delta)
         asset_name = str(zip_a.get("name") or "") if zip_a else ""
         asset_url = str(zip_a.get("browser_download_url") or "") if zip_a else ""
         asset_size = int(zip_a.get("size") or 0) if zip_a else 0
@@ -363,6 +382,7 @@ class UpdateManager:
             "asset_size": asset_size,
             "asset_sha256": sha or "",
             "sha_url": str(sha_a.get("browser_download_url") or "") if sha_a else "",
+            "delta_mode": prefer_delta,
         }
 
     def status(self, force: bool = False) -> dict:
@@ -414,7 +434,9 @@ class UpdateManager:
         use_cache = False
         with self.lock:
             last = float(self._prefs.get("last_checked") or 0.0)
-            has_cache = isinstance(self._prefs.get("cached_release"), dict)
+            cached = self._prefs.get("cached_release")
+            prefer_delta = has_portable_runtime(self.root)
+            has_cache = isinstance(cached, dict) and cached.get("delta_mode", prefer_delta) == prefer_delta
             use_cache = bool(not force and has_cache and (now - last) < CACHE_TTL_S)
         if use_cache:
             return self.status(force=False)

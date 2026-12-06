@@ -37,6 +37,7 @@
 namespace qwen4
 {
     using u8 = std::uint8_t;
+    using u32 = std::uint32_t;
     using u64 = std::uint64_t;
     using i32 = std::int32_t;
 
@@ -80,21 +81,31 @@ namespace qwen4
         int cpu_id = -1;
     };
 
-    il fn detect_physical_cores() -> std::vector<phys_core>
+    il fn detect_physical_cores(int *out_n_phys = nullptr)
+        -> std::vector<phys_core>
     {
         std::vector<phys_core> cores;
+        std::vector<phys_core> smt_siblings;
 #if defined(_WIN32)
         DWORD bytes = 0;
         GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
         if (bytes == 0)
+        {
+            if (out_n_phys)
+                *out_n_phys = 0;
             return cores;
+        }
         std::vector<u8> buf(bytes);
         if (!GetLogicalProcessorInformationEx(
                 RelationProcessorCore,
                 reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
                     buf.data()),
                 &bytes))
+        {
+            if (out_n_phys)
+                *out_n_phys = 0;
             return cores;
+        }
         for (DWORD off = 0; off < bytes;)
         {
             const auto *info = reinterpret_cast<
@@ -106,16 +117,21 @@ namespace qwen4
                 info->Processor.GroupCount >= 1)
             {
                 const GROUP_AFFINITY &ga = info->Processor.GroupMask[0];
-                u64 m = (u64)ga.Mask;
-                if (m != 0)
+                const u64 m = (u64)ga.Mask;
+                bool first = true;
+                for (int bit = 0; bit < 64; ++bit)
                 {
-                    int bit = 0;
-                    while (bit < 64 && ((m >> bit) & 1ull) == 0)
-                        ++bit;
-                    if (bit < 64)
-                        cores.push_back(
-                            {(u32)ga.Group, u64{1} << bit,
-                             (int)ga.Group * 64 + bit});
+                    if (((m >> bit) & 1ull) == 0)
+                        continue;
+                    const phys_core pc{(u32)ga.Group, u64{1} << bit,
+                                       (int)ga.Group * 64 + bit};
+                    if (first)
+                    {
+                        cores.push_back(pc);
+                        first = false;
+                    }
+                    else
+                        smt_siblings.push_back(pc);
                 }
             }
             off += info->Size;
@@ -127,11 +143,45 @@ namespace qwen4
         {
             std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) +
                             "/topology/thread_siblings_list");
-            int first = -1;
-            if (f >> first && first >= 0 && seen.insert(first).second)
-                cores.push_back({0u, 0ull, first});
+            std::string s;
+            if (!std::getline(f, s))
+                continue;
+            std::vector<int> sibs;
+            size_t pos = 0;
+            while (pos < s.size())
+            {
+                while (pos < s.size() &&
+                       (s[pos] == ',' || s[pos] == ' ' || s[pos] == '\n' ||
+                        s[pos] == '\r'))
+                    ++pos;
+                if (pos >= s.size() || s[pos] < '0' || s[pos] > '9')
+                    break;
+                int a = 0;
+                while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9')
+                    a = a * 10 + (s[pos++] - '0');
+                int b = a;
+                if (pos < s.size() && s[pos] == '-')
+                {
+                    ++pos;
+                    b = 0;
+                    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9')
+                        b = b * 10 + (s[pos++] - '0');
+                }
+                for (int v = a; v <= b && v < hw; ++v)
+                    sibs.push_back(v);
+            }
+            if (!sibs.empty() && seen.insert(sibs[0]).second)
+            {
+                cores.push_back({0u, 0ull, sibs[0]});
+                for (size_t k = 1; k < sibs.size(); ++k)
+                    if (seen.insert(sibs[k]).second)
+                        smt_siblings.push_back({0u, 0ull, sibs[k]});
+            }
         }
 #endif
+        if (out_n_phys)
+            *out_n_phys = (int)cores.size();
+        cores.insert(cores.end(), smt_siblings.begin(), smt_siblings.end());
         return cores;
     }
 
@@ -156,7 +206,7 @@ namespace qwen4
 #endif
     }
 
-    struct cpu_exp_job
+    struct alignas(64) cpu_exp_job
     {
         const u8 *w_gate = nullptr;
         const u8 *w_up = nullptr;
@@ -165,14 +215,15 @@ namespace qwen4
         int tok_idx[8] = {};
         int out_slot[8] = {};
         std::atomic<int> gu_rem{0};
+        std::atomic<u8> act_ready{0};
     };
 
     struct cpu_expert_pool
     {
         static constexpr int max_tok = 8;
         static constexpr int max_jobs = 64;
-        static constexpr int gu_tile = 32;
-        static constexpr int down_tile = 64;
+        static constexpr int gu_tile = 16;
+        static constexpr int down_tile = 32;
 
         bool enabled = false;
         int n_workers = 0;
@@ -205,10 +256,8 @@ namespace qwen4
         std::vector<u8> h_act_buf;
         size_t h_act_stride = 0;
 
-        std::atomic<int> gu_cursor{0};
-        std::atomic<int> gu_completed{0};
-        std::atomic<int> down_cursor{0};
-        std::atomic<int> down_completed{0};
+        alignas(64) std::atomic<int> gu_cursor{0};
+        alignas(64) std::atomic<int> down_cursor{0};
 
         cpu_expert_pool() = default;
         ~cpu_expert_pool() { shutdown(); }
@@ -244,14 +293,15 @@ namespace qwen4
                 req = std::atoi(v);
             if (req == 0)
                 return;
+            int det_phys = 0;
             const int hw = (int)std::thread::hardware_concurrency();
-            const auto cores = detect_physical_cores();
-            const int n_phys = !cores.empty()
-                                   ? (int)cores.size()
-                                   : std::max(1, hw / 2);
+            const auto cores = detect_physical_cores(&det_phys);
+            const int n_phys = det_phys > 0 ? det_phys : std::max(1, hw / 2);
+            const int auto_t = std::min(
+                std::max(1, hw - 1),
+                n_phys + (hw > n_phys ? (hw - n_phys) / 2 : 0));
             const int total_t =
-                req > 0 ? std::clamp(req, 1, 32)
-                        : std::clamp(n_phys, 1, 16);
+                req > 0 ? std::clamp(req, 1, 32) : std::clamp(auto_t, 1, 24);
             n_workers = std::max(0, total_t - 1);
             bool pin_on = true;
             if (const char *pv = std::getenv("LITOR_Q4_CPU_PIN"))
@@ -275,7 +325,7 @@ namespace qwen4
             for (int w = 0; w < n_workers; ++w)
             {
                 phys_core target{};
-                if (pin_on && cores.size() >= 2 && w + 1 < (int)cores.size())
+                if (pin_on && w + 1 < (int)cores.size())
                     target = cores[w + 1];
                 workers.emplace_back([this, target] { worker_loop(target); });
             }
@@ -317,11 +367,10 @@ namespace qwen4
                         litor::kernels::q4_cpu_quant_act(cur_d_act_kind, src,
                                                          dst, n_ff);
                     }
+                    jb.act_ready.store(1, std::memory_order_release);
                 }
-                gu_completed.fetch_add(1, std::memory_order_release);
             }
-            while (gu_completed.load(std::memory_order_acquire) < n_gu_tiles)
-                cpu_pause();
+            int ready_j = -1;
             for (;;)
             {
                 const int idx =
@@ -333,6 +382,12 @@ namespace qwen4
                 const int r0 = tile * down_tile;
                 const int r1 = std::min(n_embd, r0 + down_tile);
                 auto &jb = jobs[j];
+                if (j != ready_j)
+                {
+                    while (!jb.act_ready.load(std::memory_order_acquire))
+                        cpu_pause();
+                    ready_j = j;
+                }
                 const void *hp[max_tok];
                 float *op[max_tok];
                 for (int t = 0; t < jb.nt; ++t)
@@ -345,7 +400,6 @@ namespace qwen4
                 litor::kernels::q4_cpu_down_rows(
                     cur_d_type, jb.w_down, cur_d_row, n_ff, hp, jb.nt, op, r0,
                     r1);
-                down_completed.fetch_add(1, std::memory_order_release);
             }
         }
 
@@ -408,13 +462,14 @@ namespace qwen4
             n_gu_tiles = n_jobs * n_gu_tiles_per_job;
             n_down_tiles = n_jobs * n_down_tiles_per_job;
             for (int j = 0; j < n_jobs; ++j)
+            {
                 jobs[j].gu_rem.store(n_gu_tiles_per_job,
                                      std::memory_order_relaxed);
+                jobs[j].act_ready.store(0, std::memory_order_relaxed);
+            }
 
             gu_cursor.store(0, std::memory_order_relaxed);
-            gu_completed.store(0, std::memory_order_relaxed);
             down_cursor.store(0, std::memory_order_relaxed);
-            down_completed.store(0, std::memory_order_relaxed);
             workers_done.store(0, std::memory_order_relaxed);
 
             epoch.fetch_add(1, std::memory_order_seq_cst);

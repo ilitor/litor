@@ -4,15 +4,18 @@
 
 Medições em RTX 3060 12 GB (`sm_86`, DDR4) e GTX 1070 8 GB (`sm_61`, DDR4). Voltar ao [README](README.md).
 
-## Qwen4-35B-A3B (`qwen4exp`, RTX 3060 12 GB)
+## Qwen4-35B-A3B (`qwen4exp`, RTX 3060 12 GB, `v1.0.4` 100% Lossless)
 
-| Config (`UD-Q4_K_XL`, 36 GB split) | Ctx | KV | Experts VRAM | Prefill | Decode | Qualidade / Recall |
-|---|---|---|---|---|---|---|
-| **Lossless Padrão (`--spec 2`)** | 256K | `Q8` | 3,176 / 10,240 | **518+ tok/s** | **41.3 - 56.0 tok/s** | SQL/Py/C++/HTML OK, 0% perda |
-| **Turbo Lossless (`GPU_MISS_PCT=20`)** | 256K | `Q8` | 3,176 / 10,240 | **518+ tok/s** | **51.1 tok/s** (HTML) | **0.000 KLD extra**, 100% lossless |
-| **Contexto Elástico 1M (`KV Q4`)** | **1,048,576** | `Q4` | 3,200+ / 10,240 | **518.3 tok/s** (58K) | **40.8 tok/s** | **5/5 agulhas** @ 58,220 tok, `vram_elastic=1` |
-| **Modo 16 GB RAM (`mmap` AVX2)** | 256K | `Q4` | 3,200+ / 10,240 | **450+ tok/s** | **36.8 tok/s** | 4,984 experts `mmap` zero-copy + PLE `direct-nvme` |
-| Sem MTP (`--spec 0`) | 256K | `Q8` | 3,176 / 10,240 | 518+ tok/s | 31.4 tok/s | Referência (`--spec 2` = **1.61x** lossless) |
+| Quant / Config | Ctx Ativo | KV | Prefill | Decode | Fidelidade / Notas |
+|---|---|---|---|---|---|
+| **`UD-IQ3_XXS` (15.5 GB)** | 8K | `Q8` | **1,203.6 tok/s** | **80.5 tok/s** | 100% lossless (`--spec 2`, `cold=0`) |
+| **`UD-IQ3_XXS` (15.5 GB)** | 32K / 64K | `Q8` | **1,095.3 / 1,056.1 tok/s** | **78.7 / 79.6 tok/s** | Contexto cheio `KV Q8`, prefill BF16 Tensor Core |
+| **`UD-IQ3_XXS` (15.5 GB)** | 128K | `Q8` | **1,038.1 tok/s** | **71.8 - 75.8 tok/s** | 128K cheio `KV Q8` + pool PLE/AVX2 assíncrono |
+| **`UD-IQ3_XXS` (15.5 GB)** | 252K (cap 256K) | `Q8` | **848.0 - 935.5 tok/s** | **52.2 tok/s** | 256K quase cheio `KV Q8` em 12 GB VRAM |
+| **`UD-Q4_K_XL` (36 GB split)** | 8K / 32K / 64K | `Q8` | **1,048.5 tok/s** (8K) | **62.2 / 60.1 - 62.6 tok/s** | SQL/Py/C++/HTML OK, 0% perda |
+| **`UD-Q4_K_XL` (36 GB split)** | 128K / 252K | `Q8` | **863.4 tok/s** (252K) | **55.3 - 58.1 / 44.2 tok/s** | 100% lossless `KV Q8` |
+| **`UD-Q4_K_XL` (Elástico 1M)** | **1,048,576** | `Q4` | **518.3+ tok/s** (58K) | **40.8 tok/s** | **5/5 agulhas** @ 58,220 tok, `vram_elastic=1` |
+| **`UD-Q4_K_XL` (16 GB RAM `mmap`)** | 256K | `Q4` | **450+ tok/s** | **36.8 tok/s** | `mmap` AVX2 zero-copy + PLE `direct-nvme` |
 
 ### Auditoria de Fidelidade Qwen4 (`v1.0.2` vs Poda Anterior)
 

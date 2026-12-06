@@ -3208,7 +3208,10 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < 4 * WARPS * WARP / 32) {
+    if (mmvq_warp_on() && n_out >= 128) {
+        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+        native_mmvq_1warp_kernel<IQ4XSTraits><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+    } else if (n_in / 256 < 4 * WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_iq4_xs_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -3454,7 +3457,7 @@ __global__ void native_mmvq_group_warp_kernel(const MvGroupArgs g) {
 
 template<typename F>
 bool mv_group_launch(const NativeMv* mv, int n, int n_in, cudaStream_t s, const NativeMvF32* f32, int n_f32) {
-    if (n_in % F::DIV != 0 || n_in / F::DIV < F::BPI) return false;
+    if (n_in % F::DIV != 0) return false;
     MvGroupArgs g{};
     g.n = n;
     g.n_in = n_in;
@@ -3472,7 +3475,9 @@ bool mv_group_launch(const NativeMv* mv, int n, int n_in, cudaStream_t s, const 
         g.fstart[i + 1] = g.fstart[i] + f32[i].n_out;
     }
     const int total = g.start[n] + g.fstart[n_f32];
-    if (mmvq_warp_on() && total >= 128) {
+    const bool use_warp = mmvq_warp_on() && total >= 128;
+    if (n_in / F::DIV < (use_warp ? WARP / F::T : F::BPI)) return false;
+    if (use_warp) {
         const unsigned blocks = unsigned((total + WARPS - 1) / WARPS);
         native_mmvq_group_warp_kernel<F><<<blocks, dim3(WARP, WARPS), 0, s>>>(g);
     } else {
@@ -3654,6 +3659,122 @@ bool mv_group_q8p_launch(const NativeMv* mv, int n, int n_in, cudaStream_t s, co
 }
 #endif
 
+struct GroupColsArg {
+    const void* ptr[NATIVE_MV_GROUP];
+    const half* d_ptr[NATIVE_MV_GROUP];
+    const Q81Block* x[NATIVE_MV_GROUP];
+    float* y[NATIVE_MV_GROUP];
+    int n_out[NATIVE_MV_GROUP];
+    int block_base[NATIVE_MV_GROUP + 1];
+    int count, n_in;
+};
+
+__device__ __forceinline__ int group_cols_mat(const GroupColsArg& g) {
+    int k = 0;
+    while (k + 1 < g.count && int(blockIdx.x) >= g.block_base[k + 1]) ++k;
+    return k;
+}
+
+template<int NCOLS>
+__device__ __forceinline__ void group_cols_store(const GroupColsArg& g, int k, int row, int lane,
+                                                 const float (&acc)[NCOLS]) {
+    float* yk = g.y[k];
+    const int n_out = g.n_out[k];
+#pragma unroll
+    for (int c = 0; c < NCOLS; ++c) {
+        const float sum = warp_sum(acc[c]);
+        if (lane == 0) yk[std::size_t(c) * n_out + row] = sum;
+    }
+}
+
+template<typename F, int NCOLS>
+__launch_bounds__(WARPS * WARP, 6)
+__global__ void native_mmvq_group_cols_kernel(const GroupColsArg g) {
+    extern __shared__ int4 grp_cols_smem[];
+    Q81Block* sx = reinterpret_cast<Q81Block*>(grp_cols_smem);
+    const int k = group_cols_mat(g);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int x_stride = g.n_in / Q8K;
+    const int x_words = NCOLS * x_stride * int(sizeof(Q81Block) / sizeof(int));
+    const int* src_x = reinterpret_cast<const int*>(g.x[k]);
+    int* dst_x = reinterpret_cast<int*>(sx);
+    for (int i = tid; i < x_words; i += WARPS * WARP) dst_x[i] = src_x[i];
+    __syncthreads();
+
+    const int row = (int(blockIdx.x) - g.block_base[k]) * WARPS + int(threadIdx.y);
+    if (row >= g.n_out[k]) return;
+    const int blocks_per_row = g.n_in / F::DIV;
+    const auto* wr = static_cast<const typename F::Block*>(g.ptr[k]) + std::size_t(row) * blocks_per_row;
+    const int lane = int(threadIdx.x), kqs = F::kqs(lane);
+    constexpr int WBPI = WARP / F::T;
+    float acc[NCOLS] = {};
+    for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WBPI) {
+        const typename F::W wv = F::load(wr + kbx, kqs);
+        const int kby = kbx * F::KBY;
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c)
+            acc[c] += F::apply(wv, sx + std::size_t(c) * x_stride + kby, kqs);
+    }
+    group_cols_store<NCOLS>(g, k, row, lane, acc);
+}
+
+template<int NCOLS>
+__launch_bounds__(WARPS * WARP, 6)
+__global__ void q8_packed_group_cols_kernel(const GroupColsArg g) {
+    extern __shared__ int4 q8p_cols_smem[];
+    int8_t* sx = reinterpret_cast<int8_t*>(q8p_cols_smem);
+    const int nb = g.n_in / Q8K;
+    float* sd = reinterpret_cast<float*>(sx + std::size_t(NCOLS) * g.n_in);
+    const int k = group_cols_mat(g);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const Q81Block* x = g.x[k];
+    const int q_ints = NCOLS * (g.n_in / 4);
+    int* dst_q = reinterpret_cast<int*>(sx);
+    for (int i = tid; i < q_ints; i += WARPS * WARP)
+        dst_q[i] = reinterpret_cast<const int*>(x[i >> 3].qs)[i & 7];
+    for (int b = tid; b < NCOLS * nb; b += WARPS * WARP)
+        sd[b] = __low2float(x[b].ds);
+    __syncthreads();
+
+    const int row = (int(blockIdx.x) - g.block_base[k]) * WARPS + int(threadIdx.y);
+    if (row >= g.n_out[k]) return;
+    const int lane = int(threadIdx.x);
+    const int nch = g.n_in / 16;
+    const int4* w = reinterpret_cast<const int4*>(static_cast<const int8_t*>(g.ptr[k]) + std::size_t(row) * g.n_in);
+    const half* d = g.d_ptr[k] + std::size_t(row) * nb;
+    float acc[NCOLS] = {};
+    for (int ch = lane; ch < nch; ch += WARP) {
+#if defined(__HIPCC__)
+        const int4 wv = w[ch];
+        const float dw = __half2float(d[ch >> 1]);
+#else
+        const int4 wv = __ldcs(w + ch);
+        const float dw = __half2float(__ldcs(d + (ch >> 1)));
+#endif
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            const int4 xv = reinterpret_cast<const int4*>(sx + std::size_t(c) * g.n_in)[ch];
+            int s = LITOR_DP4A(wv.x, xv.x, 0);
+            s = LITOR_DP4A(wv.y, xv.y, s);
+            s = LITOR_DP4A(wv.z, xv.z, s);
+            s = LITOR_DP4A(wv.w, xv.w, s);
+            acc[c] += dw * sd[c * nb + (ch >> 1)] * float(s);
+        }
+    }
+    group_cols_store<NCOLS>(g, k, row, lane, acc);
+}
+
+template<typename F>
+void mv_group_cols_launch(const GroupColsArg& g, int ncols, unsigned grid, std::size_t smem, cudaStream_t s) {
+    const dim3 threads(WARP, WARPS);
+    switch (ncols) {
+    case 1: native_mmvq_group_cols_kernel<F, 1><<<grid, threads, smem, s>>>(g); break;
+    case 2: native_mmvq_group_cols_kernel<F, 2><<<grid, threads, smem, s>>>(g); break;
+    case 3: native_mmvq_group_cols_kernel<F, 3><<<grid, threads, smem, s>>>(g); break;
+    default: native_mmvq_group_cols_kernel<F, 4><<<grid, threads, smem, s>>>(g); break;
+    }
+}
+
 }
 
 bool native_mmvq_group(int ggml_type, const NativeMv* mv, int n, int n_in, void* stream, const NativeMvF32* f32,
@@ -3680,8 +3801,67 @@ bool native_mmvq_group(int ggml_type, const NativeMv* mv, int n, int n_in, void*
     case 12: return mv_group_launch<Q4KTraits>(mv, n, n_in, s, f32, n_f32);
     case 13: return mv_group_launch<Q5KTraits>(mv, n, n_in, s, f32, n_f32);
     case 14: return mv_group_launch<Q6KTraits>(mv, n, n_in, s, f32, n_f32);
+    case 20: return mv_group_launch<SmallTraits<IQ4NLBlock, 4>>(mv, n, n_in, s, f32, n_f32);
+    case 23: return mv_group_launch<IQ4XSTraits>(mv, n, n_in, s, f32, n_f32);
     default: return false;
     }
+}
+
+bool native_mmvq_group_cols(int ggml_type, const NativeMv* mvs, int count, int n_in, int ncols, void* stream) {
+    if (!mvs || !stream || count < 2 || count > NATIVE_MV_GROUP || ncols < 1 || ncols > 4 || n_in <= 0 ||
+        n_in > 4096 || (n_in % 256) != 0)
+        return false;
+    if (ncols == 1 && native_mmvq_group(ggml_type, mvs, count, n_in, stream)) return true;
+    GroupColsArg g{};
+    g.count = count;
+    g.n_in = n_in;
+    int n_packed = 0;
+    for (int k = 0; k < count; ++k) {
+        if (!mvs[k].w || !mvs[k].x_q8_1 || !mvs[k].y || mvs[k].n_out <= 0) return false;
+        const int8_t* pqs = nullptr;
+        const void* pd = nullptr;
+        int pin = 0, pout = 0;
+        if (native_q8_0_packed_lookup(mvs[k].w, &pqs, &pd, &pin, &pout)) {
+            if (ggml_type != 8 || pin != n_in || pout != mvs[k].n_out ||
+                reinterpret_cast<std::uintptr_t>(pqs) % 16 != 0)
+                return false;
+            g.ptr[k] = pqs;
+            g.d_ptr[k] = static_cast<const half*>(pd);
+            ++n_packed;
+        } else {
+            g.ptr[k] = mvs[k].w;
+        }
+        g.x[k] = static_cast<const Q81Block*>(mvs[k].x_q8_1);
+        g.y[k] = mvs[k].y;
+        g.n_out[k] = mvs[k].n_out;
+        g.block_base[k + 1] = g.block_base[k] + (mvs[k].n_out + WARPS - 1) / WARPS;
+    }
+    if (n_packed > 0 && n_packed != count) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const unsigned grid = unsigned(g.block_base[count]);
+    const dim3 threads(WARP, WARPS);
+    const std::size_t smem = std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
+    if (n_packed == count) {
+        switch (ncols) {
+        case 1: q8_packed_group_cols_kernel<1><<<grid, threads, smem, s>>>(g); break;
+        case 2: q8_packed_group_cols_kernel<2><<<grid, threads, smem, s>>>(g); break;
+        case 3: q8_packed_group_cols_kernel<3><<<grid, threads, smem, s>>>(g); break;
+        default: q8_packed_group_cols_kernel<4><<<grid, threads, smem, s>>>(g); break;
+        }
+        launch_check();
+        return true;
+    }
+    switch (ggml_type) {
+    case 8: mv_group_cols_launch<SmallTraits<Q80Block, 8>>(g, ncols, grid, smem, s); break;
+    case 12: mv_group_cols_launch<Q4KTraits>(g, ncols, grid, smem, s); break;
+    case 13: mv_group_cols_launch<Q5KTraits>(g, ncols, grid, smem, s); break;
+    case 14: mv_group_cols_launch<Q6KTraits>(g, ncols, grid, smem, s); break;
+    case 20: mv_group_cols_launch<SmallTraits<IQ4NLBlock, 4>>(g, ncols, grid, smem, s); break;
+    case 23: mv_group_cols_launch<IQ4XSTraits>(g, ncols, grid, smem, s); break;
+    default: return false;
+    }
+    launch_check();
+    return true;
 }
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
@@ -3872,10 +4052,10 @@ constexpr IlRows kIlRows_61[] = {
 };
 
 constexpr IlRows kIlRows_86[] = {
-    {23, {{0, 0, 0, 0, 0}, {0, 0, 2, 4, 4}, {0, 1, 1, 1, 1}}},
+    {23, {{0, 0, 0, 0, 0}, {0, 1, 2, 4, 4}, {0, 1, 1, 1, 1}}},
     {12, {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},
     {13, {{0, 0, 1, 1, 1}, {0, 4, 1, 1, 1}, {0, 1, 1, 1, 2}}},
-    {14, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 2}, {0, 0, 1, 1, 1}}},
+    {14, {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 2}, {0, 1, 1, 1, 1}}},
     {11, {{1, 2, 2, 2, 2}, {1, 1, 1, 2, 2}, {1, 1, 1, 1, 1}}},
 };
 

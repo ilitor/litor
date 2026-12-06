@@ -3751,20 +3751,20 @@ namespace litor::kernels
                 __threadfence_block();
             }
             __syncthreads();
-            const int rev0 = (b * d2_warps + warp) * t_chunk;
-            const int t_cnt = min(t_chunk, n_tiles - rev0);
+            const int w_id = b * d2_warps + warp;
+            const int stride_w = n_block * d2_warps;
             const int nr4 = a.n_rel >> 2;
             const size_t tile_stride = (size_t)a.n_head_kv * 4224;
             const u8 *kc_hk = (const u8 *)a.k_cache + (size_t)hk * 4224;
             float *tile_ml = a.scratch + (size_t)a.n_head * q4v_blocks * (dec_hd + 2) + (size_t)hk * max_tiles * (2 * gr);
             __half *lg_hk = (__half *)a.q4_lg16 + (size_t)hk * max_tiles * (gr * 32);
             float wmax[gr];
+            float gpub[gr];
 #pragma unroll
             for (int g = 0; g < gr; ++g)
-                wmax[g] = neg_inf;
-            for (int dt = 0; dt < t_cnt; ++dt)
+                wmax[g] = neg_inf, gpub[g] = 0.0f;
+            for (int tile = (n_tiles - 1) - w_id; tile >= 0; tile -= stride_w)
             {
-                const int tile = (n_tiles - 1) - (rev0 + dt);
                 const int kp0 = tile * lanes, kp = kp0 + lane;
                 const bool full_tile = (kp0 + 31) <= p;
                 const bool live = full_tile || (kp <= p);
@@ -3829,9 +3829,22 @@ namespace litor::kernels
                     {
                         ml[g] = tm;
                         ml[gr + g] = tl;
+                        if (tm > gpub[g])
+                        {
+                            atomicMax(a.q4_gm + hk * 4 + g,
+                                      (int)__float_as_uint(tm));
+                            gpub[g] = tm;
+                        }
                     }
                     wmax[g] = nw;
-                    if (tm >= fmaxf(0.0f, nw) - vskip)
+                    float gm_cur = nw;
+                    if (lane == 0)
+                        gm_cur = fmaxf(
+                            nw,
+                            __uint_as_float(
+                                (unsigned)__ldcg(a.q4_gm + hk * 4 + g)));
+                    gm_cur = __shfl_sync(0xffffffffu, gm_cur, 0);
+                    if (tm >= fmaxf(0.0f, gm_cur) - vskip)
                         lg_t[g * 32 + lane] = __float2half(live ? (logit[g] - tm) : -65504.0f);
                 }
             }
@@ -3839,7 +3852,7 @@ namespace litor::kernels
             {
 #pragma unroll
                 for (int g = 0; g < gr; ++g)
-                    if (wmax[g] > 0.0f)
+                    if (wmax[g] > gpub[g])
                         atomicMax(a.q4_gm + hk * 4 + g, (int)__float_as_uint(wmax[g]));
             }
         }
@@ -4242,7 +4255,6 @@ namespace litor::kernels
                 {
                     const size_t hoff = ((size_t)rtile * a.n_head_kv + hk) * 2304;
                     const u8 *kt = (const u8 *)a.k_cache + hoff;
-                    const u8 *vt = (const u8 *)a.v_cache + hoff;
                     const u32 *kn = (const u32 *)kt;
                     const __half *ksc = (const __half *)(kt + 2048);
                     for (int i = threadIdx.x; i < 128; i += blockDim.x)
@@ -4292,6 +4304,172 @@ namespace litor::kernels
                             *(int4 *)&sh.kv.k[slot][grp * 32 + 16] = make_int4(0, 0, 0, 0);
                         }
                     }
+                }
+                else if (a.kv_q8t)
+                {
+                    const size_t hoff = ((size_t)rtile * a.n_head_kv + hk) * 4224;
+                    const u8 *kt = (const u8 *)a.k_cache + hoff;
+                    const int4 *kn = (const int4 *)kt;
+                    for (int i = threadIdx.x; i < 256; i += blockDim.x)
+                    {
+                        const int c4 = i >> 5, slot_k = i & 31, kp_k = kp0 + slot_k;
+                        const int4 kv4 = (kp_k >= k_first && kp_k <= k_last)
+                                             ? __ldg(kn + i)
+                                             : make_int4(0, 0, 0, 0);
+                        *(int4 *)&sh.kv.k[slot_k][16 * c4] = kv4;
+                    }
+                    if (threadIdx.x < 32)
+                    {
+                        const int kp = kp0 + threadIdx.x;
+                        const bool in = kp >= k_first && kp <= k_last;
+                        sh.ks[threadIdx.x] = in ? a.scale * __ldg((const float *)(kt + 4096) + threadIdx.x) : 0.0f;
+                    }
+                }
+                else
+                {
+                    const int kbase = kp0 % a.ring_rows;
+                    for (int i = threadIdx.x; i < pf_keys * (pf_hd / 16); i += blockDim.x)
+                    {
+                        const int kr = i / (pf_hd / 16), c = i % (pf_hd / 16),
+                                  kp = kp0 + kr;
+                        int4 kv4 = make_int4(0, 0, 0, 0);
+                        if (kp >= k_first && kp <= k_last)
+                        {
+                            const int kat = kbase + kr >= a.ring_rows
+                                                ? kbase + kr - a.ring_rows
+                                                : kbase + kr;
+                            const size_t off =
+                                (size_t)kat * row_bytes + (size_t)hk * pf_hd + 16 * c;
+                            kv4 = *(const int4 *)((const i8 *)a.k_cache + off);
+                        }
+                        *(int4 *)&sh.kv.k[kr][16 * c] = kv4;
+                    }
+                    for (int i = threadIdx.x; i < pf_keys; i += blockDim.x)
+                    {
+                        const int kp = kp0 + i;
+                        const bool in = kp >= k_first && kp <= k_last;
+                        const int kat = kbase + i >= a.ring_rows ? kbase + i - a.ring_rows
+                                                                 : kbase + i;
+                        const size_t row = (size_t)(in ? kat : 0) * row_bytes;
+                        sh.ks[i] = in ? a.scale * ((const float *)((const i8 *)a.k_cache + row + kv_dim))[hk]
+                                      : 0.0f;
+                    }
+                }
+                const int dlo = max(0, p_first - (kp0 + pf_keys - 1)),
+                          dhi = min(a.extent - 1, p_last - kp0);
+                const bool has_rel = dlo <= dhi;
+                if (has_rel)
+                    for (int i = threadIdx.x; i < (dhi - dlo + 1) * pf_rel;
+                         i += blockDim.x)
+                    {
+                        const int d = dlo + i / pf_rel, r = i % pf_rel;
+                        sh.relb[i / pf_rel][r] =
+                            r < a.n_rel ? a.rel_bias[(size_t)d * a.n_rel + r] : 0.0f;
+                    }
+                __syncthreads();
+
+                float lg[pf_keys / 8][4], mx[2] = {neg_inf, neg_inf};
+                bool row_need = false;
+                if (live_warp)
+                {
+                    int sacc[pf_keys / 8][4];
+#pragma unroll
+                    for (int j = 0; j < pf_keys / 8; ++j)
+                    {
+                        sacc[j][0] = sacc[j][1] = sacc[j][2] = sacc[j][3] = 0;
+#pragma unroll
+                        for (int s4 = 0; s4 < 4; ++s4)
+                        {
+                            const int b0 =
+                                *(const int *)&sh.kv.k[8 * j + g][32 * s4 + 4 * tq];
+                            const int b1 =
+                                *(const int *)&sh.kv.k[8 * j + g][32 * s4 + 16 + 4 * tq];
+                            mma_s8_16832(sacc[j], qa_frag[s4], b0, b1);
+                        }
+                    }
+
+                    const bool interior = !has_rel && kp0 >= k_min_last && (kp0 + pf_keys - 1) <= p_first;
+                    if (interior)
+                    {
+#pragma unroll
+                        for (int ri = 0; ri < 2; ++ri)
+                        {
+                            const float qdr = qd[ri], skv = sinkv[ri];
+                            if (on[ri])
+                            {
+#pragma unroll
+                                for (int j = 0; j < pf_keys / 8; ++j)
+#pragma unroll
+                                    for (int e = 0; e < 2; ++e)
+                                    {
+                                        const int col = 8 * j + 2 * tq + e;
+                                        const float v = fmaf(sh.ks[col] * qdr, (float)sacc[j][2 * ri + e], -skv);
+                                        lg[j][2 * ri + e] = v;
+                                        mx[ri] = fmaxf(mx[ri], v);
+                                    }
+                            }
+                            else
+                            {
+#pragma unroll
+                                for (int j = 0; j < pf_keys / 8; ++j)
+                                    lg[j][2 * ri] = lg[j][2 * ri + 1] = neg_inf;
+                            }
+                            mx[ri] = fmaxf(mx[ri], __shfl_xor_sync(0xffffffffu, mx[ri], 1));
+                            mx[ri] = fmaxf(mx[ri], __shfl_xor_sync(0xffffffffu, mx[ri], 2));
+                            if (on[ri] && (pf_vskip <= 0.0f || mx[ri] >= m[ri] - pf_vskip))
+                                row_need = true;
+                        }
+                    }
+                    else
+                    {
+#pragma unroll
+                        for (int ri = 0; ri < 2; ++ri)
+                        {
+                            const int row = warp * 16 + g + 8 * ri;
+                            float rr[pf_rel];
+                            if (has_rel)
+                            {
+#pragma unroll
+                                for (int r = 0; r < pf_rel; ++r)
+                                    rr[r] = sh.r[row][r];
+                            }
+#pragma unroll
+                            for (int j = 0; j < pf_keys / 8; ++j)
+#pragma unroll
+                                for (int e = 0; e < 2; ++e)
+                                {
+                                    const int col = 8 * j + 2 * tq + e, kp = kp0 + col,
+                                              d = qp[ri] - kp;
+                                    float v = neg_inf;
+                                    if (on[ri] && kp <= qp[ri] && kp >= kmin[ri] && kp <= k_last)
+                                    {
+                                        float bias = 0.0f;
+                                        if (has_rel && d < a.extent)
+                                        {
+                                            const float *rb = sh.relb[d - dlo];
+#pragma unroll
+                                            for (int r = 0; r < pf_rel; ++r)
+                                                bias += rr[r] * rb[r];
+                                        }
+                                        v = fmaf(sh.ks[col] * qd[ri], (float)sacc[j][2 * ri + e], bias - sinkv[ri]);
+                                    }
+                                    lg[j][2 * ri + e] = v;
+                                    mx[ri] = fmaxf(mx[ri], v);
+                                }
+                            mx[ri] = fmaxf(mx[ri], __shfl_xor_sync(0xffffffffu, mx[ri], 1));
+                            mx[ri] = fmaxf(mx[ri], __shfl_xor_sync(0xffffffffu, mx[ri], 2));
+                            if (on[ri] && mx[ri] > -1e30f && (pf_vskip <= 0.0f || mx[ri] >= m[ri] - pf_vskip))
+                                row_need = true;
+                        }
+                    }
+                }
+                const bool any_need = __syncthreads_or(live_warp && row_need);
+                if (pf_vskip > 0.0f && !any_need)
+                    continue;
+                if (a.kv_q4)
+                {
+                    const size_t hoff = ((size_t)rtile * a.n_head_kv + hk) * 2304;
+                    const u8 *vt = (const u8 *)a.v_cache + hoff;
                     const uint4 *vn4 = (const uint4 *)vt;
                     const uint2 *vsc2 = (const uint2 *)(vt + 2048);
                     const __half2 h1032 = __float2half2_rn(1032.0f);
@@ -4346,19 +4524,11 @@ namespace litor::kernels
                 else if (a.kv_q8t)
                 {
                     const size_t hoff = ((size_t)rtile * a.n_head_kv + hk) * 4224;
-                    const u8 *kt = (const u8 *)a.k_cache + hoff;
                     const u8 *vt = (const u8 *)a.v_cache + hoff;
-                    const int4 *kn = (const int4 *)kt;
                     const int4 *vn = (const int4 *)vt;
                     const __half2 h1152 = __float2half2_rn(1152.0f);
                     for (int i = threadIdx.x; i < 256; i += blockDim.x)
                     {
-                        const int c4 = i >> 5, slot_k = i & 31, kp_k = kp0 + slot_k;
-                        const int4 kv4 = (kp_k >= k_first && kp_k <= k_last)
-                                             ? __ldg(kn + i)
-                                             : make_int4(0, 0, 0, 0);
-                        *(int4 *)&sh.kv.k[slot_k][16 * c4] = kv4;
-
                         const int slot_v = i >> 3, cv = i & 7, kp_v = kp0 + slot_v;
                         const int4 vv4 = (kp_v >= k_first && kp_v <= k_last)
                                              ? __ldg(vn + i)
@@ -4387,7 +4557,6 @@ namespace litor::kernels
                     {
                         const int kp = kp0 + threadIdx.x;
                         const bool in = kp >= k_first && kp <= k_last;
-                        sh.ks[threadIdx.x] = in ? a.scale * __ldg((const float *)(kt + 4096) + threadIdx.x) : 0.0f;
                         sh.vs[threadIdx.x] = in ? __ldg((const float *)(vt + 4096) + threadIdx.x) : 0.0f;
                     }
                 }
@@ -4399,7 +4568,7 @@ namespace litor::kernels
                     {
                         const int kr = i / (pf_hd / 16), c = i % (pf_hd / 16),
                                   kp = kp0 + kr;
-                        int4 kv4 = make_int4(0, 0, 0, 0), vv4 = make_int4(0, 0, 0, 0);
+                        int4 vv4 = make_int4(0, 0, 0, 0);
                         if (kp >= k_first && kp <= k_last)
                         {
                             const int kat = kbase + kr >= a.ring_rows
@@ -4407,10 +4576,8 @@ namespace litor::kernels
                                                 : kbase + kr;
                             const size_t off =
                                 (size_t)kat * row_bytes + (size_t)hk * pf_hd + 16 * c;
-                            kv4 = *(const int4 *)((const i8 *)a.k_cache + off);
                             vv4 = *(const int4 *)((const i8 *)a.v_cache + off);
                         }
-                        *(int4 *)&sh.kv.k[kr][16 * c] = kv4;
                         const u32 w[4] = {(u32)vv4.x ^ 0x80808080u,
                                           (u32)vv4.y ^ 0x80808080u,
                                           (u32)vv4.z ^ 0x80808080u,
@@ -4438,121 +4605,13 @@ namespace litor::kernels
                         const int kat = kbase + i >= a.ring_rows ? kbase + i - a.ring_rows
                                                                  : kbase + i;
                         const size_t row = (size_t)(in ? kat : 0) * row_bytes;
-                        sh.ks[i] = in ? a.scale * ((const float *)((const i8 *)a.k_cache + row + kv_dim))[hk]
-                                      : 0.0f;
                         sh.vs[i] =
                             in ? ((const float *)((const i8 *)a.v_cache + row + kv_dim))[hk]
                                : 0.0f;
                     }
                 }
-                const int dlo = max(0, p_first - (kp0 + pf_keys - 1)),
-                          dhi = min(a.extent - 1, p_last - kp0);
-                const bool has_rel = dlo <= dhi;
-                if (has_rel)
-                    for (int i = threadIdx.x; i < (dhi - dlo + 1) * pf_rel;
-                         i += blockDim.x)
-                    {
-                        const int d = dlo + i / pf_rel, r = i % pf_rel;
-                        sh.relb[i / pf_rel][r] =
-                            r < a.n_rel ? a.rel_bias[(size_t)d * a.n_rel + r] : 0.0f;
-                    }
                 __syncthreads();
-                if (!live_warp)
-                    continue;
-
-                int sacc[pf_keys / 8][4];
-#pragma unroll
-                for (int j = 0; j < pf_keys / 8; ++j)
-                {
-                    sacc[j][0] = sacc[j][1] = sacc[j][2] = sacc[j][3] = 0;
-#pragma unroll
-                    for (int s4 = 0; s4 < 4; ++s4)
-                    {
-                        const int b0 =
-                            *(const int *)&sh.kv.k[8 * j + g][32 * s4 + 4 * tq];
-                        const int b1 =
-                            *(const int *)&sh.kv.k[8 * j + g][32 * s4 + 16 + 4 * tq];
-                        mma_s8_16832(sacc[j], qa_frag[s4], b0, b1);
-                    }
-                }
-
-                float lg[pf_keys / 8][4], mx[2] = {neg_inf, neg_inf};
-                bool row_need = false;
-                const bool interior = !has_rel && kp0 >= k_min_last && (kp0 + pf_keys - 1) <= p_first;
-                if (interior)
-                {
-#pragma unroll
-                    for (int ri = 0; ri < 2; ++ri)
-                    {
-                        const float qdr = qd[ri], skv = sinkv[ri];
-                        if (on[ri])
-                        {
-#pragma unroll
-                            for (int j = 0; j < pf_keys / 8; ++j)
-#pragma unroll
-                                for (int e = 0; e < 2; ++e)
-                                {
-                                    const int col = 8 * j + 2 * tq + e;
-                                    const float v = fmaf(sh.ks[col] * qdr, (float)sacc[j][2 * ri + e], -skv);
-                                    lg[j][2 * ri + e] = v;
-                                    mx[ri] = fmaxf(mx[ri], v);
-                                }
-                        }
-                        else
-                        {
-#pragma unroll
-                            for (int j = 0; j < pf_keys / 8; ++j)
-                                lg[j][2 * ri] = lg[j][2 * ri + 1] = neg_inf;
-                        }
-                        mx[ri] = fmaxf(mx[ri], __shfl_xor_sync(0xffffffffu, mx[ri], 1));
-                        mx[ri] = fmaxf(mx[ri], __shfl_xor_sync(0xffffffffu, mx[ri], 2));
-                        if (on[ri] && (pf_vskip <= 0.0f || mx[ri] >= m[ri] - pf_vskip))
-                            row_need = true;
-                    }
-                }
-                else
-                {
-#pragma unroll
-                    for (int ri = 0; ri < 2; ++ri)
-                    {
-                        const int row = warp * 16 + g + 8 * ri;
-                        float rr[pf_rel];
-                        if (has_rel)
-                        {
-#pragma unroll
-                            for (int r = 0; r < pf_rel; ++r)
-                                rr[r] = sh.r[row][r];
-                        }
-#pragma unroll
-                        for (int j = 0; j < pf_keys / 8; ++j)
-#pragma unroll
-                            for (int e = 0; e < 2; ++e)
-                            {
-                                const int col = 8 * j + 2 * tq + e, kp = kp0 + col,
-                                          d = qp[ri] - kp;
-                                float v = neg_inf;
-                                if (on[ri] && kp <= qp[ri] && kp >= kmin[ri] && kp <= k_last)
-                                {
-                                    float bias = 0.0f;
-                                    if (has_rel && d < a.extent)
-                                    {
-                                        const float *rb = sh.relb[d - dlo];
-#pragma unroll
-                                        for (int r = 0; r < pf_rel; ++r)
-                                            bias += rr[r] * rb[r];
-                                    }
-                                    v = fmaf(sh.ks[col] * qd[ri], (float)sacc[j][2 * ri + e], bias - sinkv[ri]);
-                                }
-                                lg[j][2 * ri + e] = v;
-                                mx[ri] = fmaxf(mx[ri], v);
-                            }
-                        mx[ri] = fmaxf(mx[ri], __shfl_xor_sync(0xffffffffu, mx[ri], 1));
-                        mx[ri] = fmaxf(mx[ri], __shfl_xor_sync(0xffffffffu, mx[ri], 2));
-                        if (on[ri] && mx[ri] > -1e30f && (pf_vskip <= 0.0f || mx[ri] >= m[ri] - pf_vskip))
-                            row_need = true;
-                    }
-                }
-                if (!__any_sync(0xffffffffu, row_need))
+                if (!live_warp || !__any_sync(0xffffffffu, row_need))
                     continue;
                 float alpha[2];
 #pragma unroll
@@ -6266,11 +6325,12 @@ namespace litor::kernels
         const int group = a.n_head_kv > 0 ? a.n_head / a.n_head_kv : 0;
         if (min_tokens <= 0 || n_tokens < min_tokens || a.head_dim != pf_hd || group < 1 || group > attn_group || a.n_head % a.n_head_kv != 0 || a.n_rel > pf_rel || a.store || a.out_q)
             return false;
-        static const float pf_vskip = []
+        static const float pf_vskip_full = []
         {
             const char *v = std::getenv("LITOR_INK_PF_VSKIP");
-            return v ? std::strtof(v, nullptr) : 0.0f;
+            return v ? std::strtof(v, nullptr) : 18.0f;
         }();
+        const float pf_vskip = a.window == 0 ? pf_vskip_full : 0.0f;
         const dim3 grid((unsigned)((n_tokens + 31) / 32), (unsigned)a.n_head_kv);
         if (group <= 3)
         {

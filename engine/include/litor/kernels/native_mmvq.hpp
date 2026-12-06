@@ -124,6 +124,8 @@ namespace litor::kernels
     bool native_mmvq_group(int ggml_type, const NativeMv *mv, int n, int n_in, void *stream,
                            const NativeMvF32 *f32 = nullptr, int n_f32 = 0);
 
+    bool native_mmvq_group_cols(int ggml_type, const NativeMv *mvs, int count, int n_in, int ncols, void *stream);
+
     constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4
                                                                                     : 8; }
     std::size_t native_q8_1_il_bytes(int n_in, int ncols);

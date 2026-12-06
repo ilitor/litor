@@ -169,7 +169,8 @@ namespace litor::kernels
                               int n_in, int nv, int n_tokens, void *stream);
 
     void qwen35_conv_prefill(float *hist, const float *qkv, const float *w,
-                             float *out, int c_dim, int n_tokens, void *stream);
+                             float *out, int c_dim, int n_tokens, void *stream,
+                             int qkv_stride = 0);
 
     void qwen35_conv_prefill_f16(float *hist, const void *qkv_f16, const float *w,
                                  void *out_f16, int c_dim, int n_tokens,

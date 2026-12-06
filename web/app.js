@@ -57,7 +57,7 @@ let updatePollTimer = 0;
 let updateChecking = false;
 let updateReconnecting = false;
 let draft = { model: null, profile: null, ctx: null, parallel: 1, turbo: false, kv_mode: "q8" };
-let activeView = pref.get("view", "chat");
+let activeView = "panel";
 let chatLayout = pref.get("chatLayout", "comfortable");
 if (!["centered", "comfortable", "wide"].includes(chatLayout)) chatLayout = "comfortable";
 let showAllReqs = false;
@@ -359,9 +359,34 @@ function scrollDown() {
   el.scrollTop = el.scrollHeight;
 }
 
+function copyText(txt) {
+  if (!txt) return Promise.resolve(false);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(txt).then(() => true).catch(() => copyTextFallback(txt));
+  }
+  return Promise.resolve(copyTextFallback(txt));
+}
+
+function copyTextFallback(txt) {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function setView(v) {
   activeView = (v === "panel" || v === "embed" || v === "hub") ? v : "chat";
-  pref.set("view", activeView);
   $("view-chat").hidden = activeView !== "chat";
   $("view-hub").hidden = activeView !== "hub";
   $("view-embed").hidden = activeView !== "embed";
@@ -845,7 +870,9 @@ function renderChat() {
       }
       const acts = document.createElement("div");
       acts.className = "msg-user-acts";
-      acts.innerHTML = `<button type="button" class="msg-act-btn" data-rewind aria-label="${esc(t("msg.rewind"))}" data-tip="${esc(t("msg.rewind"))}" data-tip-sub="${esc(t("msg.rewind_sub"))}">`
+      acts.innerHTML = `<button type="button" class="msg-act-btn" data-copy-user aria-label="${esc(t("msg.copy_user"))}" data-tip="${esc(t("msg.copy_user"))}">`
+        + '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="6.5" y="5.5" width="9" height="11" rx="2"/><path d="M4.5 13.5v-8a2 2 0 0 1 2-2h6"/></svg></button>'
+        + `<button type="button" class="msg-act-btn" data-rewind aria-label="${esc(t("msg.rewind"))}" data-tip="${esc(t("msg.rewind"))}" data-tip-sub="${esc(t("msg.rewind_sub"))}">`
         + '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4.5 13.5 3.5 16.5l3-1 8.8-8.8a1.5 1.5 0 0 0-2.1-2.1L4.5 13.5Z"/><path d="m11.8 6.2 2.1 2.1"/></svg></button>';
       el.appendChild(acts);
     } else {
@@ -1556,11 +1583,34 @@ function renderPanel() {
     $("p-progress-bar").style.width = "0%";
   }
 
+  const decSt = m.decode_stats || {};
+  const ppSt = m.prefill_stats || {};
   const lastTps = reqs.length && reqs[0].decode_tok_s ? reqs[0].decode_tok_s : 0;
-  const curTps = live.tok_s || lastTps || 0;
-  $("kpi-tps").textContent = curTps ? `${fmt(curTps, 1)} t/s` : "-";
-  $("kpi-tps-sub").textContent = live.tok_s ? t("panel.kpi.live") : t("panel.kpi.last_turn");
-  drawSpark($("spark-tps"), hist.tok_s, "#ea7c3c");
+  const curTps = live.tok_s || decSt.current || lastTps || 0;
+  const fmtTps = (v) => (v != null && Number(v) > 0 ? `${fmt(v, 1)} t/s` : "-");
+  $("kpi-tps").textContent = fmtTps(curTps);
+  $("kpi-tps-sub").textContent = live.tok_s
+    ? t("panel.kpi.live")
+    : (decSt.count ? t("panel.kpi.turns", { n: decSt.count }) : t("panel.kpi.last_turn"));
+  if ($("kpi-dec-avg")) $("kpi-dec-avg").textContent = fmtTps(decSt.avg);
+  if ($("kpi-dec-min")) $("kpi-dec-min").textContent = fmtTps(decSt.min);
+  if ($("kpi-dec-max")) $("kpi-dec-max").textContent = fmtTps(decSt.max);
+  const decSeries = (hist.tok_s && hist.tok_s.some((x) => x > 0)) ? hist.tok_s : (decSt.series || []);
+  drawSpark($("spark-tps"), decSeries, "#ea7c3c");
+
+  const livePp = live.state === "reading" ? live.prefill_tok_s_mean : null;
+  const curPp = livePp || ppSt.current || 0;
+  if ($("kpi-pp")) $("kpi-pp").textContent = fmtTps(curPp);
+  if ($("kpi-pp-sub")) {
+    $("kpi-pp-sub").textContent = live.state === "reading"
+      ? t("panel.kpi.live")
+      : (ppSt.count ? t("panel.kpi.turns", { n: ppSt.count }) : t("panel.kpi.last_turn"));
+  }
+  if ($("kpi-pp-avg")) $("kpi-pp-avg").textContent = fmtTps(ppSt.avg);
+  if ($("kpi-pp-min")) $("kpi-pp-min").textContent = fmtTps(ppSt.min);
+  if ($("kpi-pp-max")) $("kpi-pp-max").textContent = fmtTps(ppSt.max);
+  const ppHist = (hist.prefill_tok_s_mean && hist.prefill_tok_s_mean.some((x) => x > 0)) ? hist.prefill_tok_s_mean : (ppSt.series || []);
+  if ($("spark-pp")) drawSpark($("spark-pp"), ppHist, "#4ca6e8");
 
   const gpuName = hs.gpu_name || "NVIDIA GPU";
   $("kpi-gpu-name").textContent = gpuName;
@@ -2990,6 +3040,68 @@ function loadLocalModelFromHub(modelId, isEmbed) {
   setView("chat");
 }
 
+let hubPendingDelete = null;
+
+function isLocalModelActive(modelId) {
+  if (!runtime || !modelId) return false;
+  if (runtime.loaded && runtime.model === modelId) return true;
+  const m = (runtime.models || []).find((x) => x.id === modelId);
+  return Boolean(m && m.embed_loaded);
+}
+
+function openHubDeleteModal(modelId, meta = null) {
+  if (!modelId) return;
+  if (isLocalModelActive(modelId)) {
+    toast(t("hub.del_active_err"));
+    return;
+  }
+  const m = meta || (runtime?.models || []).find((x) => x.id === modelId) || { id: modelId, file: modelId, size: 0 };
+  hubPendingDelete = { id: modelId, repoId: hubDetail ? hubDetail.id : null };
+  $("hub-del-desc").textContent = t("hub.del_desc", { id: m.id || modelId });
+  const sizePart = m.size ? ` · ${fmtSizeBytes(m.size)}` : "";
+  $("hub-del-meta").textContent = `${m.file || modelId}${sizePart}`;
+  $("hub-del-confirm").disabled = false;
+  $("hub-del-modal").showModal();
+}
+
+async function confirmHubDelete() {
+  if (!hubPendingDelete) return;
+  const { id, repoId } = hubPendingDelete;
+  const btn = $("hub-del-confirm");
+  btn.disabled = true;
+  try {
+    const r = await fetch("api/hf/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error?.message || t("hub.del_err"));
+    $("hub-del-modal").close();
+    hubPendingDelete = null;
+    if (d.runtime) {
+      runtime = d.runtime;
+      renderAllRuntime();
+    } else {
+      await fetchPanel(true);
+    }
+    toast(t("hub.del_done", { id, sz: fmtSizeBytes(d.freed_bytes || 0) }));
+    pollHubDownloads(false);
+    if (hubMode === "local") {
+      if (hubSelectedId === id) hubSelectedId = null;
+      renderHubLocalList();
+      if (!(runtime?.models || []).length) {
+        $("hub-detail").innerHTML = `<div class="hub-empty muted">${esc(t("hub.no_local"))}</div>`;
+      }
+    } else if (repoId && hubDetail && hubDetail.id === repoId) {
+      loadHubDetail(repoId);
+    }
+  } catch (e) {
+    btn.disabled = false;
+    toast(e.message || t("hub.del_err"));
+  }
+}
+
 function renderHubLocalList() {
   const q = ($("hub-search-in").value || "").trim().toLowerCase();
   const list = (runtime && runtime.models ? runtime.models : []).filter((m) => !q || m.id.toLowerCase().includes(q) || m.file.toLowerCase().includes(q));
@@ -3099,7 +3211,15 @@ function renderHubLocalDetail(m) {
   btn.disabled = Boolean(m.why);
   btn.textContent = isEmbed ? (m.embed_loaded ? t("hub.open_embed") : t("hub.load_clipstral")) : (m.id === runtime.model && runtime.loaded ? t("hub.active_chat") : t("hub.load_model"));
   btn.onclick = () => loadLocalModelFromHub(m.id, isEmbed);
-  act.append(pathSpan, btn);
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "btn-hub-del";
+  const actNow = isLocalModelActive(m.id);
+  delBtn.disabled = actNow;
+  delBtn.textContent = t("hub.del_btn");
+  if (actNow) delBtn.setAttribute("data-tip", t("hub.del_active_err"));
+  delBtn.onclick = () => openHubDeleteModal(m.id, m);
+  act.append(pathSpan, btn, delBtn);
   box.appendChild(act);
 
   const meta = document.createElement("div");
@@ -3179,18 +3299,32 @@ function syncHubActionBar() {
   if (!hubDetail) return;
   const sel = $("hub-quant-sel");
   const cta = $("hub-cta-btn");
+  const del = $("hub-del-btn");
   const warn = $("hub-quant-warn");
   if (!sel || !cta) return;
   const f = (hubDetail.files || [])[Number(sel.value || 0)];
   if (!f) {
     cta.disabled = true;
     cta.textContent = t("hub.no_gguf");
+    if (del) del.hidden = true;
     return;
   }
   const job = (hubDownloads.jobs || []).find((j) => j.filename === f.filename && j.status === "downloading");
   if (warn) {
     warn.hidden = !f.why;
     warn.textContent = f.why ? `⚠ ${f.why}` : "";
+  }
+  if (del) {
+    const canDel = Boolean(!job && f.installed && f.local_id);
+    del.hidden = !canDel;
+    if (canDel) {
+      const actNow = isLocalModelActive(f.local_id);
+      del.disabled = actNow;
+      del.textContent = t("hub.del_btn");
+      if (actNow) del.setAttribute("data-tip", t("hub.del_active_err"));
+      else del.removeAttribute("data-tip");
+      del.onclick = () => openHubDeleteModal(f.local_id, { id: f.local_id, file: f.filename, size: f.size });
+    }
   }
   if (job) {
     cta.className = "btn-hub-dl";
@@ -3288,8 +3422,13 @@ function renderHubDetail(d) {
     cta.id = "hub-cta-btn";
     cta.type = "button";
     cta.className = "btn-hub-dl";
+    const del = document.createElement("button");
+    del.id = "hub-del-btn";
+    del.type = "button";
+    del.className = "btn-hub-del";
+    del.hidden = true;
     sel.onchange = syncHubActionBar;
-    bar.append(sel, cta);
+    bar.append(sel, cta, del);
     box.appendChild(bar);
     const warn = document.createElement("div");
     warn.id = "hub-quant-warn";
@@ -3348,7 +3487,21 @@ function renderHubDetail(d) {
         if (f.installed && f.local_id) loadLocalModelFromHub(f.local_id, f.kind === "embed");
         else startHubDownload(d.id, f);
       };
-      r.append(fn, qt, sz, b);
+      const acts = document.createElement("span");
+      acts.className = "hub-file-acts";
+      acts.appendChild(b);
+      if (f.installed && f.local_id) {
+        const db = document.createElement("button");
+        db.type = "button";
+        db.className = "btn-xs-del";
+        const actNow = isLocalModelActive(f.local_id);
+        db.disabled = actNow;
+        db.textContent = t("hub.del_short");
+        if (actNow) db.setAttribute("data-tip", t("hub.del_active_err"));
+        db.onclick = () => openHubDeleteModal(f.local_id, { id: f.local_id, file: f.filename, size: f.size });
+        acts.appendChild(db);
+      }
+      r.append(fn, qt, sz, acts);
       tbl.appendChild(r);
     });
     det.appendChild(tbl);
@@ -4009,6 +4162,14 @@ function bindEvents() {
       generate(chat);
       return;
     }
+    const copyUser = e.target.closest("[data-copy-user]");
+    if (copyUser) {
+      const idx = Number(copyUser.closest(".msg").dataset.idx);
+      const m = chat.messages[idx];
+      const txt = (m && m.text) || "";
+      if (txt) copyText(txt).then((ok) => { if (ok) toast(t("toast.copied")); });
+      return;
+    }
     const rewind = e.target.closest("[data-rewind]");
     if (rewind && !chatJob(chat)) {
       const idx = Number(rewind.closest(".msg").dataset.idx);
@@ -4036,6 +4197,12 @@ function bindEvents() {
     $("chat-layout-seg").querySelectorAll("[data-chat-layout]").forEach((btn) => {
       btn.onclick = () => setChatLayout(btn.dataset.chatLayout);
     });
+  }
+  if ($("hub-del-modal")) {
+    $("hub-del-close").onclick = () => $("hub-del-modal").close();
+    $("hub-del-cancel").onclick = () => $("hub-del-modal").close();
+    $("hub-del-confirm").onclick = confirmHubDelete;
+    $("hub-del-modal").onclick = (e) => { if (e.target === $("hub-del-modal")) $("hub-del-modal").close(); };
   }
   if ($("lang-btn") && $("lang-modal")) {
     $("lang-btn").onclick = () => $("lang-modal").showModal();
@@ -4108,7 +4275,7 @@ function bindEvents() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); closePopovers(); setView("chat"); selectChat(newChatObj()); }
     if ((e.ctrlKey || e.metaKey) && e.key === ",") { e.preventDefault(); closePopovers(); if (activeView === "chat") setDrawer(!$("view-chat").classList.contains("drawer-open")); }
     if (e.key === "Escape") {
-      if ($("preview-modal").open || $("words-modal").open || $("lightbox").open || ($("lang-modal") && $("lang-modal").open) || ($("update-modal") && $("update-modal").open)) return;
+      if ($("preview-modal").open || $("words-modal").open || $("lightbox").open || ($("lang-modal") && $("lang-modal").open) || ($("update-modal") && $("update-modal").open) || ($("hub-del-modal") && $("hub-del-modal").open)) return;
       if (POPOVERS.some((id) => $(id) && !$(id).hidden)) { closePopovers(); return; }
       if (chatJob(chat)) stopChat(chat);
     }

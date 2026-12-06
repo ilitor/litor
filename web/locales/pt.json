@@ -483,5 +483,21 @@
   "update.toast_restarting": "Instalando atualização e reiniciando o LITOR...",
   "update.toast_git_ok": "Atualizado via git pull. Reinicie o LITOR.",
   "update.toast_git_rebuild": "Atualizado via git pull (engine/ mudou, recompile o motor).",
-  "update.busy_apply": "Aguarde a geração terminar antes de atualizar."
+  "update.busy_apply": "Aguarde a geração terminar antes de atualizar.",
+  "panel.kpi.prefill": "Prefill",
+  "panel.kpi.current": "atual",
+  "panel.kpi.avg": "Méd",
+  "panel.kpi.min": "Mín",
+  "panel.kpi.max": "Máx",
+  "panel.kpi.turns": "{n} turnos",
+  "msg.copy_user": "Copiar mensagem",
+  "hub.del_btn": "Apagar do disco",
+  "hub.del_short": "Apagar",
+  "hub.del_title": "Apagar modelo do disco",
+  "hub.del_desc": "Apagar permanentemente {id} do disco?",
+  "hub.del_warn": "Esta ação remove o arquivo GGUF e todas as suas partes do disco.",
+  "hub.del_confirm": "Apagar do disco",
+  "hub.del_done": "Apagado {id} ({sz} liberados)",
+  "hub.del_err": "Não foi possível apagar o modelo",
+  "hub.del_active_err": "Libere a VRAM ou troque de modelo antes de apagar o ativo."
 }

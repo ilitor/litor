@@ -141,15 +141,18 @@ LOSSLESS_QWEN4_ENV = {
     "LITOR_Q4_COLD_MIN": "0.0",
     "LITOR_Q4_COLD_CAP": "0",
     "LITOR_Q4_COLD_MASS": "0.0",
-    "LITOR_Q4_GPU_MISS_PCT": "33",
+    "LITOR_Q4_GPU_MISS_PCT": "100",
+    "LITOR_Q4_TURBO": "0",
 }
 TURBO_QWEN4_ENV = {
-    "LITOR_Q4_DRAFT_PROXY": "1",
-    "LITOR_Q4_COLD_MIN": "0.0",
-    "LITOR_Q4_COLD_CAP": "0",
-    "LITOR_Q4_COLD_MASS": "0.0",
-    "LITOR_Q4_GPU_MISS_PCT": "20",
+    **LOSSLESS_QWEN4_ENV,
+    "LITOR_Q4_TURBO": "1",
 }
+
+
+def qwen4_prefill_chunk(gpu_mib: int | None = None) -> int:
+    vram_mib = int(gpu_mib) if (isinstance(gpu_mib, (int, float)) and gpu_mib > 0) else gpu_total_mib()
+    return 2048 if vram_mib >= 10000 else 1024
 
 
 def normalize_profile(name: str | None) -> str:
@@ -255,7 +258,7 @@ def apply_runtime_args(
         q4_kv = normalize_kv_mode(kv_mode)
         if int(ctx) > 524288 and gpu_total_mib() <= 18000:
             q4_kv = "q4"
-        args += ["--spec", "2", "--kv", q4_kv, "--prefill", "1024", "--vram-reserve-mib", str(p["vram_reserve_mib"])]
+        args += ["--spec", "2", "--kv", q4_kv, "--prefill", str(qwen4_prefill_chunk()), "--vram-reserve-mib", str(p["vram_reserve_mib"])]
         args += kept
         return args
     if is_qwen35:
@@ -344,8 +347,10 @@ def detect_turbo_from_args(args: list[str], env: dict[str, str] | None = None, i
                 except ValueError:
                     pass
         e = env or {}
+        if str(e.get("LITOR_Q4_TURBO") or "") == "1":
+            return True
         try:
-            if int(e.get("LITOR_Q4_GPU_MISS_PCT") or 33) <= 25:
+            if int(e.get("LITOR_Q4_GPU_MISS_PCT") or 100) <= 25:
                 return True
             if float(e.get("LITOR_Q4_COLD_MIN") or 0.0) > 0.0 and float(e.get("LITOR_Q4_COLD_MASS") or 0.0) > 0.0:
                 return True

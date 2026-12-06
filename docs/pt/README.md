@@ -8,7 +8,8 @@ Motor local de inferência CUDA (`litor-engine`, derivado de [Strata](https://gi
 
 | Modelo | Arq | Quants | Tamanho | Ctx Máx | RAM Est. | Decode (Lossless / Turbo) | Prefill |
 |---|---|---|---|---|---|---|---|
-| **Qwen4-35B-A3B** | `qwen4exp` | `UD-Q4_K_XL`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` | ~22-36 GB | **1M** (`KV Q4`) / 256K (`Q8`) | 16 GB (`mmap`) / 32 GB | **41 - 56 tok/s** (100% lossless) | **518+ tok/s** |
+| **Qwen4-35B-A3B** | `qwen4exp` | `UD-IQ3_XXS` (`23` quants Unsloth) | ~15.5 GB | **1M** (`KV Q4`) / 256K (`Q8`) | 16 GB (`mmap`) / 24 GB | **71.8 - 80.5 tok/s** (8K-128K) / **52.2** (256K) | **1,038 - 1,204 tok/s** |
+| **Qwen4-35B-A3B** | `qwen4exp` | `UD-Q4_K_XL`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` | ~22-36 GB | **1M** (`KV Q4`) / 256K (`Q8`) | 16 GB (`mmap`) / 32 GB | **55.3 - 62.6 tok/s** (32K-128K) / **44.2** (256K) | **863 - 1,048 tok/s** |
 | **Ternary-Bonsai-2.5-27B** | `qwen35` | `PTQ1_0`, `PQ2_0`, `Q2_0-mtp`, `Q4_0` | ~5.9-7.9 GB | 128K-256K (`KV Q4`) / 32K-64K (`Q8`) | 16 GB | **72 - 135 tok/s** solo / **95.5 agg** (`2x`) | **1,400+ tok/s** |
 | **Inkling-2-Mini** | `inkling2_loop` | `UD-Q2_K_XL` | ~9.1 GB | 256K | 16 GB | **91.1** / **115.5 tok/s** | **1,388 / 1,475 tok/s** |
 | **Inkling-2-Mini** | `inkling2_loop` | `UD-IQ3_XXS` | ~11.7 GB | 256K | 16 GB | **74.6** / **98.5 tok/s** | **917 / 1,054 tok/s** |
@@ -25,10 +26,12 @@ Ternary-Bonsai-2.5-27B (Q2_0-mtp, greedy)  |####################################
 Inkling-2-Mini UD-Q2_K_XL (Turbo v2)       |##################################      | 115.5
 Inkling-2-Mini UD-IQ3_XXS (Turbo v2)       |#############################           |  98.5
 Inkling-2-Mini UD-Q2_K_XL (Lossless)       |###########################             |  91.1
+Qwen4-35B-A3B UD-IQ3_XXS (Lossless 8K-64K) |########################                |  80.5
 Inkling-2-Mini UD-Q4_K_XL (Turbo v2)       |########################                |  79.7
-Qwen4-35B-A3B UD-Q4_K_XL (Lossless 256K)   |################                        |  56.0
+Qwen4-35B-A3B UD-IQ3_XXS (Lossless 128K)   |######################                  |  75.8
+Qwen4-35B-A3B UD-Q4_K_XL (Lossless 32K-64K)|###################                     |  62.6
+Qwen4-35B-A3B UD-IQ3_XXS (Lossless 256K)   |###############                         |  52.2
 Qwen4-35B-A3B UD-Q4_K_XL (1M Ctx, KV Q4)   |############                            |  40.8
-Qwen4-35B-A3B UD-Q4_K_XL (16 GB RAM mmap)  |###########                             |  36.8
 ```
 
 ## Recursos
@@ -38,7 +41,7 @@ Qwen4-35B-A3B UD-Q4_K_XL (16 GB RAM mmap)  |###########                         
 | **Qwen4 (`qwen4exp`)** | GDN nativo + atenção esparsa QSA + PLE `direct-nvme` (`KLD 0.000000`), GGUF split, KV elástico até 1M (`Q8`/`Q4`), RAM em 3 níveis + `mmap` AVX2 para 16 GB RAM, MTP `--spec 2` + draft proxy, Turbo 100% lossless |
 | **Bonsai (`qwen35`)** | `PTQ1_0` / `PQ2_0` / `Q2_0-mtp` / `Q4_0`, IMMA INT8 `T128B2`, KV `Q8`/`Q4`, paralelo `1..8` slots bit-exact, MTP `--spec 4/5` |
 | **Inkling (`inkling2_loop`)** | Experts `NVFP4`/`MXFP4`/`Q8_0`/`Q4_K`/`IQ*`, KV elástico 256K (`Q8` / `Q4 Full + Q8 SWA`), Single Mega-Graph, cache de chats em RAM, Turbo v2 opt-in (`KLD 0.025`) |
-| **LITOR Studio** | UI ao vivo `EN`/`ES`/`PT`, APIs OpenAI (`/v1/chat/completions`, `/v1/embeddings`) + Anthropic (`/v1/messages`), Model Hub, autodetecção + pastas próprias, busca web, updater GitHub com SHA-256 |
+| **LITOR Studio** | UI ao vivo `EN`/`ES`/`PT`, Painel com KPIs (`min/max/méd/atual`), APIs OpenAI + Anthropic, Model Hub com exclusão em disco, busca web, delta updater SHA-256 |
 
 ## Início Rápido (Windows)
 
@@ -83,8 +86,8 @@ cmake --build build\sm86 --target litor-engine -j
 | `GET /v1/models`, `GET /v1/telemetry` | Modelos ativos e telemetria GPU/RAM/tok/s |
 | `GET / POST /api/runtime` | Troca quente de modelo, perfil, ctx (`32K..1M`), slots, KV, Turbo |
 | `GET / POST /api/model-dirs` | Pastas autodetectadas e personalizadas |
-| `GET / POST /api/update` | Verificador e atualizador SHA-256 de GitHub Releases |
-| `GET /api/hf/search`, `/api/hf/downloads` | Model Hub integrado com Hugging Face |
+| `GET / POST /api/update` | Verificador e delta updater SHA-256 de GitHub Releases |
+| `GET /api/hf/search`, `POST /api/hf/delete` | Model Hub integrado com Hugging Face + exclusão em disco |
 
 ## Licença
 

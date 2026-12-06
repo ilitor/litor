@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(litor VERSION 1.0.3 LANGUAGES CXX)
+project(litor VERSION 1.0.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,8 +23,7 @@ find_package(CUDAToolkit REQUIRED)
 add_compile_definitions(LITOR_VERSION="${PROJECT_VERSION}" LITOR_VERIFY_MAX_T=8 LITOR_Q6K_EXPERTS=1)
 
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
-  add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+  add_link_options(/OPT:REF /OPT:ICF)
 endif()
 
 add_library(litor_warnings INTERFACE)
@@ -32,7 +31,9 @@ target_compile_options(litor_warnings INTERFACE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W3>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wall>
-  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/W3>)
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/W3>
+  "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:SHELL:-Xfatbin=-compress-all>"
+  "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:SHELL:-Xfatbin=--compress-mode=size>")
 
 add_library(litor_core STATIC
   src/core/device.cu
@@ -77,9 +78,9 @@ endif()
 add_executable(litor-engine src/program/inkling.cpp)
 if(MSVC)
   target_sources(litor-engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/litor-utf8.manifest)
-  target_link_options(litor-engine PRIVATE "/PDBALTPATH:%_PDB%")
+  target_link_options(litor-engine PRIVATE $<$<NOT:$<CONFIG:Release>>:/PDBALTPATH:%_PDB%>)
 endif()
 target_include_directories(litor-engine PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-target_link_libraries(litor-engine PRIVATE litor_kernels CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cuda_driver)
+target_link_libraries(litor-engine PRIVATE litor_kernels CUDA::cudart CUDA::cublas CUDA::cuda_driver)
 target_compile_definitions(litor-engine PRIVATE LITOR_INK_VMM=1)
 set_target_properties(litor-engine PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

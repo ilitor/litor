@@ -497,7 +497,8 @@ class Catalog:
         if is_qwen35:
             return args + ["--spec", "4", "--kv", "q8", "--prefill", "1024"]
         if is_qwen4:
-            return args + ["--spec", "2", "--kv", "q8", "--prefill", "1024"]
+            from .runtime_profiles import qwen4_prefill_chunk
+            return args + ["--spec", "2", "--kv", "q8", "--prefill", str(qwen4_prefill_chunk())]
         if is_lfm2:
             return args
         if inkling:

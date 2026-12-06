@@ -565,7 +565,7 @@ k_attn_prep_append(const void* __restrict__ q_full,
                    int n_rot, float eps, float log2_theta_scale,
                    size_t kv_row) -> void
 {
-    const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const int h = (q_out ? 0 : n_head) + blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const int p = pos[t];
     const int kv_dim = n_head_kv * hd_dim;
     const int half_rot = n_rot >> 1;
@@ -2157,7 +2157,7 @@ template <bool io_f16>
 __global__ fn __launch_bounds__(128)
 k_conv_prefill(float* __restrict__ hist, const void* __restrict__ qkv,
                const float* __restrict__ w, void* __restrict__ out, int c_dim,
-               int n_tokens) -> void
+               int in_stride, int n_tokens) -> void
 {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= c_dim)
@@ -2167,15 +2167,16 @@ k_conv_prefill(float* __restrict__ hist, const void* __restrict__ qkv,
     float h0 = hc[0], h1 = hc[1], h2 = hc[2];
     for (int t = 0; t < n_tokens; ++t)
     {
-        const size_t idx = (size_t) t * c_dim + c;
-        const float x = io_f16 ? __half2float(static_cast<const __half*>(qkv)[idx])
-                               : static_cast<const float*>(qkv)[idx];
+        const size_t in_idx = (size_t) t * in_stride + c;
+        const size_t out_idx = (size_t) t * c_dim + c;
+        const float x = io_f16 ? __half2float(static_cast<const __half*>(qkv)[in_idx])
+                               : static_cast<const float*>(qkv)[in_idx];
         const float sum = h0 * wt.x + h1 * wt.y + h2 * wt.z + x * wt.w;
         const float y = sum / (1.0f + __expf(-sum));
         if constexpr (io_f16)
-            static_cast<__half*>(out)[idx] = __float2half_rn(y);
+            static_cast<__half*>(out)[out_idx] = __float2half_rn(y);
         else
-            static_cast<float*>(out)[idx] = y;
+            static_cast<float*>(out)[out_idx] = y;
         h0 = h1;
         h1 = h2;
         h2 = x;
@@ -2183,6 +2184,98 @@ k_conv_prefill(float* __restrict__ hist, const void* __restrict__ qkv,
     hc[0] = h0;
     hc[1] = h1;
     hc[2] = h2;
+}
+
+__global__ fn __launch_bounds__(128)
+k_conv_prefill_f32_tile4(const float* __restrict__ hist,
+                         const float* __restrict__ qkv,
+                         const float* __restrict__ w, float* __restrict__ out,
+                         int c_dim, int in_stride, int n_tokens) -> void
+{
+    const int c0 = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (c0 >= c_dim)
+        return;
+    const int t0 = blockIdx.y * 64;
+    const int t1 = min(n_tokens, t0 + 64);
+    float4 wt[4];
+    float h0[4], h1[4], h2[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        wt[j] = __ldg(reinterpret_cast<const float4*>(w + (size_t) (c0 + j) * 4));
+    if (t0 == 0)
+    {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const float* hc = hist + (size_t) (c0 + j) * 3;
+            h0[j] = hc[0];
+            h1[j] = hc[1];
+            h2[j] = hc[2];
+        }
+    }
+    else
+    {
+        auto load4 = [&](int t, float (&dst)[4])
+        {
+            const float4 f = __ldg(reinterpret_cast<const float4*>(
+                qkv + (size_t) t * in_stride + c0));
+            dst[0] = f.x;
+            dst[1] = f.y;
+            dst[2] = f.z;
+            dst[3] = f.w;
+        };
+        load4(t0 - 3, h0);
+        load4(t0 - 2, h1);
+        load4(t0 - 1, h2);
+    }
+    for (int t = t0; t < t1; ++t)
+    {
+        const float4 xv = __ldg(reinterpret_cast<const float4*>(
+            qkv + (size_t) t * in_stride + c0));
+        const float x[4] = {xv.x, xv.y, xv.z, xv.w};
+        float y[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const float s = h0[j] * wt[j].x + h1[j] * wt[j].y + h2[j] * wt[j].z
+                            + x[j] * wt[j].w;
+            y[j] = s / (1.0f + __expf(-s));
+            h0[j] = h1[j];
+            h1[j] = h2[j];
+            h2[j] = x[j];
+        }
+        *reinterpret_cast<float4*>(out + (size_t) t * c_dim + c0) =
+            make_float4(y[0], y[1], y[2], y[3]);
+    }
+}
+
+__global__ fn __launch_bounds__(128)
+k_conv_hist_update_f32(float* __restrict__ hist, const float* __restrict__ qkv,
+                       int c_dim, int in_stride, int n_tokens) -> void
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= c_dim)
+        return;
+    float* hc = hist + (size_t) c * 3;
+    if (n_tokens >= 3)
+    {
+        hc[0] = qkv[(size_t) (n_tokens - 3) * in_stride + c];
+        hc[1] = qkv[(size_t) (n_tokens - 2) * in_stride + c];
+        hc[2] = qkv[(size_t) (n_tokens - 1) * in_stride + c];
+    }
+    else
+    {
+        float h0 = hc[0], h1 = hc[1], h2 = hc[2];
+        for (int t = 0; t < n_tokens; ++t)
+        {
+            h0 = h1;
+            h1 = h2;
+            h2 = qkv[(size_t) t * in_stride + c];
+        }
+        hc[0] = h0;
+        hc[1] = h1;
+        hc[2] = h2;
+    }
 }
 
 __global__ fn __launch_bounds__(128)
@@ -3353,7 +3446,8 @@ il fn launch_attn_prep_append(const void* q_full, const void* k_in,
 {
     const float log2_theta_scale = -2.0f * std::log2(rope_base) / (float) n_rot;
     const size_t kv_row = qwen35_kv_row_bytes(n_head_kv * head_dim, kv_mode);
-    const dim3 grid((unsigned) (n_head + 2 * n_head_kv), (unsigned) n_tokens);
+    const dim3 grid((unsigned) ((q_out ? n_head : 0) + 2 * n_head_kv),
+                    (unsigned) n_tokens);
     auto* kc = static_cast<u8*>(k_cache);
     auto* vc = static_cast<u8*>(v_cache);
     if (kv_mode == 2)
@@ -3805,12 +3899,23 @@ fn qwen35_gemm_ab_f16_h(const void* w_ab_f16, const void* x_f16, float* ab,
 }
 
 fn qwen35_conv_prefill(float* hist, const float* qkv, const float* w,
-                       float* out, int c_dim, int n_tokens,
-                       void* stream) -> void
+                       float* out, int c_dim, int n_tokens, void* stream,
+                       int qkv_stride) -> void
 {
-    k_conv_prefill<false><<<(unsigned) ((c_dim + 127) / 128), 128, 0,
-                            static_cast<cudaStream_t>(stream)>>>(
-        hist, qkv, w, out, c_dim, n_tokens);
+    auto* s = static_cast<cudaStream_t>(stream);
+    const int stride = qkv_stride > 0 ? qkv_stride : c_dim;
+    if ((c_dim & 3) == 0 && (stride & 3) == 0 && n_tokens >= 64)
+    {
+        const dim3 grid((unsigned) (((c_dim >> 2) + 127) / 128),
+                        (unsigned) ((n_tokens + 63) / 64));
+        k_conv_prefill_f32_tile4<<<grid, 128, 0, s>>>(
+            hist, qkv, w, out, c_dim, stride, n_tokens);
+        k_conv_hist_update_f32<<<(unsigned) ((c_dim + 127) / 128), 128, 0, s>>>(
+            hist, qkv, c_dim, stride, n_tokens);
+    }
+    else
+        k_conv_prefill<false><<<(unsigned) ((c_dim + 127) / 128), 128, 0, s>>>(
+            hist, qkv, w, out, c_dim, stride, n_tokens);
     check_cu("qwen35_conv_prefill");
 }
 
@@ -3831,7 +3936,7 @@ fn qwen35_conv_prefill_f16(float* hist, const void* qkv_f16, const float* w,
     }
     else
         k_conv_prefill<true><<<(unsigned) ((c_dim + 127) / 128), 128, 0, s>>>(
-            hist, qkv_f16, w, out_f16, c_dim, n_tokens);
+            hist, qkv_f16, w, out_f16, c_dim, c_dim, n_tokens);
     check_cu("qwen35_conv_prefill_f16");
 }
 

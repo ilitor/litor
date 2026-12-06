@@ -10,7 +10,8 @@ namespace litor::kernels
                     int n_tokens, void *stream);
 
     void q4_hc_norm(const float *res_hc, const float *gamma, float *xn, int n,
-                    int hc, int n_tokens, float eps, void *stream);
+                    int hc, int n_tokens, float eps, void *stream,
+                    void *xq_out = nullptr, void *bf16_out = nullptr);
 
     void q4_hc_down_silu(const float *lo_inj, float *lo, float *inj, int lr,
                          int hc, int n_tokens, bool fused, void *stream);
@@ -23,7 +24,19 @@ namespace litor::kernels
 
     void q4_hc_combine_norm(float *res_hc, const float *bo, const float *inj,
                             const float *gamma, float *xn, int n, int hc,
-                            int n_tokens, float eps, void *stream);
+                            int n_tokens, float eps, void *stream,
+                            void *xq_out = nullptr, void *bf16_out = nullptr);
+
+    void q4_hc_mix_bf16(const void *w_down, const void *w_up, const float *xn,
+                        float *lo, float *inj, float *mixed, int n, int hc,
+                        int lr, int n_tokens, void *stream);
+
+    void q4_hc_mix_q8_0(const void *w_down, const void *w_up, const float *xn,
+                        const void *xq_in, float *lo, float *inj, float *mixed,
+                        int n, int hc, int lr, int n_tokens, void *stream,
+                        const void *wd_qs = nullptr, const void *wd_d = nullptr,
+                        const void *wu_qs = nullptr,
+                        const void *wu_d = nullptr);
 
     void q4_bf16_mm(const void *w_bf16, const float *x, float *y, int n_in,
                     int n_out, int n_tokens, void *cublas, void *x_bf16_scratch,
@@ -31,6 +44,10 @@ namespace litor::kernels
 
     void q4_f32_mm(const float *w_f32, const float *x, float *y, int n_in,
                    int n_out, int n_tokens, void *cublas, void *stream);
+
+    void q4_f32_mm_pair(const float *w0, const float *w1, const float *x,
+                        float *y0, float *y1, int n_in, int n_out0, int n_out1,
+                        int n_tokens, void *cublas, void *stream);
 
     void q4_f16_mm(const void *w_f16, const float *x, float *y, int n_in,
                    int n_out, int n_tokens, void *cublas, void *x_f16_scratch,
@@ -49,9 +66,20 @@ namespace litor::kernels
     void q4_split_ba(const float *ba, float *alpha, float *beta, float *ab_out,
                      int n_v, int n_tokens, void *stream);
 
+    void q4_split_qkvz_ba_save(const float *qkvz, const float *ba, float *qkv,
+                               float *z, float *alpha, float *beta,
+                               float *qkv_save, float *alpha_save,
+                               float *beta_save, int c_dim, int v_dim, int n_v,
+                               int n_tokens, void *stream);
+
     void q4_gdn_norm_sigmoid(const float *o, const float *z, const float *gamma,
                              float *out, int n_v, int hs, int n_tokens,
-                             float eps, void *stream);
+                             float eps, void *stream, int z_stride = 0);
+
+    void q4_gdn_norm_sigmoid_q8_1(const float *o, const float *z,
+                                  const float *gamma, void *xq_out, int n_v,
+                                  int hs, int n_tokens, float eps,
+                                  void *stream);
 
     void q4_qsa_prep_pool(const float *idx_q_raw, const float *idx_k_raw,
                           const float *qn, const float *kn, float *q_out,
@@ -64,7 +92,10 @@ namespace litor::kernels
                        float *scores, int32_t *sel_cells, int32_t *sel_counts,
                        const int32_t *pos, int n_tokens, int max_pools,
                        int idx_h, int idx_dim, int pool, int top_k,
-                       void *stream);
+                       void *stream, void *cublas = nullptr,
+                       void *q_f16_scratch = nullptr,
+                       float *dots_scratch = nullptr,
+                       size_t dots_elems = 0);
 
     size_t q4_sparse_attn_scratch_bytes(int n_tokens, int n_head, int max_sel);
 
@@ -108,5 +139,33 @@ namespace litor::kernels
 
     void q4_scatter_rows(const float *src, const int32_t *dst_idx, float *dst,
                          int n_rows, int width, void *stream);
+
+    void q4_pack_vram_hits(const int32_t *ids, const float *weights,
+                           const int32_t *slot_of, uint64_t arena_base,
+                           uint64_t exp_bytes, int n_pairs, int n_used,
+                           int n_expert, unsigned long long *grp_ptr,
+                           int32_t *grp_start, int32_t *n_groups,
+                           int32_t *ent_dst, int32_t *ent_tok, void *stream);
+
+    void q4_update_vram_slot(int32_t *slot_of_layer, int old_e, int new_e,
+                             int slot, void *stream);
+
+    void q4_update_vram_slots(int32_t *slot_of_layer, const int16_t *old_e,
+                              const int16_t *new_e, const int16_t *slots,
+                              int count, void *stream);
+
+    void q4_accept_spec(const int32_t *target_tok, const int32_t *win,
+                        int k_draft, int32_t eos_id, int32_t pad_id,
+                        int max_rem, int32_t *d_n_keep, void *stream);
+
+    void q4_commit_gdn_all(float *const *states, float *const *convs,
+                           const float *const *qkv_saves,
+                           const float *const *alpha_saves,
+                           const float *const *beta_saves,
+                           const float *const *conv_ws,
+                           const float *const *dt_biases,
+                           const float *const *ssm_as, const int32_t *d_n_keep,
+                           int n_gdn, int c_dim, int h_k, int h_v, float eps,
+                           void *stream);
 
 }
