@@ -49,10 +49,18 @@ namespace
 
     fn window(int left, int most = g_window) -> int
     {
-        int n_tok = 1;
-        while (2 * n_tok <= std::min(left, most))
-            n_tok *= 2;
-        return n_tok;
+        int n_tok = std::min(left, most);
+        if (n_tok > logit_rows)
+        {
+            while (n_tok > logit_rows && (n_tok % ink_conv_ring <= 2 || n_tok % ink_conv_ring >= ink_conv_ring - 2))
+                --n_tok;
+            if (n_tok > logit_rows)
+                return n_tok;
+        }
+        int p = 1;
+        while (2 * p <= n_tok)
+            p *= 2;
+        return p;
     }
 
     struct cursor
@@ -175,12 +183,7 @@ namespace
         {
             if (!g_mma || n_tok < g_mma_min || m.has_dense)
                 return false;
-            static const bool dmmq = []
-            {
-                const char *v = std::getenv("LITOR_INK_DMMQ");
-                return v && *v == '1';
-            }();
-            if (dmmq)
+            if (ink_dense_mmq_on())
                 return false;
             auto ok = [](const mat_t &w)
             { return dequant_bf16_supported(w.type) || w.type == 18; };

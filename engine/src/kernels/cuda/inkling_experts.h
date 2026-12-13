@@ -1,6 +1,7 @@
 #pragma once
 
 #include "litor/kernels/dp4a.hpp"
+#include "litor/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,9 +32,18 @@ namespace litor::kernels
         cx int unroll_parts = 9;
         cx int max_used = 16;
 #ifndef EXPERT_BPS
-#define EXPERT_BPS \
-    6
-
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
+#define EXPERT_BPS 8
+#else
+#define EXPERT_BPS 6
+#endif
+#endif
+#ifndef MQ_BPS
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
+#define MQ_BPS 4
+#else
+#define MQ_BPS 2
+#endif
 #endif
 
         cx int group_pairs = 1024;
@@ -1347,8 +1357,9 @@ namespace litor::kernels
         cx int down_max_parts = unroll_parts * warp_size;
         cx int df_threads = 256, df_warps = df_threads / warp_size;
 
-        template <int qtype, int fixed_parts>
-        __global__ fn __launch_bounds__(df_threads, EXPERT_BPS)
+        template <int qtype, int fixed_parts, int W = df_warps,
+                  int max_p = down_max_parts>
+        __global__ fn __launch_bounds__(W * warp_size, W == 8 ? EXPERT_BPS : (W == 4 ? 8 : 12))
             down_fast_kernel(const u8 *__restrict__ arena, const i64 *__restrict__ slot,
                              size_t down_at, const i32 *__restrict__ ids,
                              const float *__restrict__ weights,
@@ -1358,8 +1369,10 @@ namespace litor::kernels
                              int per_token, ink_residual tail) -> void
         {
             using fmt_t = fmt<qtype>;
-            __shared__ int4 s_q0[down_max_parts], s_q1[down_max_parts];
-            __shared__ float2 s_ds[down_max_parts];
+            cx int df_t = W * warp_size;
+            cx int up_n = max_p / warp_size;
+            __shared__ int4 s_q0[max_p], s_q1[max_p];
+            __shared__ float2 s_ds[max_p];
             __shared__ const u8 *s_mat[max_used];
             __shared__ float s_w[max_used];
             __shared__ int s_src[max_used], s_n_act;
@@ -1385,14 +1398,14 @@ namespace litor::kernels
             }
             __syncthreads();
             const int n_act = s_n_act, total = n_act * fixed_parts;
-            for (int i = threadIdx.x; i < total * 8; i += df_threads)
+            for (int i = threadIdx.x; i < total * 8; i += df_t)
             {
                 const int idx = i >> 3, k = idx / fixed_parts, p = idx % fixed_parts,
                           w = i & 7;
                 const int v = ((const int *)act[s_src[k] * fixed_parts + p].qs)[w];
                 ((int *)(w < 4 ? s_q0 : s_q1))[idx * 4 + (w & 3)] = v;
             }
-            for (int i = threadIdx.x; i < total; i += df_threads)
+            for (int i = threadIdx.x; i < total; i += df_t)
             {
                 const int k = i / fixed_parts, p = i % fixed_parts;
                 const float2 ds = __half22float2(act[s_src[k] * fixed_parts + p].ds);
@@ -1402,22 +1415,22 @@ namespace litor::kernels
             __syncthreads();
             const int lane = threadIdx.x % warp_size;
             const int p0 = tail.x ? tail.pos[0] : 0;
-            int kj[unroll_parts], pj[unroll_parts];
+            int kj[up_n], pj[up_n];
 #pragma unroll
-            for (int j = 0; j < unroll_parts; ++j)
+            for (int j = 0; j < up_n; ++j)
             {
                 const int i = lane + j * warp_size;
                 kj[j] = i / fixed_parts;
                 pj[j] = i % fixed_parts;
             }
-            for (int row = blockIdx.x * df_warps + threadIdx.x / warp_size; row < n_out;
-                 row += per_token * df_warps)
+            for (int row = blockIdx.x * W + threadIdx.x / warp_size; row < n_out;
+                 row += per_token * W)
             {
                 float acc = 0.0f;
-                if (total == down_max_parts)
+                if (total == max_p)
                 {
 #pragma unroll
-                    for (int j = 0; j < unroll_parts; ++j)
+                    for (int j = 0; j < up_n; ++j)
                     {
                         const int i = lane + j * warp_size;
                         acc += part_dot_split<fmt_t::has_bias, fmt_t::same_scale>(
@@ -1453,8 +1466,8 @@ namespace litor::kernels
             }
         }
 
-        template <int qtype>
-        __global__ fn __launch_bounds__(block_threads, EXPERT_BPS)
+        template <int qtype, int W = warps>
+        __global__ fn __launch_bounds__(W * warp_size, W == 8 ? EXPERT_BPS : 8)
             gate_up_lanes_kernel(const u8 *__restrict__ arena,
                                  const i64 *__restrict__ slot,
                                  const i32 *__restrict__ ids,
@@ -1498,8 +1511,8 @@ namespace litor::kernels
             }
             __syncthreads();
             const int groups = n_out / gu_rows, n_act = s_n_act;
-            for (int u = (blockIdx.x % per_token) * warps + threadIdx.x / warp_size;
-                 u < groups * n_act; u += per_token * warps)
+            for (int u = (blockIdx.x % per_token) * W + threadIdx.x / warp_size;
+                 u < groups * n_act; u += per_token * W)
             {
                 const int idx = u / groups, pair = s_pair[idx],
                           row = u % groups * gu_rows + r;
@@ -1922,17 +1935,61 @@ namespace litor::kernels
                     atomicAdd(&count[ids[i]], 1);
             __syncthreads();
 
-            if (threadIdx.x == 0)
+            __shared__ int wc[8], wt[8];
+            const int tid = threadIdx.x;
+            int orig_c = 0, orig_t = 0, inc_c = 0, inc_t = 0;
+            if (tid < max_experts)
             {
-                int sum = 0, tiles = 0;
-                for (int e = 0; e < n_expert; ++e)
+                orig_c = tid < n_expert ? count[tid] : 0;
+                orig_t = (orig_c + mq_n - 1) / mq_n;
+                inc_c = orig_c;
+                inc_t = orig_t;
+                const int lane = tid & 31, warp = tid >> 5;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1)
                 {
-                    cursor[e] = bounds[e] = sum, sum += count[e];
-                    bounds[n_expert + 1 + e] = tiles,
-                                          tiles += (count[e] + mq_n - 1) / mq_n;
+                    const int vc = __shfl_up_sync(0xffffffffu, inc_c, o);
+                    const int vt = __shfl_up_sync(0xffffffffu, inc_t, o);
+                    if (lane >= o)
+                        inc_c += vc, inc_t += vt;
                 }
-                bounds[n_expert] = sum;
-                bounds[2 * n_expert + 1] = tiles;
+                if (lane == 31)
+                    wc[warp] = inc_c, wt[warp] = inc_t;
+            }
+            __syncthreads();
+            if (tid < 32)
+            {
+                int vc = tid < 8 ? wc[tid] : 0;
+                int vt = tid < 8 ? wt[tid] : 0;
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1)
+                {
+                    const int pc = __shfl_up_sync(0xffffffffu, vc, o);
+                    const int pt = __shfl_up_sync(0xffffffffu, vt, o);
+                    if (tid >= o)
+                        vc += pc, vt += pt;
+                }
+                if (tid < 8)
+                    wc[tid] = vc, wt[tid] = vt;
+            }
+            __syncthreads();
+            if (tid < n_expert)
+            {
+                const int warp = tid >> 5;
+                const int bc = (warp > 0 ? wc[warp - 1] : 0) + inc_c - orig_c;
+                const int bt = (warp > 0 ? wt[warp - 1] : 0) + inc_t - orig_t;
+                cursor[tid] = bounds[tid] = bc;
+                bounds[n_expert + 1 + tid] = bt;
+                if (tid == n_expert - 1)
+                {
+                    bounds[n_expert] = bc + orig_c;
+                    bounds[2 * n_expert + 1] = bt + orig_t;
+                }
+            }
+            else if (tid == 0 && n_expert == 0)
+            {
+                bounds[0] = 0;
+                bounds[1] = 0;
             }
             __syncthreads();
             for (int i = threadIdx.x; i < pairs; i += blockDim.x)
@@ -2125,6 +2182,20 @@ namespace litor::kernels
         __device__ __forceinline__ fn mq_sum(int v) -> float
         {
             return __int_as_float(v) - mq_magic_f;
+        }
+
+        __device__ __forceinline__ fn mmq_dot8(int4 a0, int4 a1, int4 b0, int4 b1) -> int
+        {
+            int s = 0;
+            s = LITOR_DP4A(a0.x, b0.x, s);
+            s = LITOR_DP4A(a0.y, b0.y, s);
+            s = LITOR_DP4A(a0.z, b0.z, s);
+            s = LITOR_DP4A(a0.w, b0.w, s);
+            s = LITOR_DP4A(a1.x, b1.x, s);
+            s = LITOR_DP4A(a1.y, b1.y, s);
+            s = LITOR_DP4A(a1.z, b1.z, s);
+            s = LITOR_DP4A(a1.w, b1.w, s);
+            return s;
         }
 
         __device__ __forceinline__ fn mma_s8_16832_m(int (&d)[4], int a0, int a1,
@@ -2348,6 +2419,34 @@ namespace litor::kernels
             }
         };
 
+        struct dense_q8_packed
+        {
+            struct dense_raw
+            {
+                int4 a, b;
+                __half d;
+            };
+            static cx bool has_bias = false;
+            const i8 *qs;
+            const __half *ds;
+            int n_in, nb;
+            __device__ __forceinline__ fn load(int row, int part) const -> dense_raw
+            {
+                const int4 *p = (const int4 *)(qs + (size_t)row * n_in + 32 * part);
+                return dense_raw{p[0], p[1], ds[(size_t)row * nb + part]};
+            }
+            __device__ __forceinline__ fn decode_mmq(const dense_raw &r, const u32 *,
+                                                     int) const -> part_t
+            {
+                part_t p;
+                p.w[0] = r.a.x, p.w[1] = r.a.y, p.w[2] = r.a.z, p.w[3] = r.a.w;
+                p.w[4] = r.b.x, p.w[5] = r.b.y, p.w[6] = r.b.z, p.w[7] = r.b.w;
+                p.s0 = p.s1 = __half2float(r.d);
+                p.bias = 0.0f;
+                return p;
+            }
+        };
+
         template <int nt, class wt_t, class out_t>
         __device__ __forceinline__ fn mmq_tile(const wt_t &wt,
                                                mq_stage<wt_t::has_bias> *st,
@@ -2409,10 +2508,14 @@ namespace litor::kernels
             for (int j = 0; j < tiles_n; ++j)
                 acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
             const int ra = 16 * warp + g, rb = ra + 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const int a_row = 16 * warp + (lane & 7) + 8 * ((lane >> 3) & 1),
                       a_col = 16 * (lane >> 4);
             const int b_row = (lane & 7) + 8 * (lane >> 4),
                       b_col = 16 * ((lane >> 3) & 1);
+#else
+            (void)magic;
+#endif
             load(0);
             store(st[0], 0);
             __syncthreads();
@@ -2422,13 +2525,18 @@ namespace litor::kernels
                 if (more)
                     load(k0 + 2);
                 const mq_stage<wt_t::has_bias> &c = st[s];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #pragma unroll
+#else
+#pragma unroll 1
+#endif
                 for (int pt = 0; pt < 2; ++pt)
                 {
                     const int kb = 32 * pt;
+                    const float s0a = c.ws[ra][pt], s0b = c.ws[rb][pt];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     int a[4];
                     ldsm_x4(a, &c.w[a_row][kb + a_col]);
-                    const float s0a = c.ws[ra][pt], s0b = c.ws[rb][pt];
 #pragma unroll
                     for (int j = 0; j < tiles_n; j += 2)
                     {
@@ -2491,6 +2599,58 @@ namespace litor::kernels
                             }
                         }
                     }
+#else
+                    {
+                        const int4 w0 = *(const int4 *)&c.w[ra][kb];
+                        const int4 w1 = *(const int4 *)&c.w[ra][kb + 16];
+                        const float ba = wt_t::has_bias ? c.wb[ra][pt] : 0.0f;
+#pragma unroll
+                        for (int j = 0; j < tiles_n; ++j)
+                        {
+                            const int c0 = 8 * j + 2 * t;
+                            const float2 d0 = c.xd[pt][4 * j + t];
+                            const int4 x0 = *(const int4 *)&c.x[c0][kb];
+                            const int4 x1 = *(const int4 *)&c.x[c0][kb + 16];
+                            acc[j][0] = fmaf((float)mmq_dot8(w0, w1, x0, x1),
+                                             s0a * d0.x, acc[j][0]);
+                            const int4 y0 = *(const int4 *)&c.x[c0 + 1][kb];
+                            const int4 y1 = *(const int4 *)&c.x[c0 + 1][kb + 16];
+                            acc[j][1] = fmaf((float)mmq_dot8(w0, w1, y0, y1),
+                                             s0a * d0.y, acc[j][1]);
+                            if cx (wt_t::has_bias)
+                            {
+                                const float2 s0 = c.xs[pt][4 * j + t];
+                                acc[j][0] = fmaf(ba, s0.x, acc[j][0]);
+                                acc[j][1] = fmaf(ba, s0.y, acc[j][1]);
+                            }
+                        }
+                    }
+                    {
+                        const int4 w0 = *(const int4 *)&c.w[rb][kb];
+                        const int4 w1 = *(const int4 *)&c.w[rb][kb + 16];
+                        const float bb = wt_t::has_bias ? c.wb[rb][pt] : 0.0f;
+#pragma unroll
+                        for (int j = 0; j < tiles_n; ++j)
+                        {
+                            const int c0 = 8 * j + 2 * t;
+                            const float2 d0 = c.xd[pt][4 * j + t];
+                            const int4 x0 = *(const int4 *)&c.x[c0][kb];
+                            const int4 x1 = *(const int4 *)&c.x[c0][kb + 16];
+                            acc[j][2] = fmaf((float)mmq_dot8(w0, w1, x0, x1),
+                                             s0b * d0.x, acc[j][2]);
+                            const int4 y0 = *(const int4 *)&c.x[c0 + 1][kb];
+                            const int4 y1 = *(const int4 *)&c.x[c0 + 1][kb + 16];
+                            acc[j][3] = fmaf((float)mmq_dot8(w0, w1, y0, y1),
+                                             s0b * d0.y, acc[j][3]);
+                            if cx (wt_t::has_bias)
+                            {
+                                const float2 s0 = c.xs[pt][4 * j + t];
+                                acc[j][2] = fmaf(bb, s0.x, acc[j][2]);
+                                acc[j][3] = fmaf(bb, s0.y, acc[j][3]);
+                            }
+                        }
+                    }
+#endif
                 }
                 if (more)
                     store(st[s ^ 1], k0 + 2);
@@ -2561,14 +2721,14 @@ namespace litor::kernels
         }
 
         template <int qtype>
-        __global__ fn __launch_bounds__(mq_threads, 2)
+        __global__ fn __launch_bounds__(mq_threads, MQ_BPS)
             mmq_kernel(const u8 *__restrict__ arena, const i64 *__restrict__ slot,
                        size_t offset, const i32 *__restrict__ order,
                        const i32 *__restrict__ bounds, int n_expert, mq_x x,
                        float *__restrict__ y, int n_in, int n_out, int unit_rows)
                 -> void
         {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
             __shared__ __align__(16) mq_stage<fmt<qtype>::has_bias> st[2];
             __shared__ __align__(16) u32 s_grid[shared_grid<qtype>];
             __shared__ int s_tile[2], s_magic;
@@ -2595,11 +2755,11 @@ namespace litor::kernels
         }
 
         template <class wt_t>
-        __global__ fn __launch_bounds__(mq_threads, 2)
+        __global__ fn __launch_bounds__(mq_threads, MQ_BPS)
             mmq_dense_kernel(wt_t wt, mq_x x, float *__restrict__ y, int n_in,
                              int n_out) -> void
         {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
             __shared__ __align__(16) mq_stage<wt_t::has_bias> st[2];
             __shared__ int s_magic;
             if (threadIdx.x == 0)
@@ -2633,9 +2793,10 @@ namespace litor::kernels
         {
             static const bool attr = []
             {
-                cudaFuncSetAttribute(mmq_kernel<qtype>,
-                                     cudaFuncAttributePreferredSharedMemoryCarveout,
-                                     cudaSharedmemCarveoutMaxShared);
+                if (cudaFuncSetAttribute(mmq_kernel<qtype>,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared) != cudaSuccess)
+                    cudaGetLastError();
                 return true;
             }();
             (void)attr;
@@ -2658,28 +2819,51 @@ namespace litor::kernels
             mma_kernel<qtype><<<grid, mm_threads, 0, stream>>>(e.arena, e.slot, down ? e.down_at : 0, order, bounds, (const __half *)x16, x_div, y, n_in, n_out, down ? 1 : gu_unit<qtype>);
         }
 
-        fn blocks_per_token(int units, int n_tokens) -> int
+        fn expert_sm_count() -> int
         {
-            static const int resident = []
+            static const int n = []
             {
-                int dev = 0, n = 0, threads = 0;
-                cudaGetDevice(&dev);
-                cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-                cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerMultiProcessor,
-                                       dev);
+                int dev = 0, sms = 0;
+                if (cudaGetDevice(&dev) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+                    cudaGetLastError();
+                return sms > 0 ? sms : 16;
+            }();
+            return n;
+        }
 
-                const char *env = std::getenv("LITOR_INK_BPS");
-                return std::max(n, 16) * (env ? std::atoi(env) : std::max(threads / block_threads, 1));
+        fn blocks_per_token_w(int units, int n_tokens, int w_per_blk) -> int
+        {
+            static const int max_thr = []
+            {
+                int dev = 0, threads = 0;
+                if (cudaGetDevice(&dev) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerMultiProcessor, dev) != cudaSuccess)
+                    cudaGetLastError();
+                return threads > 0 ? threads : 1024;
             }();
             static const int fixed = []
             {
                 const char *v = std::getenv("LITOR_INK_XB");
                 return v ? std::atoi(v) : 0;
             }();
+            static const int bps_env = []
+            {
+                const char *v = std::getenv("LITOR_INK_BPS");
+                return v ? std::atoi(v) : 0;
+            }();
+            const int blk_t = w_per_blk * warp_size;
+            const int resident =
+                std::max(expert_sm_count(), 16) * (bps_env > 0 ? bps_env : std::max(max_thr / blk_t, 1));
             const int want = n_tokens == 1 && fixed > 0
                                  ? std::min(fixed, resident)
                                  : (resident + n_tokens - 1) / n_tokens;
-            return std::max(1, std::min(want, (units + warps - 1) / warps));
+            return std::max(1, std::min(want, (units + w_per_blk - 1) / w_per_blk));
+        }
+
+        fn blocks_per_token(int units, int n_tokens) -> int
+        {
+            return blocks_per_token_w(units, n_tokens, warps);
         }
 
         template <auto kernel_fn>
@@ -2688,9 +2872,10 @@ namespace litor::kernels
         {
             static const bool done = []
             {
-                cudaFuncSetAttribute(kernel_fn,
-                                     cudaFuncAttributePreferredSharedMemoryCarveout,
-                                     cudaSharedmemCarveoutMaxShared);
+                if (cudaFuncSetAttribute(kernel_fn,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared) != cudaSuccess)
+                    cudaGetLastError();
                 return true;
             }();
             (void)done;
@@ -2709,6 +2894,13 @@ namespace litor::kernels
             {
                 if (e.n_embd == unroll_parts * fmt<qtype>::qk && n_out % gu_rows == 0 && lanes_on())
                 {
+                    if (n_tokens == 1 && expert_sm_count() >= 48)
+                    {
+                        const int pt4 = blocks_per_token_w((n_out + gu_rows - 1) / gu_rows * n_used, 1, 4);
+                        carveout<gate_up_lanes_kernel<qtype, 4>>();
+                        gate_up_lanes_kernel<qtype, 4><<<pt4, 4 * warp_size, 0, stream>>>(e.arena, e.slot, ids, (const block_q8_1 *)xq, gu, n_out, n_used, pt4, miss, weights);
+                        return;
+                    }
                     carveout<gate_up_lanes_kernel<qtype>>();
                     gate_up_lanes_kernel<qtype><<<per_token * n_tokens, block_threads, 0, stream>>>(e.arena, e.slot, ids, (const block_q8_1 *)xq, gu, n_out, n_used, per_token, miss, weights);
                     return;
@@ -2741,11 +2933,39 @@ namespace litor::kernels
                        const void *act, float *out, int n_tokens, int n_used,
                        cudaStream_t stream, const ink_residual &tail) -> void
         {
-            if (n_tokens == 1 && e.n_ff == 36 * QK8_1 && n_used * 36 <= down_max_parts && down_fast_on())
+            if (n_tokens == 1 && e.n_ff == 36 * QK8_1 && n_used * 36 <= 2 * down_max_parts && down_fast_on())
             {
-                const int per_token = blocks_per_token(e.n_embd, 1);
-                carveout<down_fast_kernel<qtype, 36>>();
-                down_fast_kernel<qtype, 36><<<per_token, df_threads, 0, stream>>>(e.arena, e.slot, e.down_at, ids, weights, e.scale_d, (const block_q8_1 *)act, out, e.n_embd, n_used, per_token, tail);
+                const int sms = expert_sm_count();
+                auto go = [&]<int W, int MP>()
+                {
+                    const int per_token = W == df_warps
+                                              ? blocks_per_token(e.n_embd, 1)
+                                              : blocks_per_token_w(e.n_embd, 1, W);
+                    carveout<down_fast_kernel<qtype, 36, W, MP>>();
+                    down_fast_kernel<qtype, 36, W, MP>
+                        <<<per_token, W * warp_size, 0, stream>>>(
+                            e.arena, e.slot, e.down_at, ids, weights, e.scale_d,
+                            (const block_q8_1 *)act, out, e.n_embd, n_used,
+                            per_token, tail);
+                };
+                if (n_used * 36 <= down_max_parts)
+                {
+                    if (sms >= 120)
+                        go.template operator()<2, down_max_parts>();
+                    else if (sms >= 48)
+                        go.template operator()<4, down_max_parts>();
+                    else
+                        go.template operator()<df_warps, down_max_parts>();
+                }
+                else
+                {
+                    if (sms >= 120)
+                        go.template operator()<2, 2 * down_max_parts>();
+                    else if (sms >= 48)
+                        go.template operator()<4, 2 * down_max_parts>();
+                    else
+                        go.template operator()<df_warps, 2 * down_max_parts>();
+                }
                 return;
             }
             const int per_token = blocks_per_token(e.n_embd, n_tokens);
@@ -3264,8 +3484,9 @@ namespace litor::kernels
                 "ink_expert_situ: a multiple of 32 activations");
         const float inv_beta = 1.0f / beta,
                     inv_lb = linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f;
-        situ_quantize_kernel<<<dim3(row_blocks(e.n_ff / QK8_1), n_pairs),
-        dim3(warp_size, quant_rows), 0,
+        const int qr = (n_pairs <= 16 && expert_sm_count() >= 48) ? 1 : quant_rows;
+        situ_quantize_kernel<<<dim3((unsigned)((e.n_ff / QK8_1 + qr - 1) / qr), n_pairs),
+        dim3(warp_size, qr), 0,
         (cudaStream_t)stream>>>(gu, e.scale_gu, ids, weights, (block_q8_1 *)act, e.n_ff, beta, inv_beta,
                                   linear_beta, inv_lb);
         check("ink_expert_situ");
@@ -3529,10 +3750,12 @@ namespace litor::kernels
         static const bool on = []
         {
             const char *v = std::getenv("LITOR_INK_MMQ");
-            int dev = 0, major = 0;
+            int dev = 0, major = 0, minor = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-            return major >= 8 && (!v || *v != '0');
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+            const int cc = major * 10 + minor;
+            return (cc >= 80 || (cc >= 61 && cc < 70)) && (!v || *v != '0');
         }();
         const int type = down ? e.type_d : e.type_gu,
                   n_in = down ? e.n_ff : e.n_embd,
@@ -3599,10 +3822,12 @@ namespace litor::kernels
         static const bool on = []
         {
             const char *v = std::getenv("LITOR_INK_DMMQ");
-            int dev = 0, major = 0;
+            int dev = 0, major = 0, minor = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-            return major >= 8 && v && *v == '1';
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+            const int cc = major * 10 + minor;
+            return (cc >= 80 || (cc >= 61 && cc < 70)) && v && *v == '1';
         }();
         if (!on || ggml_type != 8 || n_tok <= 0 || n_in % mq_k != 0 || n_out % mq_m != 0)
             return false;
@@ -3610,7 +3835,16 @@ namespace litor::kernels
         const mq_x x = mmq_gather(xq, nullptr, nullptr, 0, 1, n_tok, n_in,
                                   scratch, s);
         const dim3 grid(n_out / mq_m, (n_tok + mq_n - 1) / mq_n);
-        mmq_dense_kernel<dense_q8><<<grid, mq_threads, 0, s>>>(dense_q8{(const u8 *)w, n_in / QK8_1 * 34}, x, y, n_in, n_out);
+        const int8_t *pqs = nullptr;
+        const void *pd = nullptr;
+        int pn_in = 0, pn_out = 0;
+        if (native_q8_0_packed_lookup(w, &pqs, &pd, &pn_in, &pn_out) && pn_in == n_in && pn_out == n_out)
+            mmq_dense_kernel<dense_q8_packed><<<grid, mq_threads, 0, s>>>(
+                dense_q8_packed{(const i8 *)pqs, (const __half *)pd, n_in, n_in / QK8_1},
+                x, y, n_in, n_out);
+        else
+            mmq_dense_kernel<dense_q8><<<grid, mq_threads, 0, s>>>(
+                dense_q8{(const u8 *)w, n_in / QK8_1 * 34}, x, y, n_in, n_out);
         check("ink_dense_mmq");
         return true;
     }

@@ -27,7 +27,7 @@ QUANT_RE = re.compile(
 VERIFIED_AUTHORS = {
     "unsloth", "mistralai", "ggml-org", "lmstudio-community", "bartowski",
     "liquidai", "atomicchat", "thinkingmachines", "notnotsamuel", "huihui-ai",
-    "prism-ml",
+    "prism-ml", "ukisai",
 }
 
 SUPPORTED_CHAT_ARCHS = {"inkling2", "inkling2_loop", "lfm2moe", "lfm2", "qwen35", "qwen4exp"}
@@ -43,7 +43,71 @@ EXPAND_PARAMS = (
     "&expand[]=cardData&expand[]=trendingScore&expand[]=safetensors"
 )
 
+PINNED_MODELS = (
+    {
+        "id": "ukisai/Swift-Qwen4-35B-A3B-GGUF",
+        "arch": "qwen4exp",
+        "preset": "qwen4",
+        "recommended_quant": "IQ3_XXS",
+        "recommended_file": "Swift-Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf",
+        "hw_tier": "12 GB VRAM (IQ2_XXS / IQ3_XXS) · 16-24 GB+",
+        "e2e_key": "hub.pin.swift_qwen4",
+        "pipeline_tag": "text-generation",
+        "context_length": 262144,
+    },
+    {
+        "id": "unsloth/Qwen4-35B-A3B-GGUF",
+        "arch": "qwen4exp",
+        "preset": "qwen4",
+        "recommended_quant": "UD-IQ3_XXS",
+        "recommended_file": "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+        "hw_tier": "12 GB VRAM (UD-IQ2_XXS / UD-IQ3_XXS) · 24 GB+",
+        "e2e_key": "hub.pin.qwen4",
+        "pipeline_tag": "text-generation",
+        "context_length": 262144,
+    },
+    {
+        "id": "unsloth/Inkling-2-Mini-GGUF",
+        "arch": "inkling2_loop",
+        "preset": "inkling",
+        "recommended_quant": "UD-Q2_K_XL",
+        "recommended_file": "Inkling-2-Mini-UD-Q2_K_XL.gguf",
+        "hw_tier": "8-12 GB VRAM (UD-Q2_K_XL) · 16-24 GB",
+        "e2e_key": "hub.pin.inkling",
+        "pipeline_tag": "image-text-to-text",
+        "context_length": 262144,
+    },
+    {
+        "id": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+        "arch": "qwen35",
+        "preset": "qwen35",
+        "recommended_quant": "Q2_0",
+        "recommended_file": "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+        "hw_tier": "8-12 GB VRAM (Q2_0-mtp / PTQ1_0)",
+        "e2e_key": "hub.pin.bonsai",
+        "pipeline_tag": "text-generation",
+        "context_length": 131072,
+    },
+    {
+        "id": "AtomicChat/Mistral-Multimodal-Embed-1B-GGUF",
+        "arch": "mistral_contrastive",
+        "preset": "embed",
+        "recommended_quant": "Q4_0",
+        "recommended_file": "Mistral-Multimodal-Embed-1B-Q4_0.gguf",
+        "hw_tier": "2-4 GB VRAM (Q4_0 701 MB / Q8_0 1.32 GB)",
+        "e2e_key": "hub.pin.clipstral",
+        "pipeline_tag": "multimodal-embedding",
+        "context_length": 32768,
+    },
+)
+
+PINNED_BY_ID = {
+    entry["id"].lower(): {**entry, "rank": idx}
+    for idx, entry in enumerate(PINNED_MODELS)
+}
+
 RECOMMENDED_QUERIES = (
+    ("Swift-Qwen4-35B-A3B", 6),
     ("Qwen4-35B-A3B", 6),
     ("Inkling-2-Mini", 8),
     ("Ternary-Bonsai", 4),
@@ -248,15 +312,39 @@ def _clean_readme(md: str, repo_id: str = "") -> str:
     return re.sub(r"\x00CODE(\d+)\x00", lambda m: code_blocks[int(m.group(1))], s)
 
 
+def _pinned_fallback_doc(pin: dict) -> dict:
+    return {
+        "id": pin["id"],
+        "downloads": 0,
+        "likes": 0,
+        "trendingScore": 0.0,
+        "pipeline_tag": pin.get("pipeline_tag") or "",
+        "gguf": {
+            "architecture": pin["arch"],
+            "context_length": int(pin.get("context_length") or 0),
+        },
+        "tags": [pin["arch"], "gguf"],
+    }
+
+
+def _pinned_for_preset(preset: str) -> list[dict]:
+    if preset == "recommended":
+        return list(PINNED_MODELS)
+    if preset in ("qwen4", "inkling", "qwen35", "embed", "lfm2"):
+        return [p for p in PINNED_MODELS if p["preset"] == preset]
+    return []
+
+
 def _summarize_repo(doc: dict, installed_lower: set[str]) -> dict:
     rid = str(doc.get("id") or doc.get("modelId") or "")
+    pin = PINNED_BY_ID.get(rid.lower())
     author, _, name = rid.partition("/")
     gguf = doc.get("gguf") or {}
     tags = [str(t) for t in (doc.get("tags") or ())]
-    arch = _infer_arch(rid, gguf, tags)
+    arch = _infer_arch(rid, gguf, tags) or (pin["arch"] if pin else "")
     compat, kind = _arch_compat(arch)
     cd = doc.get("cardData") or {}
-    pipeline = str(doc.get("pipeline_tag") or cd.get("pipeline_tag") or "")
+    pipeline = str(doc.get("pipeline_tag") or cd.get("pipeline_tag") or (pin.get("pipeline_tag") if pin else "") or "")
     if kind == "embed" and not pipeline:
         pipeline = "multimodal-embedding"
     name_low = name.lower().replace("-gguf", "")
@@ -273,7 +361,7 @@ def _summarize_repo(doc: dict, installed_lower: set[str]) -> dict:
         "created_at": str(doc.get("createdAt") or ""),
         "arch": arch,
         "params": _extract_params(doc),
-        "context_length": int(gguf.get("context_length") or 0),
+        "context_length": int(gguf.get("context_length") or (pin.get("context_length") if pin else 0) or 0),
         "license": _extract_license(doc),
         "base_model": _extract_base_model(doc),
         "pipeline": pipeline,
@@ -283,6 +371,13 @@ def _summarize_repo(doc: dict, installed_lower: set[str]) -> dict:
         "compatible": compat,
         "kind": kind,
         "installed": has_local,
+        "pinned": pin is not None,
+        "pin_rank": int(pin["rank"]) if pin else 999,
+        "e2e_tested": pin is not None,
+        "recommended_quant": pin["recommended_quant"] if pin else "",
+        "recommended_file": pin["recommended_file"] if pin else "",
+        "hw_tier": pin["hw_tier"] if pin else "",
+        "e2e_key": pin["e2e_key"] if pin else "",
         "url": f"{HF_WEB}/{rid}",
     }
 
@@ -327,11 +422,21 @@ def search_models(query: str = "", sort: str = "trendingScore", preset: str = "r
                 try:
                     for d in f.result():
                         rid = str(d.get("id") or "")
-                        if rid and rid not in seen:
-                            seen.add(rid)
+                        if rid and rid.lower() not in seen:
+                            seen.add(rid.lower())
                             docs.append(d)
                 except Exception:
                     pass
+    elif preset == "qwen4":
+        for sq, lim in (("Swift-Qwen4-35B-A3B", 8), ("Qwen4-35B-A3B", limit)):
+            try:
+                for d in pull(sq, lim, hf_sort):
+                    rid = str(d.get("id") or "")
+                    if rid and rid.lower() not in seen:
+                        seen.add(rid.lower())
+                        docs.append(d)
+            except Exception:
+                pass
     elif preset == "inkling":
         docs = pull("Inkling-2", limit, hf_sort)
     elif preset == "qwen35":
@@ -343,10 +448,33 @@ def search_models(query: str = "", sort: str = "trendingScore", preset: str = "r
     else:
         docs = pull("", limit, hf_sort)
 
+    if not q:
+        present = {str(d.get("id") or "").lower() for d in docs}
+        for pin in _pinned_for_preset(preset):
+            pid = pin["id"].lower()
+            if pid in present:
+                continue
+            try:
+                doc = _fetch_json(f"{HF_API}/models/{pin['id']}?{EXPAND_PARAMS}", timeout=8)
+                if not isinstance(doc, dict) or not doc.get("id"):
+                    doc = _pinned_fallback_doc(pin)
+            except Exception:
+                doc = _pinned_fallback_doc(pin)
+            docs.append(doc)
+            present.add(pid)
+
     _cache_set(cache_key, docs)
     items = [_summarize_repo(d, installed_lower) for d in docs]
-    if not q and preset == "recommended":
-        items.sort(key=lambda x: (not x["compatible"], -(x["trending"] or 0.0), -x["downloads"]))
+    if not q and preset in ("recommended", "qwen4", "inkling", "qwen35", "embed", "lfm2"):
+        items.sort(
+            key=lambda x: (
+                not x["pinned"],
+                x["pin_rank"],
+                not x["compatible"],
+                -(x["trending"] or 0.0),
+                -x["downloads"],
+            )
+        )
     return {"query": q, "preset": preset, "sort": hf_sort, "models": items}
 
 
@@ -363,6 +491,10 @@ def _classify_gguf_file(path: str, size: int, arch: str, repo_compat: bool, kind
         role = "mmproj"
         compat = arch in ("inkling2", "inkling2_loop")
         why = "" if compat else "proyector de visión (solo modelos Inkling-2)"
+    elif "imatrix" in low:
+        role = "aux"
+        compat = False
+        why = "matriz de importancia auxiliar (no es el modelo principal)"
     elif low.startswith(("dspark", "dflash", "mtp-")):
         role = "draft"
         compat = False
@@ -468,10 +600,26 @@ def model_detail(repo_id: str, installed_map: dict[str, str] | None = None) -> d
         files.append(_classify_gguf_file(p, sz, summary["arch"], summary["compatible"], summary["kind"], imap, rid))
 
     def file_rank(f: dict):
-        role_ord = {"model": 0, "mmproj": 1, "draft": 2, "split": 3}.get(f["role"], 4)
+        role_ord = {"model": 0, "mmproj": 1, "draft": 2, "aux": 3, "split": 4}.get(f["role"], 5)
         return (role_ord, not f["installed"], not f["compatible"], f["size"])
 
     files.sort(key=file_rank)
+    pin = PINNED_BY_ID.get(rid.lower())
+    marked_rec = False
+    for f in files:
+        is_rec = False
+        if pin and not marked_rec and f["role"] == "model" and f["compatible"]:
+            rf = (pin.get("recommended_file") or "").lower()
+            if rf and rf in f["filename"].lower():
+                is_rec = True
+                marked_rec = True
+        f["recommended"] = is_rec
+    if pin and not marked_rec:
+        rq = (pin.get("recommended_quant") or "").upper()
+        for f in files:
+            if f["role"] == "model" and f["compatible"] and f["quant"].upper() == rq:
+                f["recommended"] = True
+                break
     if len(readme) > 48_000:
         readme = readme[:48_000] + "\n\n…"
     return {**summary, "files": files, "readme": readme}

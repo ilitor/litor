@@ -1264,10 +1264,10 @@ int dev_class() {
 #else
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6)
-            c = 2;
-        else if (major == 12 && minor == 0)
-            c = 3;
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            if ((major == 8 && (minor == 0 || minor == 6 || minor == 9)) || major == 9) c = 2;
+            else if (major == 12 && minor == 0) c = 3;
+        }
 #endif
         (void) cudaGetLastError();
         cls[dev] = c + 1;
@@ -2463,10 +2463,19 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     return registry;
 }
 
+inline int q8p_persist_grid() {
+#if !defined(__HIPCC__)
+    const int n = q8sm60::sm_count() * 8;
+    return n > Q8P_PERSIST_GRID ? n : Q8P_PERSIST_GRID;
+#else
+    return Q8P_PERSIST_GRID;
+#endif
+}
+
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
-    const int grid = persist ? (std::min)(w.n_out, Q8P_PERSIST_GRID) : w.n_out;
+    const int grid = persist ? (std::min)(w.n_out, q8p_persist_grid()) : w.n_out;
     if (s26_tsum_on())
         native_q8_0_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
                                                                                           persist ? grid : w.n_out);
@@ -2547,12 +2556,11 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 int g_q6p_grid_override = 0;
 int q6p_grid() {
     if (g_q6p_grid_override > 0) return g_q6p_grid_override;
-    static const int grid = [] {
+    static const int env_g = [] {
         const char* v = std::getenv("LITOR_Q6P_GRID");
-        const int g = v ? std::atoi(v) : 0;
-        return g > 0 ? g : 640;
+        return v ? std::atoi(v) : 0;
     }();
-    return grid;
+    return env_g > 0 ? env_g : q8p_persist_grid();
 }
 
 template<int NCOLS, bool TS = false>
@@ -3771,7 +3779,11 @@ void mv_group_cols_launch(const GroupColsArg& g, int ncols, unsigned grid, std::
     case 1: native_mmvq_group_cols_kernel<F, 1><<<grid, threads, smem, s>>>(g); break;
     case 2: native_mmvq_group_cols_kernel<F, 2><<<grid, threads, smem, s>>>(g); break;
     case 3: native_mmvq_group_cols_kernel<F, 3><<<grid, threads, smem, s>>>(g); break;
-    default: native_mmvq_group_cols_kernel<F, 4><<<grid, threads, smem, s>>>(g); break;
+    case 4: native_mmvq_group_cols_kernel<F, 4><<<grid, threads, smem, s>>>(g); break;
+    case 5: native_mmvq_group_cols_kernel<F, 5><<<grid, threads, smem, s>>>(g); break;
+    case 6: native_mmvq_group_cols_kernel<F, 6><<<grid, threads, smem, s>>>(g); break;
+    case 7: native_mmvq_group_cols_kernel<F, 7><<<grid, threads, smem, s>>>(g); break;
+    default: native_mmvq_group_cols_kernel<F, 8><<<grid, threads, smem, s>>>(g); break;
     }
 }
 
@@ -3808,10 +3820,12 @@ bool native_mmvq_group(int ggml_type, const NativeMv* mv, int n, int n_in, void*
 }
 
 bool native_mmvq_group_cols(int ggml_type, const NativeMv* mvs, int count, int n_in, int ncols, void* stream) {
-    if (!mvs || !stream || count < 2 || count > NATIVE_MV_GROUP || ncols < 1 || ncols > 4 || n_in <= 0 ||
+    if (!mvs || !stream || count < 2 || count > NATIVE_MV_GROUP || ncols < 1 || ncols > 8 || n_in <= 0 ||
         n_in > 4096 || (n_in % 256) != 0)
         return false;
     if (ncols == 1 && native_mmvq_group(ggml_type, mvs, count, n_in, stream)) return true;
+    const std::size_t smem = std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
+    if (smem > 49152) return false;
     GroupColsArg g{};
     g.count = count;
     g.n_in = n_in;
@@ -3840,13 +3854,16 @@ bool native_mmvq_group_cols(int ggml_type, const NativeMv* mvs, int count, int n
     const auto s = static_cast<cudaStream_t>(stream);
     const unsigned grid = unsigned(g.block_base[count]);
     const dim3 threads(WARP, WARPS);
-    const std::size_t smem = std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
     if (n_packed == count) {
         switch (ncols) {
         case 1: q8_packed_group_cols_kernel<1><<<grid, threads, smem, s>>>(g); break;
         case 2: q8_packed_group_cols_kernel<2><<<grid, threads, smem, s>>>(g); break;
         case 3: q8_packed_group_cols_kernel<3><<<grid, threads, smem, s>>>(g); break;
-        default: q8_packed_group_cols_kernel<4><<<grid, threads, smem, s>>>(g); break;
+        case 4: q8_packed_group_cols_kernel<4><<<grid, threads, smem, s>>>(g); break;
+        case 5: q8_packed_group_cols_kernel<5><<<grid, threads, smem, s>>>(g); break;
+        case 6: q8_packed_group_cols_kernel<6><<<grid, threads, smem, s>>>(g); break;
+        case 7: q8_packed_group_cols_kernel<7><<<grid, threads, smem, s>>>(g); break;
+        default: q8_packed_group_cols_kernel<8><<<grid, threads, smem, s>>>(g); break;
         }
         launch_check();
         return true;
@@ -4116,9 +4133,19 @@ constexpr IlRows58 kIlRows58_80[] = {
     {14, {{0, 0, 4, 2, 4}, {0, 0, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 0, 4, 2, 4}}},
     {11, {{0, 0, 4, 2, 4}, {0, 0, 4, 1, 4}, {0, 0, 1, 1, 1}, {1, 1, 1, 1, 1}}},
 };
+constexpr IlRows58 kIlRows58_86[] = {
+    {23, {{0, 0, 0, 0, 0}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}},
+    {12, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}},
+    {13, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}},
+    {14, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}},
+    {11, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}},
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
+    {86, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},
+    {89, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
+    {90, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
 };
@@ -4146,6 +4173,9 @@ constexpr Il1Rows kIl1Rows_80[] = {
 struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
 constexpr Il1Arch kIl1Arch[] = {
     {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
+    {90, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
+    {120, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
+    {1201, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},
@@ -4170,7 +4200,8 @@ constexpr IlArch kIlArch[] = {
     {80, kIlRows_80, sizeof(kIlRows_80) / sizeof(IlRows)},
     {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},
     {89, kIlRows_89, sizeof(kIlRows_89) / sizeof(IlRows)},
-
+    {90, kIlRows_80, sizeof(kIlRows_80) / sizeof(IlRows)},
+    {120, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
 };
 
@@ -4260,7 +4291,8 @@ int il_cc() {
 }
 int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
 int il_pf_table(int type, int ncols, int n_out) {
-    if (il_cc() != 80 || ncols < 2 || ncols > 8) return 0;
+    const int cc = il_cc();
+    if ((cc != 80 && cc != 90) || ncols < 2 || ncols > 8) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     if (ncols <= 4) {
         for (const IlPf& t : kIlPf_80)

@@ -302,7 +302,7 @@ def read(path: Path, family: str = "qwen35") -> Model:
         m.kind = "embed"
         names = {t.name for t in g.tensors}
         bad = sorted({t.type_name for t in g.tensors if t.type_id not in CLIPSTRAL_TYPES})
-        if "text_model.embed_tokens.weight" not in names or "vision_model.patch_conv.weight" not in names:
+        if "text_model.embed_tokens.weight" not in names or "text_model.text_projection.weight" not in names:
             m.why = "incomplete mistral_contrastive checkpoint"
         elif bad:
             m.why = f"unsupported tensor types for clipstral: {', '.join(bad)}"
@@ -498,7 +498,7 @@ class Catalog:
             return args + ["--spec", "4", "--kv", "q8", "--prefill", "1024"]
         if is_qwen4:
             from .runtime_profiles import qwen4_prefill_chunk
-            return args + ["--spec", "2", "--kv", "q8", "--prefill", str(qwen4_prefill_chunk())]
+            return args + ["--spec", "4", "--kv", "q8", "--prefill", str(qwen4_prefill_chunk())]
         if is_lfm2:
             return args
         if inkling:

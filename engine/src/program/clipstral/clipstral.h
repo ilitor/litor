@@ -60,6 +60,7 @@ namespace clipstral
         int n_in = 0;
         int n_out = 0;
         size_t bytes = 0;
+        bool host_only = false;
     };
 
     struct trans_layer
@@ -91,6 +92,13 @@ namespace clipstral
         hparams hp;
         float logit_scale = 2.659260036932778f;
         size_t vram_bytes = 0;
+        size_t host_bytes = 0;
+        size_t max_text_bytes = 0;
+        size_t max_text_elems = 0;
+        size_t max_vis_bytes = 0;
+        size_t max_vis_elems = 0;
+        bool stream_mode = true;
+        bool has_vision = false;
 
         mat text_embed;
         std::vector<trans_layer> text_layers;
@@ -172,7 +180,43 @@ namespace clipstral
         dev_buf<float> emb;
         dev_buf<u16> w16;
         dev_buf<u16> x16;
+        dev_buf<u8> w_raw;
+        dev_buf<u8> emb_raw;
+        std::vector<u8> emb_host;
+        std::vector<i32> seq_ids;
+
+        fn trim_scratch(size_t max_elems = 0) -> void
+        {
+            tok.trim(max_elems);
+            img.trim(max_elems);
+            patches.trim(max_elems);
+            x.trim(max_elems);
+            norm.trim(max_elems);
+            q.trim(max_elems);
+            k.trim(max_elems);
+            v.trim(max_elems);
+            attn.trim(max_elems);
+            delta.trim(max_elems);
+            ffn_g.trim(max_elems);
+            ffn_u.trim(max_elems);
+            ffn_h.trim(max_elems);
+            merged_in.trim(max_elems);
+            merged_out.trim(max_elems);
+            vid_seq.trim(max_elems);
+            pooled.trim(max_elems);
+            emb.trim(max_elems);
+            w16.trim(max_elems);
+            x16.trim(max_elems);
+            w_raw.trim(max_elems);
+            emb_raw.trim(max_elems);
+        }
     };
+
+    il fn stream_enabled() -> bool
+    {
+        const char *v = std::getenv("LITOR_CLIPSTRAL_STREAM");
+        return !(v && *v == '0');
+    }
 
     il fn row_bytes_of(int type, int n_in) -> size_t
     {
@@ -270,8 +314,8 @@ namespace clipstral
         return dev;
     }
 
-    il fn load_mat_dev(const GgufFile &f, const std::string &name, int n_in,
-                       int n_out, size_t &vram) -> mat
+    il fn load_mat(const GgufFile &f, const std::string &name, int n_in,
+                   int n_out, bool host_only, size_t &vram, size_t &host) -> mat
     {
         const TensorInfo *t = f.find(name);
         if (!t)
@@ -283,6 +327,13 @@ namespace clipstral
         m.n_in = n_in;
         m.n_out = n_out;
         m.bytes = row_bytes_of(m.type, n_in) * (size_t)n_out;
+        m.host_only = host_only;
+        if (host_only)
+        {
+            m.data = f.tensor_data(*t);
+            host += m.bytes;
+            return m;
+        }
         void *dev = nullptr;
         cuda_ok(cudaMalloc(&dev, m.bytes), name.c_str());
         cuda_ok(cudaMemcpy(dev, f.tensor_data(*t), m.bytes, cudaMemcpyHostToDevice),
@@ -314,6 +365,7 @@ namespace clipstral
     il fn load_model(const GgufFile &f) -> model
     {
         model m;
+        m.stream_mode = stream_enabled();
         hparams &hp = m.hp;
 
         if (const MetaValue *cfg = f.get("mistral_contrastive.config_json");
@@ -364,42 +416,44 @@ namespace clipstral
         hp.text_head_dim = hp.text_dim / hp.text_heads;
 
         const TensorInfo *pc = f.find("vision_model.patch_conv.weight");
-        if (!pc || pc->shape.size() != 4)
-            throw std::runtime_error("clipstral: missing vision patch_conv");
-        hp.patch_size = (int)pc->shape[0];
-        hp.num_channels = (int)pc->shape[2];
-        hp.vision_dim = (int)pc->shape[3];
-
+        m.has_vision = pc != nullptr;
         hp.vision_layers = 0;
-        while (f.find("vision_model.layers." + std::to_string(hp.vision_layers) + ".input_layernorm.weight"))
-            ++hp.vision_layers;
-        if (hp.vision_layers <= 0)
-            throw std::runtime_error("clipstral: no vision layers found");
-        const TensorInfo *vg = f.find("vision_model.layers.0.mlp.gate_proj.weight");
-        if (!vg || vg->shape.size() != 2)
-            throw std::runtime_error("clipstral: missing vision mlp gate_proj");
-        hp.vision_ff = (int)vg->shape[1];
-        hp.vision_head_dim = hp.vision_dim / hp.vision_heads;
-
-        const TensorInfo *pm = f.find("vision_model.patch_merger.merging_layer.weight");
-        if (!pm || pm->shape.size() != 2)
-            throw std::runtime_error("clipstral: missing patch_merger");
-        const int merge_sq = (int)pm->shape[0] / hp.vision_dim;
-        hp.spatial_merge = (int)std::lround(std::sqrt((double)merge_sq));
-
-        hp.ln_pre = f.find("vision_model.ln_pre.weight") != nullptr;
-
         hp.temporal_layers = 0;
-        while (f.find("temporal_encoder.blocks." + std::to_string(hp.temporal_layers) + ".norm1.weight"))
-            ++hp.temporal_layers;
-        if (hp.temporal_layers > 0)
+        if (m.has_vision)
         {
-            const TensorInfo *tc =
-                f.find("temporal_encoder.blocks.0.mlp.c_fc.weight");
-            if (!tc || tc->shape.size() != 2)
-                throw std::runtime_error("clipstral: missing temporal c_fc");
-            hp.temporal_ff = (int)tc->shape[1];
-            hp.temporal_head_dim = hp.vision_dim / hp.temporal_heads;
+            if (pc->shape.size() != 4)
+                throw std::runtime_error("clipstral: bad vision patch_conv shape");
+            hp.patch_size = (int)pc->shape[0];
+            hp.num_channels = (int)pc->shape[2];
+            hp.vision_dim = (int)pc->shape[3];
+
+            while (f.find("vision_model.layers." + std::to_string(hp.vision_layers) + ".input_layernorm.weight"))
+                ++hp.vision_layers;
+            if (hp.vision_layers <= 0)
+                throw std::runtime_error("clipstral: no vision layers found");
+            const TensorInfo *vg = f.find("vision_model.layers.0.mlp.gate_proj.weight");
+            if (!vg || vg->shape.size() != 2)
+                throw std::runtime_error("clipstral: missing vision mlp gate_proj");
+            hp.vision_ff = (int)vg->shape[1];
+            hp.vision_head_dim = hp.vision_dim / hp.vision_heads;
+
+            const TensorInfo *pm = f.find("vision_model.patch_merger.merging_layer.weight");
+            if (!pm || pm->shape.size() != 2)
+                throw std::runtime_error("clipstral: missing patch_merger");
+            const int merge_sq = (int)pm->shape[0] / hp.vision_dim;
+            hp.spatial_merge = (int)std::lround(std::sqrt((double)merge_sq));
+            hp.ln_pre = f.find("vision_model.ln_pre.weight") != nullptr;
+
+            while (f.find("temporal_encoder.blocks." + std::to_string(hp.temporal_layers) + ".norm1.weight"))
+                ++hp.temporal_layers;
+            if (hp.temporal_layers > 0)
+            {
+                const TensorInfo *tc = f.find("temporal_encoder.blocks.0.mlp.c_fc.weight");
+                if (!tc || tc->shape.size() != 2)
+                    throw std::runtime_error("clipstral: missing temporal c_fc");
+                hp.temporal_ff = (int)tc->shape[1];
+                hp.temporal_head_dim = hp.vision_dim / hp.temporal_heads;
+            }
         }
 
         if (f.find("logit_scale"))
@@ -408,127 +462,96 @@ namespace clipstral
             m.logit_scale = ls[0];
         }
 
-        m.text_embed = load_mat_dev(f, "text_model.embed_tokens.weight",
-                                    hp.text_dim, hp.text_vocab, m.vram_bytes);
-        m.text_layers.resize(hp.text_layers);
-        for (int l = 0; l < hp.text_layers; ++l)
-        {
-            const std::string p = "text_model.layers." + std::to_string(l) + ".";
-            trans_layer &lay = m.text_layers[l];
-            lay.attn_norm = load_f32_dev(f, p + "input_layernorm.weight",
-                                         hp.text_dim, m.vram_bytes);
-            lay.ffn_norm = load_f32_dev(f, p + "post_attention_layernorm.weight",
-                                        hp.text_dim, m.vram_bytes);
-            lay.wq = load_mat_dev(f, p + "self_attn.q_proj.weight", hp.text_dim,
-                                  hp.text_dim, m.vram_bytes);
-            lay.wk = load_mat_dev(f, p + "self_attn.k_proj.weight", hp.text_dim,
-                                  hp.text_dim, m.vram_bytes);
-            lay.wv = load_mat_dev(f, p + "self_attn.v_proj.weight", hp.text_dim,
-                                  hp.text_dim, m.vram_bytes);
-            lay.wo = load_mat_dev(f, p + "self_attn.o_proj.weight", hp.text_dim,
-                                  hp.text_dim, m.vram_bytes);
-            lay.gate = load_mat_dev(f, p + "mlp.gate_proj.weight", hp.text_dim,
-                                    hp.text_ff, m.vram_bytes);
-            lay.up = load_mat_dev(f, p + "mlp.up_proj.weight", hp.text_dim,
-                                  hp.text_ff, m.vram_bytes);
-            lay.down = load_mat_dev(f, p + "mlp.down_proj.weight", hp.text_ff,
-                                    hp.text_dim, m.vram_bytes);
-        }
-        m.text_norm =
-            load_f32_dev(f, "text_model.norm.weight", hp.text_dim, m.vram_bytes);
-        m.text_proj = load_mat_dev(f, "text_model.text_projection.weight",
-                                   hp.text_dim, hp.projection_dim, m.vram_bytes);
+        auto f32_d = [&](const std::string &name, size_t cnt) -> const float * {
+            return load_f32_dev(f, name, cnt, m.vram_bytes);
+        };
+        auto track_mat = [&](const std::string &name, int ni, int no,
+                             size_t &max_b, size_t &max_e) -> mat {
+            mat w = load_mat(f, name, ni, no, m.stream_mode, m.vram_bytes, m.host_bytes);
+            if (w.bytes > max_b)
+                max_b = w.bytes;
+            const size_t el = (size_t)ni * no;
+            if (w.type != 0 && w.type != 1 && el > max_e)
+                max_e = el;
+            return w;
+        };
+        auto load_stack = [&](const char *prefix, int n_lay, int dim, int ff,
+                              size_t &max_b, size_t &max_e) -> std::vector<trans_layer> {
+            std::vector<trans_layer> out(n_lay);
+            for (int l = 0; l < n_lay; ++l)
+            {
+                const std::string p = std::string(prefix) + std::to_string(l) + ".";
+                trans_layer &lay = out[l];
+                lay.attn_norm = f32_d(p + "input_layernorm.weight", dim);
+                lay.ffn_norm = f32_d(p + "post_attention_layernorm.weight", dim);
+                lay.wq = track_mat(p + "self_attn.q_proj.weight", dim, dim, max_b, max_e);
+                lay.wk = track_mat(p + "self_attn.k_proj.weight", dim, dim, max_b, max_e);
+                lay.wv = track_mat(p + "self_attn.v_proj.weight", dim, dim, max_b, max_e);
+                lay.wo = track_mat(p + "self_attn.o_proj.weight", dim, dim, max_b, max_e);
+                lay.gate = track_mat(p + "mlp.gate_proj.weight", dim, ff, max_b, max_e);
+                lay.up = track_mat(p + "mlp.up_proj.weight", dim, ff, max_b, max_e);
+                lay.down = track_mat(p + "mlp.down_proj.weight", ff, dim, max_b, max_e);
+            }
+            return out;
+        };
 
-        const size_t pc_cnt = (size_t)hp.vision_dim * hp.num_channels * hp.patch_size * hp.patch_size;
-        m.patch_conv =
-            load_f32_dev(f, "vision_model.patch_conv.weight", pc_cnt, m.vram_bytes);
-        if (hp.ln_pre)
-            m.vision_ln_pre = load_f32_dev(f, "vision_model.ln_pre.weight",
-                                           hp.vision_dim, m.vram_bytes);
+        m.text_embed = load_mat(f, "text_model.embed_tokens.weight",
+                                hp.text_dim, hp.text_vocab, true,
+                                m.vram_bytes, m.host_bytes);
+        m.text_layers = load_stack("text_model.layers.", hp.text_layers,
+                                   hp.text_dim, hp.text_ff,
+                                   m.max_text_bytes, m.max_text_elems);
+        m.text_norm = f32_d("text_model.norm.weight", hp.text_dim);
+        m.text_proj = track_mat("text_model.text_projection.weight",
+                                hp.text_dim, hp.projection_dim,
+                                m.max_text_bytes, m.max_text_elems);
 
-        m.vision_layers.resize(hp.vision_layers);
-        for (int l = 0; l < hp.vision_layers; ++l)
+        if (m.has_vision)
         {
-            const std::string p = "vision_model.layers." + std::to_string(l) + ".";
-            trans_layer &lay = m.vision_layers[l];
-            lay.attn_norm = load_f32_dev(f, p + "input_layernorm.weight",
-                                         hp.vision_dim, m.vram_bytes);
-            lay.ffn_norm = load_f32_dev(f, p + "post_attention_layernorm.weight",
-                                        hp.vision_dim, m.vram_bytes);
-            lay.wq = load_mat_dev(f, p + "self_attn.q_proj.weight", hp.vision_dim,
-                                  hp.vision_dim, m.vram_bytes);
-            lay.wk = load_mat_dev(f, p + "self_attn.k_proj.weight", hp.vision_dim,
-                                  hp.vision_dim, m.vram_bytes);
-            lay.wv = load_mat_dev(f, p + "self_attn.v_proj.weight", hp.vision_dim,
-                                  hp.vision_dim, m.vram_bytes);
-            lay.wo = load_mat_dev(f, p + "self_attn.o_proj.weight", hp.vision_dim,
-                                  hp.vision_dim, m.vram_bytes);
-            lay.gate = load_mat_dev(f, p + "mlp.gate_proj.weight", hp.vision_dim,
-                                    hp.vision_ff, m.vram_bytes);
-            lay.up = load_mat_dev(f, p + "mlp.up_proj.weight", hp.vision_dim,
-                                  hp.vision_ff, m.vram_bytes);
-            lay.down = load_mat_dev(f, p + "mlp.down_proj.weight", hp.vision_ff,
-                                    hp.vision_dim, m.vram_bytes);
+            const size_t pc_cnt = (size_t)hp.vision_dim * hp.num_channels * hp.patch_size * hp.patch_size;
+            m.patch_conv = f32_d("vision_model.patch_conv.weight", pc_cnt);
+            if (hp.ln_pre)
+                m.vision_ln_pre = f32_d("vision_model.ln_pre.weight", hp.vision_dim);
+
+            m.vision_layers = load_stack("vision_model.layers.", hp.vision_layers,
+                                         hp.vision_dim, hp.vision_ff,
+                                         m.max_vis_bytes, m.max_vis_elems);
+            m.vision_pre_mm_norm = f32_d("vision_model.pre_mm_projector_norm.weight", hp.vision_dim);
+            m.patch_merger = track_mat("vision_model.patch_merger.merging_layer.weight",
+                                       hp.vision_dim * hp.spatial_merge * hp.spatial_merge,
+                                       hp.vision_dim, m.max_vis_bytes, m.max_vis_elems);
+            m.vision_contrastive_norm = f32_d("vision_model.contrastive_pre_norm.weight", hp.vision_dim);
+            m.visual_proj = track_mat("vision_model.visual_projection.weight",
+                                      hp.vision_dim, hp.projection_dim,
+                                      m.max_vis_bytes, m.max_vis_elems);
         }
-        m.vision_pre_mm_norm = load_f32_dev(
-            f, "vision_model.pre_mm_projector_norm.weight", hp.vision_dim,
-            m.vram_bytes);
-        m.patch_merger = load_mat_dev(
-            f, "vision_model.patch_merger.merging_layer.weight",
-            hp.vision_dim * hp.spatial_merge * hp.spatial_merge, hp.vision_dim,
-            m.vram_bytes);
-        m.vision_contrastive_norm = load_f32_dev(
-            f, "vision_model.contrastive_pre_norm.weight", hp.vision_dim,
-            m.vram_bytes);
-        m.visual_proj =
-            load_mat_dev(f, "vision_model.visual_projection.weight", hp.vision_dim,
-                         hp.projection_dim, m.vram_bytes);
 
         if (hp.temporal_layers > 0)
         {
             m.temporal_blocks.resize(hp.temporal_layers);
             for (int l = 0; l < hp.temporal_layers; ++l)
             {
-                const std::string p =
-                    "temporal_encoder.blocks." + std::to_string(l) + ".";
+                const std::string p = "temporal_encoder.blocks." + std::to_string(l) + ".";
                 temporal_block &b = m.temporal_blocks[l];
-                b.norm1_w = load_f32_dev(f, p + "norm1.weight", hp.vision_dim,
-                                         m.vram_bytes);
-                b.norm1_b = load_f32_dev(f, p + "norm1.bias", hp.vision_dim,
-                                         m.vram_bytes);
-                b.norm2_w = load_f32_dev(f, p + "norm2.weight", hp.vision_dim,
-                                         m.vram_bytes);
-                b.norm2_b = load_f32_dev(f, p + "norm2.bias", hp.vision_dim,
-                                         m.vram_bytes);
-                b.wq = load_mat_dev(f, p + "q_proj.weight", hp.vision_dim,
-                                    hp.vision_dim, m.vram_bytes);
-                b.bq = load_f32_dev(f, p + "q_proj.bias", hp.vision_dim,
-                                    m.vram_bytes);
-                b.wk = load_mat_dev(f, p + "k_proj.weight", hp.vision_dim,
-                                    hp.vision_dim, m.vram_bytes);
-                b.bk = load_f32_dev(f, p + "k_proj.bias", hp.vision_dim,
-                                    m.vram_bytes);
-                b.wv = load_mat_dev(f, p + "v_proj.weight", hp.vision_dim,
-                                    hp.vision_dim, m.vram_bytes);
-                b.bv = load_f32_dev(f, p + "v_proj.bias", hp.vision_dim,
-                                    m.vram_bytes);
-                b.wo = load_mat_dev(f, p + "out_proj.weight", hp.vision_dim,
-                                    hp.vision_dim, m.vram_bytes);
-                b.bo = load_f32_dev(f, p + "out_proj.bias", hp.vision_dim,
-                                    m.vram_bytes);
-                b.c_fc = load_mat_dev(f, p + "mlp.c_fc.weight", hp.vision_dim,
-                                      hp.temporal_ff, m.vram_bytes);
-                b.c_fc_b = load_f32_dev(f, p + "mlp.c_fc.bias", hp.temporal_ff,
-                                        m.vram_bytes);
-                b.c_proj = load_mat_dev(f, p + "mlp.c_proj.weight", hp.temporal_ff,
-                                        hp.vision_dim, m.vram_bytes);
-                b.c_proj_b = load_f32_dev(f, p + "mlp.c_proj.bias", hp.vision_dim,
-                                          m.vram_bytes);
+                b.norm1_w = f32_d(p + "norm1.weight", hp.vision_dim);
+                b.norm1_b = f32_d(p + "norm1.bias", hp.vision_dim);
+                b.norm2_w = f32_d(p + "norm2.weight", hp.vision_dim);
+                b.norm2_b = f32_d(p + "norm2.bias", hp.vision_dim);
+                b.wq = track_mat(p + "q_proj.weight", hp.vision_dim, hp.vision_dim, m.max_vis_bytes, m.max_vis_elems);
+                b.bq = f32_d(p + "q_proj.bias", hp.vision_dim);
+                b.wk = track_mat(p + "k_proj.weight", hp.vision_dim, hp.vision_dim, m.max_vis_bytes, m.max_vis_elems);
+                b.bk = f32_d(p + "k_proj.bias", hp.vision_dim);
+                b.wv = track_mat(p + "v_proj.weight", hp.vision_dim, hp.vision_dim, m.max_vis_bytes, m.max_vis_elems);
+                b.bv = f32_d(p + "v_proj.bias", hp.vision_dim);
+                b.wo = track_mat(p + "out_proj.weight", hp.vision_dim, hp.vision_dim, m.max_vis_bytes, m.max_vis_elems);
+                b.bo = f32_d(p + "out_proj.bias", hp.vision_dim);
+                b.c_fc = track_mat(p + "mlp.c_fc.weight", hp.vision_dim, hp.temporal_ff, m.max_vis_bytes, m.max_vis_elems);
+                b.c_fc_b = f32_d(p + "mlp.c_fc.bias", hp.temporal_ff);
+                b.c_proj = track_mat(p + "mlp.c_proj.weight", hp.temporal_ff, hp.vision_dim, m.max_vis_bytes, m.max_vis_elems);
+                b.c_proj_b = f32_d(p + "mlp.c_proj.bias", hp.vision_dim);
             }
-            m.temporal_norm_w = load_f32_dev(f, "temporal_encoder.norm.weight",
-                                             hp.vision_dim, m.vram_bytes);
-            m.temporal_norm_b = load_f32_dev(f, "temporal_encoder.norm.bias",
-                                             hp.vision_dim, m.vram_bytes);
+            m.temporal_norm_w = f32_d("temporal_encoder.norm.weight", hp.vision_dim);
+            m.temporal_norm_b = f32_d("temporal_encoder.norm.bias", hp.vision_dim);
         }
 
         return m;
@@ -539,29 +562,38 @@ namespace clipstral
                  bool x16_ready = false) -> void
     {
         blas_on(stream);
+        const void *src = w.data;
+        if (w.host_only)
+        {
+            u8 *raw = s.w_raw.ensure(w.bytes);
+            cuda_ok(cudaMemcpyAsync(raw, w.data, w.bytes,
+                                    cudaMemcpyHostToDevice, stream),
+                    "clipstral weight h2d");
+            src = raw;
+        }
         const float one = 1.0f;
         const float zero = 0.0f;
         if (w.type == 0)
         {
             if (cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, w.n_out, n_tok,
-                            w.n_in, &one, static_cast<const float *>(w.data), w.n_in,
+                            w.n_in, &one, static_cast<const float *>(src), w.n_in,
                             x, w.n_in, &zero, y, w.n_out) != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("clipstral cublasSgemm");
         }
         else
         {
-            const void *wptr = w.data;
+            const void *wptr = src;
             const size_t w_elems = (size_t)w.n_out * w.n_in;
             if (w.type != 1)
             {
                 u16 *wb = s.w16.ensure(w_elems);
                 if (w.type == 30)
-                    clipstral_bf16_to_f16(static_cast<const u16 *>(w.data), wb,
+                    clipstral_bf16_to_f16(static_cast<const u16 *>(src), wb,
                                           w_elems, stream);
+                else if (iq_supported(w.type) && (w.n_in % 256 == 0))
+                    iq_dequant_f16(w.type, src, (i64)w_elems, wb, stream);
                 else if (dequant_bf16_supported(w.type))
-                    dequant_f16(w.type, w.data, 0, w.n_out, w.n_in, wb, stream);
-                else if (iq_supported(w.type))
-                    iq_dequant_f16(w.type, w.data, (i64)w_elems, wb, stream);
+                    dequant_f16(w.type, src, 0, w.n_out, w.n_in, wb, stream);
                 else
                     throw std::runtime_error("clipstral: unsupported linear type " + std::to_string(w.type));
                 wptr = wb;
@@ -599,10 +631,40 @@ namespace clipstral
 
         const int d = hp.text_dim;
         const int ff = hp.text_ff;
+        const size_t rb = row_bytes_of(m.text_embed.type, d);
         i32 *tok_d = s.tok.ensure(n_tok);
-        cuda_ok(cudaMemcpyAsync(tok_d, ids.data(), (size_t)n_tok * sizeof(i32),
-                                cudaMemcpyHostToDevice, stream),
-                "clipstral tok h2d");
+        const void *emb_table = m.text_embed.data;
+        if (m.text_embed.host_only)
+        {
+            s.emb_host.resize((size_t)n_tok * rb);
+            s.seq_ids.resize(n_tok);
+            const u8 *base = static_cast<const u8 *>(m.text_embed.data);
+            for (int i = 0; i < n_tok; ++i)
+            {
+                std::memcpy(s.emb_host.data() + (size_t)i * rb,
+                            base + (size_t)ids[i] * rb, rb);
+                s.seq_ids[i] = i;
+            }
+            u8 *raw = s.emb_raw.ensure(s.emb_host.size());
+            cuda_ok(cudaMemcpyAsync(raw, s.emb_host.data(), s.emb_host.size(),
+                                    cudaMemcpyHostToDevice, stream),
+                    "clipstral emb h2d");
+            cuda_ok(cudaMemcpyAsync(tok_d, s.seq_ids.data(),
+                                    (size_t)n_tok * sizeof(i32),
+                                    cudaMemcpyHostToDevice, stream),
+                    "clipstral tok h2d");
+            emb_table = raw;
+        }
+        else
+            cuda_ok(cudaMemcpyAsync(tok_d, ids.data(), (size_t)n_tok * sizeof(i32),
+                                    cudaMemcpyHostToDevice, stream),
+                    "clipstral tok h2d");
+
+        if (m.stream_mode && m.max_text_bytes)
+            s.w_raw.ensure(m.max_text_bytes);
+        if (m.max_text_elems)
+            s.w16.ensure(m.max_text_elems);
+        s.x16.ensure((size_t)n_tok * (ff > d ? ff : d));
 
         float *x = s.x.ensure((size_t)n_tok * d);
         float *norm = s.norm.ensure((size_t)n_tok * d);
@@ -615,12 +677,11 @@ namespace clipstral
         float *fu = s.ffn_u.ensure((size_t)n_tok * ff);
         float *fh = s.ffn_h.ensure((size_t)n_tok * ff);
 
-        const size_t rb = row_bytes_of(m.text_embed.type, d);
         if (m.text_embed.type == 0 || m.text_embed.type == 1)
-            lfm2_embed_rows(m.text_embed.type, m.text_embed.data, rb, tok_d, n_tok,
+            lfm2_embed_rows(m.text_embed.type, emb_table, rb, tok_d, n_tok,
                             d, x, stream);
         else if (embed_type_supported(m.text_embed.type))
-            iq_embed_rows(m.text_embed.type, m.text_embed.data, rb, tok_d, n_tok, d,
+            iq_embed_rows(m.text_embed.type, emb_table, rb, tok_d, n_tok, d,
                           x, stream);
         else
             throw std::runtime_error("clipstral: unsupported embed table type " + std::to_string(m.text_embed.type));
@@ -660,6 +721,8 @@ namespace clipstral
                                 cudaMemcpyDeviceToHost, stream),
                 "clipstral text d2h");
         cuda_ok(cudaStreamSynchronize(stream), "clipstral text sync");
+        if (m.stream_mode)
+            s.trim_scratch(0);
         return out;
     }
 
@@ -677,6 +740,12 @@ namespace clipstral
         const int pdim = hp.num_channels * hp.patch_size * hp.patch_size;
         const int d = hp.vision_dim;
         const int ff = hp.vision_ff;
+
+        if (m.stream_mode && m.max_vis_bytes)
+            s.w_raw.ensure(m.max_vis_bytes);
+        if (m.max_vis_elems)
+            s.w16.ensure(m.max_vis_elems);
+        s.x16.ensure((size_t)n_p * (ff > d ? ff : d));
 
         float *patches = s.patches.ensure((size_t)n_p * pdim);
         float *x = s.x.ensure((size_t)n_p * d);
@@ -746,6 +815,8 @@ namespace clipstral
     il fn embed_image(const model &m, state &s, const float *host_rgb, int h, int w,
                       cudaStream_t stream) -> std::vector<float>
     {
+        if (!m.has_vision)
+            throw std::runtime_error("clipstral: checkpoint is text-only (no vision encoder)");
         const hparams &hp = m.hp;
         const size_t n_pix = (size_t)hp.num_channels * h * w;
         float *img_d = s.img.ensure(n_pix);
@@ -775,6 +846,8 @@ namespace clipstral
                                 cudaMemcpyDeviceToHost, stream),
                 "clipstral img d2h");
         cuda_ok(cudaStreamSynchronize(stream), "clipstral img sync");
+        if (m.stream_mode)
+            s.trim_scratch(0);
         return out;
     }
 
@@ -783,7 +856,7 @@ namespace clipstral
         -> std::vector<float>
     {
         const hparams &hp = m.hp;
-        if (hp.temporal_layers <= 0)
+        if (!m.has_vision || hp.temporal_layers <= 0)
             throw std::runtime_error("clipstral: checkpoint has no temporal encoder");
         if (n_frames <= 0)
             throw std::runtime_error("clipstral: video needs at least 1 frame");
@@ -859,15 +932,20 @@ namespace clipstral
                 "clipstral vid d2h");
         cuda_ok(cudaStreamSynchronize(stream), "clipstral vid sync");
 
-        cx size_t trim_cap = 16u << 20;
-        s.norm.trim(trim_cap);
-        s.q.trim(trim_cap);
-        s.k.trim(trim_cap);
-        s.v.trim(trim_cap);
-        s.attn.trim(trim_cap);
-        s.delta.trim(trim_cap);
-        s.ffn_h.trim(trim_cap);
-        s.vid_seq.trim(trim_cap);
+        if (m.stream_mode)
+            s.trim_scratch(0);
+        else
+        {
+            cx size_t trim_cap = 16u << 20;
+            s.norm.trim(trim_cap);
+            s.q.trim(trim_cap);
+            s.k.trim(trim_cap);
+            s.v.trim(trim_cap);
+            s.attn.trim(trim_cap);
+            s.delta.trim(trim_cap);
+            s.ffn_h.trim(trim_cap);
+            s.vid_seq.trim(trim_cap);
+        }
         return out;
     }
 
@@ -930,10 +1008,11 @@ namespace clipstral
         std::fprintf(
             o.serve ? stderr : stdout,
             "loaded clipstral %s: text %dL/%dd, vision %dL/%dd, temporal %dL, "
-            "dim %d, weights %.2f GB in VRAM, %.2f s; %.0f MiB free\n",
+            "dim %d, vram %.1f MiB, host %.1f MiB, stream=%d, %.2f s; %.0f MiB free\n",
             o.model.c_str(), m.hp.text_layers, m.hp.text_dim, m.hp.vision_layers,
             m.hp.vision_dim, m.hp.temporal_layers, m.hp.projection_dim,
-            m.vram_bytes / 1e9, seconds(t0, steady::now()), free_b / 1048576.0);
+            m.vram_bytes / 1048576.0, m.host_bytes / 1048576.0,
+            m.stream_mode ? 1 : 0, seconds(t0, steady::now()), free_b / 1048576.0);
         std::fflush(o.serve ? stderr : stdout);
 
         if (!o.serve)
@@ -956,9 +1035,11 @@ namespace clipstral
 
         std::printf(
             "INFO engine=litor-engine arch=mistral_contrastive dim=%d "
-            "logit_scale=%.6f temporal=%d weights_mib=%zu vram_free_mib=%zu\n",
-            m.hp.projection_dim, m.logit_scale, m.hp.temporal_layers > 0 ? 1 : 0,
-            m.vram_bytes >> 20, free_b >> 20);
+            "logit_scale=%.6f vision=%d temporal=%d stream=%d weights_mib=%zu "
+            "host_mib=%zu vram_free_mib=%zu\n",
+            m.hp.projection_dim, m.logit_scale, m.has_vision ? 1 : 0,
+            m.hp.temporal_layers > 0 ? 1 : 0, m.stream_mode ? 1 : 0,
+            m.vram_bytes >> 20, m.host_bytes >> 20, free_b >> 20);
         std::printf("READY %d embed\n", m.hp.projection_dim);
         std::fflush(stdout);
 

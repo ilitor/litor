@@ -73,7 +73,7 @@ namespace litor::kernels
                                     const int32_t *pos, int n_tokens, int n_head,
                                     int n_head_kv, int head_dim, int n_rot,
                                     float eps, float rope_base, int kv_mode,
-                                    void *stream);
+                                    void *stream, int kv_ring_mask = 0);
 
     void qwen35_attn_prep_append_f16(const void *q_full_f16, const void *k_in_f16,
                                      const void *v_in_f16, const float *q_norm,

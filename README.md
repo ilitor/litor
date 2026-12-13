@@ -8,10 +8,11 @@ Local CUDA inference engine (`litor-engine`, derived from [Strata](https://githu
 
 | Model | Arch | Quants | Size | Max Ctx | Est. RAM | Decode (Lossless / Turbo) | Prefill |
 |---|---|---|---|---|---|---|---|
-| **Qwen4-35B-A3B** | `qwen4exp` | `UD-IQ3_XXS` (`23` Unsloth quants) | ~15.5 GB | **1M** (`KV Q4`) / 256K (`Q8`) | 16 GB (`mmap`) / 24 GB | **71.8 - 80.5 tok/s** (8K-128K) / **52.2** (256K) | **1,038 - 1,204 tok/s** |
+| **Swift-Qwen4-35B-A3B** | `qwen4exp` | `IQ3_XXS`, `IQ2_XXS`, `Q4_K_XL` | ~10.6-23 GB | **1M** (`KV Q4`) / 256K (`Q8`) | 16 GB (`mmap`) / 24 GB | **89.1 tok/s** (32K) / **74.9** (248K lossless) | **1,537 - 1,676 tok/s** |
+| **Qwen4-35B-A3B** | `qwen4exp` | `UD-IQ3_XXS` (`23` Unsloth quants) | ~15.5 GB | **1M** (`KV Q4`) / 256K (`Q8`) | 16 GB (`mmap`) / 24 GB | **71.8 - 80.5 tok/s** (8K-128K) / **52.2** (256K) | **1,204 - 1,536 tok/s** |
 | **Qwen4-35B-A3B** | `qwen4exp` | `UD-Q4_K_XL`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` | ~22-36 GB | **1M** (`KV Q4`) / 256K (`Q8`) | 16 GB (`mmap`) / 32 GB | **55.3 - 62.6 tok/s** (32K-128K) / **44.2** (256K) | **863 - 1,048 tok/s** |
 | **Ternary-Bonsai-2.5-27B** | `qwen35` | `PTQ1_0`, `PQ2_0`, `Q2_0-mtp`, `Q4_0` | ~5.9-7.9 GB | 128K-256K (`KV Q4`) / 32K-64K (`Q8`) | 16 GB | **72 - 135 tok/s** solo / **95.5 agg** (`2x`) | **1,400+ tok/s** |
-| **Inkling-2-Mini** | `inkling2_loop` | `UD-Q2_K_XL` | ~9.1 GB | 256K | 16 GB | **91.1** / **115.5 tok/s** | **1,388 / 1,475 tok/s** |
+| **Inkling-2-Mini** | `inkling2_loop` | `UD-Q2_K_XL` | ~9.1 GB | 256K | 16 GB | **105.4** (248K) / **115.5 - 125.8 tok/s** | **1,388 / 1,475 tok/s** |
 | **Inkling-2-Mini** | `inkling2_loop` | `UD-IQ3_XXS` | ~11.7 GB | 256K | 16 GB | **74.6** / **98.5 tok/s** | **917 / 1,054 tok/s** |
 | **Inkling-2-Mini** | `inkling2_loop` | `UD-Q4_K_XL` | ~17.6 GB | 256K | 32 GB | **37.1** / **79.7 tok/s** | **403 / 584 tok/s** |
 | **LFM2 / LFM2-MoE** | `lfm2` / `lfm2moe` | `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0` | Variable | 128K | Size + 2 GB | Native CUDA | Native CUDA |
@@ -23,14 +24,14 @@ Full tables & KLD audits: **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 ```text
 Ternary-Bonsai-2.5-27B (Q2_0-mtp, greedy)  |########################################| 135.0
-Inkling-2-Mini UD-Q2_K_XL (Turbo v2)       |##################################      | 115.5
+Inkling-2-Mini UD-Q2_K_XL (Turbo)          |#####################################   | 125.8
+Inkling-2-Mini UD-Q2_K_XL (Lossless 248K)  |###############################         | 105.4
 Inkling-2-Mini UD-IQ3_XXS (Turbo v2)       |#############################           |  98.5
-Inkling-2-Mini UD-Q2_K_XL (Lossless)       |###########################             |  91.1
+Swift-Qwen4-35B-A3B IQ3_XXS (Lossless 32K) |##########################              |  89.1
 Qwen4-35B-A3B UD-IQ3_XXS (Lossless 8K-64K) |########################                |  80.5
 Inkling-2-Mini UD-Q4_K_XL (Turbo v2)       |########################                |  79.7
-Qwen4-35B-A3B UD-IQ3_XXS (Lossless 128K)   |######################                  |  75.8
+Swift-Qwen4-35B-A3B IQ3_XXS (Lossless 248K)|######################                  |  74.9
 Qwen4-35B-A3B UD-Q4_K_XL (Lossless 32K-64K)|###################                     |  62.6
-Qwen4-35B-A3B UD-IQ3_XXS (Lossless 256K)   |###############                         |  52.2
 Qwen4-35B-A3B UD-Q4_K_XL (1M Ctx, KV Q4)   |############                            |  40.8
 ```
 
@@ -38,10 +39,10 @@ Qwen4-35B-A3B UD-Q4_K_XL (1M Ctx, KV Q4)   |############                        
 
 | Area | Details |
 |---|---|
-| **Qwen4 (`qwen4exp`)** | Native GDN + QSA sparse attention + PLE `direct-nvme` (`KLD 0.000000`), split GGUF, elastic 1M KV (`Q8`/`Q4`), 3-tier RAM + zero-copy `mmap` AVX2 for 16 GB RAM, MTP `--spec 2` + draft proxy, 100% lossless Turbo |
+| **Qwen4 & Swift-Qwen4 (`qwen4exp`)** | Native GDN + QSA sparse attention + PLE `direct-nvme` (`KLD 0.000000`), bank-striped `P2` IQ kernels, split GGUF, elastic 1M KV (`Q8`/`Q4`), 3-tier RAM + zero-copy `mmap` AVX2, MTP `--spec 4` + PLD 4/3/2-gram + 40-layer CUDA Graphs (`318.5 tok/s` on `sm_80`), opt-in mid-layer `L6..30` Turbo (`KLD 0.0175`) |
 | **Bonsai (`qwen35`)** | `PTQ1_0` / `PQ2_0` / `Q2_0-mtp` / `Q4_0`, IMMA INT8 `T128B2`, KV `Q8`/`Q4`, parallel `1..8` slots bit-exact, MTP `--spec 4/5` |
-| **Inkling (`inkling2_loop`)** | In-place `NVFP4`/`MXFP4`/`Q8_0`/`Q4_K`/`IQ*`, elastic 256K KV (`Q8` / `Q4 Full + Q8 SWA`), Single Mega-Graph, RAM chat cache, opt-in Turbo v2 (`KLD 0.025`) |
-| **LITOR Studio** | `EN`/`ES`/`PT` live UI, Panel KPI cards (`min/max/avg/current`), OpenAI + Anthropic APIs, Model Hub with disk delete, web search, lightweight SHA-256 delta updater |
+| **Inkling (`inkling2_loop`)** | In-place `NVFP4`/`MXFP4`/`Q8_0`/`Q4_K`/`IQ*`, Pascal `sm_61` `DP4A` (`3.75x` prefill bit-exact), elastic 256K KV (`Q8` / `Q4 Full + Q8 SWA`), Single Mega-Graph, RAM chat cache, opt-in Turbo v2 (`KLD 0.025`) |
+| **LITOR Studio** | `EN`/`ES`/`PT` live UI, non-lossless Turbo indicator, Panel KPI cards (`min/max/avg/current`), OpenAI + Anthropic APIs, Model Hub with pinned E2E lineup + disk delete, web search, SHA-256 delta updater |
 
 ## Quick Start (Windows)
 

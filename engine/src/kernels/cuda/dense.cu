@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <cfloat>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace litor::kernels {
@@ -309,6 +311,27 @@ __global__ void conv_window(const float* history, const float* x, const float* w
     out[(size_t) t * channels + c] = sum / (1.0f + expf(-sum));
 }
 
+__global__ void conv_window_commit(float* __restrict__ history, const float* __restrict__ x,
+                                   const float* __restrict__ weights, float* __restrict__ out, int channels,
+                                   int n_tokens) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float h0 = history[c * 3 + 0], h1 = history[c * 3 + 1], h2 = history[c * 3 + 2];
+    const float w0 = weights[c * 4 + 0], w1 = weights[c * 4 + 1], w2 = weights[c * 4 + 2], w3 = weights[c * 4 + 3];
+    for (int t = 0; t < n_tokens; ++t) {
+        const float xt = x[(size_t) t * channels + c];
+        float sum = h0 * w0 + h1 * w1 + h2 * w2 + xt * w3;
+        sum = __fadd_rn(sum, 0.0f);
+        out[(size_t) t * channels + c] = sum / (1.0f + expf(-sum));
+        h0 = h1;
+        h1 = h2;
+        h2 = xt;
+    }
+    history[c * 3 + 0] = h0;
+    history[c * 3 + 1] = h1;
+    history[c * 3 + 2] = h2;
+}
+
 __global__ void conv_commit(float* history, const float* x, const int32_t* n_keep, int n_tokens, int channels) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
@@ -435,6 +458,97 @@ __global__ void causal_softmax(float* scores, int keys, int first) {
     }
     const float inv = 1.0f / block_sum(sum);
     for (int i = threadIdx.x; i < keys; i += blockDim.x) s[i] = i < visible ? s[i] * inv : 0.0f;
+}
+
+__global__ void __launch_bounds__(GDN_S, 8) gdn_window_split(float* __restrict__ state, const float* __restrict__ conv,
+                                                             const float* __restrict__ alpha,
+                                                             const float* __restrict__ beta,
+                                                             const float* __restrict__ dt,
+                                                             const float* __restrict__ ssm_a, float* __restrict__ out,
+                                                             int n_tokens, const int32_t* __restrict__ n_keep,
+                                                             int write_state, int h_k, int h_v, float eps) {
+    const int h = blockIdx.x, jb = blockIdx.y, tid = threadIdx.x, kh = h % h_k;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int grp = tid >> 4, col = tid & 15, j = jb * 16 + col, i0 = grp * 16;
+    const size_t channels = (size_t) (2 * h_k + h_v) * GDN_S;
+    const float inv_sqrt = rsqrtf((float) GDN_S);
+    __shared__ float qs[GDN_S], ks[GDN_S], red[8][16], nrm[2][4];
+    float s[16];
+    const size_t stride_i = (size_t) h_v * GDN_S;
+    float* st_base = state + ((size_t) i0 * h_v + h) * GDN_S + j;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) s[k] = st_base[(size_t) k * stride_i];
+    const int n = n_keep ? n_keep[0] : n_tokens;
+    for (int t = 0; t < n; ++t) {
+        const float* c = conv + t * channels;
+        const float k_v = c[(h_k + kh) * GDN_S + tid];
+        const float q_v = out ? c[kh * GDN_S + tid] : 0.0f;
+        const float kw = warp_sum(k_v * k_v);
+        const float qw = out ? warp_sum(q_v * q_v) : 0.0f;
+        if (lane == 0) {
+            nrm[0][warp] = kw;
+            nrm[1][warp] = qw;
+        }
+        __syncthreads();
+        const float kss = (nrm[0][0] + nrm[0][1]) + (nrm[0][2] + nrm[0][3]);
+        const float kn = rsqrtf(kss / GDN_S + eps / GDN_S);
+        ks[tid] = __fmaf_rn(__fmul_rn(kn, k_v), inv_sqrt, 0.0f);
+        if (out) {
+            const float qss = (nrm[1][0] + nrm[1][1]) + (nrm[1][2] + nrm[1][3]);
+            const float qn = rsqrtf(qss / GDN_S + eps / GDN_S);
+            qs[tid] = __fmaf_rn(__fmul_rn(qn, q_v), inv_sqrt, 0.0f);
+        }
+        __syncthreads();
+        const float b = 1.0f / (1.0f + expf(-beta[t * h_v + h]));
+        const float a = __fadd_rn(alpha[t * h_v + h], dt[h]);
+        const float g = expf((a > 20.0f ? a : log1pf(expf(a))) * ssm_a[h]);
+        float kv_p = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) kv_p = fmaf(s[k], ks[i0 + k], kv_p);
+        red[grp][col] = kv_p;
+        __syncthreads();
+        const float kv = ((red[0][col] + red[1][col]) + (red[2][col] + red[3][col])) +
+                         ((red[4][col] + red[5][col]) + (red[6][col] + red[7][col]));
+        const float delta = (c[(2 * h_k + h) * GDN_S + j] - g * kv) * b;
+        if (out) {
+            float o_p = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                s[k] = fmaf(ks[i0 + k], delta, g * s[k]);
+                o_p = fmaf(s[k], qs[i0 + k], o_p);
+            }
+            __syncthreads();
+            red[grp][col] = o_p;
+            __syncthreads();
+            if (grp == 0)
+                out[((size_t) t * h_v + h) * GDN_S + j] =
+                    (((red[0][col] + red[1][col]) + (red[2][col] + red[3][col])) +
+                     ((red[4][col] + red[5][col]) + (red[6][col] + red[7][col]))) *
+                    inv_sqrt;
+        } else {
+#pragma unroll
+            for (int k = 0; k < 16; ++k) s[k] = fmaf(ks[i0 + k], delta, g * s[k]);
+        }
+        if (t + 1 < n) __syncthreads();
+    }
+    if (!write_state) return;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) st_base[(size_t) k * stride_i] = s[k];
+}
+
+int dense_sm_count() {
+    static int sms[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
+    if (sms[dev] == 0) {
+        int n = 0;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) {
+            (void) cudaGetLastError();
+            n = 1;
+        }
+        sms[dev] = n;
+    }
+    return sms[dev];
 }
 
 __global__ void __launch_bounds__(GDN_S, 4) gdn_window(float* state, const float* conv, const float* alpha,
@@ -741,6 +855,13 @@ void dense_conv_window(const float* history, const float* x, const float* weight
     check_launch("dense_conv_window");
 }
 
+void dense_conv_window_commit(float* history, const float* x, const float* weights, float* out, int channels,
+                              int n_tokens, void* stream) {
+    conv_window_commit<<<(channels + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        history, x, weights, out, channels, n_tokens);
+    check_launch("dense_conv_window_commit");
+}
+
 void dense_conv_commit(float* history, const float* x, const int32_t* n_keep, int n_tokens, int channels,
                        void* stream) {
     conv_commit<<<(channels + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(history, x, n_keep, n_tokens,
@@ -752,8 +873,12 @@ void dense_gdn(float* state, const float* conv, const float* alpha, const float*
                const float* ssm_a, float* out, int n_tokens, const int32_t* n_keep, bool write_state, int h_k,
                int h_v, float eps, void* stream) {
     if (h_v % h_k) throw std::invalid_argument("dense_gdn: value heads must be a multiple of key heads");
-    gdn_window<<<dim3(h_v, 4), GDN_S, 0, static_cast<cudaStream_t>(stream)>>>(state, conv, alpha, beta, dt, ssm_a, out,
-                                                                             n_tokens, n_keep, write_state, h_k, h_v, eps);
+    if (dense_sm_count() >= 48)
+        gdn_window_split<<<dim3(h_v, 8), GDN_S, 0, static_cast<cudaStream_t>(stream)>>>(
+            state, conv, alpha, beta, dt, ssm_a, out, n_tokens, n_keep, write_state, h_k, h_v, eps);
+    else
+        gdn_window<<<dim3(h_v, 4), GDN_S, 0, static_cast<cudaStream_t>(stream)>>>(
+            state, conv, alpha, beta, dt, ssm_a, out, n_tokens, n_keep, write_state, h_k, h_v, eps);
     check_launch("dense_gdn");
 }
 
@@ -854,11 +979,50 @@ void dense_swiglu(const float* gate, const float* up, float* out, size_t n, void
     check_launch("dense_swiglu");
 }
 
+namespace {
+std::mutex g_cublas_ws_mu;
+std::unordered_map<void*, void*> g_cublas_ws;
+}
+
 void* dense_cublas_create(void* stream) {
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasCreate failed");
     cublasSetStream(h, static_cast<cudaStream_t>(stream));
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        const size_t ws_bytes = free_b > (1024ull << 20) ? (32ull << 20) : (free_b > (256ull << 20) ? (8ull << 20) : 0);
+        if (ws_bytes > 0) {
+            void* ws = nullptr;
+            if (cudaMalloc(&ws, ws_bytes) == cudaSuccess) {
+                if (cublasSetWorkspace(h, ws, ws_bytes) == CUBLAS_STATUS_SUCCESS) {
+                    std::lock_guard<std::mutex> lk(g_cublas_ws_mu);
+                    g_cublas_ws[h] = ws;
+                } else {
+                    cudaFree(ws);
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
     return h;
+}
+
+void dense_cublas_destroy(void* cublas) {
+    if (!cublas) return;
+    void* ws = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_cublas_ws_mu);
+        auto it = g_cublas_ws.find(cublas);
+        if (it != g_cublas_ws.end()) {
+            ws = it->second;
+            g_cublas_ws.erase(it);
+        }
+    }
+    cublasDestroy(static_cast<cublasHandle_t>(cublas));
+    if (ws) cudaFree(ws);
 }
 
 namespace {

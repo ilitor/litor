@@ -488,7 +488,9 @@ class ClipstralService:
     def _spawn_locked(self, target: dict) -> None:
         self._kill_proc_locked()
         path = Path(target["path"])
-        need_mib = int(path.stat().st_size >> 20) + 384
+        env = quiet_crash_env(dict(os.environ if self.env is None else self.env))
+        stream_on = env.get("LITOR_CLIPSTRAL_STREAM", "1") != "0"
+        need_mib = 256 if stream_on else int(path.stat().st_size >> 20) + 384
         if self.on_before_load is not None:
             try:
                 self._reserved_vram_mib = int(self.on_before_load(need_mib) or 0)
@@ -499,7 +501,6 @@ class ClipstralService:
         self._last_error = ""
         stderr_lines: list[str] = []
         try:
-            env = quiet_crash_env(dict(os.environ if self.env is None else self.env))
             cmd = [self.engine_exe, "-m", str(path), "--serve"]
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             proc = subprocess.Popen(
@@ -607,8 +608,11 @@ class ClipstralService:
             "dim": int(self._info.get("dim", 1024)),
             "logit_scale": round(ls, 6),
             "temperature": round(math.exp(ls), 4),
+            "vision": bool(self._info.get("vision", 1)),
             "temporal": bool(self._info.get("temporal", 1)),
+            "stream": bool(self._info.get("stream", 1)),
             "weights_mib": int(self._info.get("weights_mib", 0)),
+            "host_mib": int(self._info.get("host_mib", 0)),
             "vram_free_mib": int(self._info.get("vram_free_mib", 0)),
             "error": self._last_error,
             "models": models,

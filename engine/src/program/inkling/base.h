@@ -42,7 +42,7 @@ namespace
     using namespace litor;
     using namespace litor::kernels;
 
-    cx int max_window = 1024;
+    cx int max_window = 2048;
     cx int logit_rows = 16;
 
     cx int attn_tokens = 16;
@@ -80,6 +80,29 @@ namespace
     {
         if (e != cudaSuccess)
             throw std::runtime_error(what + ": " + cudaGetErrorString(e));
+    }
+
+    fn ink_device_cc() -> int
+    {
+        static const int cc = []
+        {
+            cudaDeviceProp prop{};
+            return cudaGetDeviceProperties(&prop, 0) == cudaSuccess
+                       ? prop.major * 10 + prop.minor
+                       : 0;
+        }();
+        return cc;
+    }
+
+    fn ink_dense_mmq_on() -> bool
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("LITOR_INK_DMMQ");
+            const int cc = ink_device_cc();
+            return (cc >= 80 || (cc >= 61 && cc < 70)) && v && *v == '1';
+        }();
+        return on;
     }
 
     template <class elem>

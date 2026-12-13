@@ -7,6 +7,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -494,12 +495,26 @@ namespace qwen4
             bg_thread = std::thread([this] { bg_worker(); });
         }
 
+        fn pack_resident_raw(const u32 *rows, int total_rows, u8 *dst) const
+            -> void
+        {
+            for (int i = 0; i < total_rows; ++i)
+            {
+                const u32 r = rows[i];
+                u8 *out = dst + (size_t)i * row_bytes;
+                if ((u64)r >= n_rows)
+                    std::memset(out, 0, row_bytes);
+                else
+                    std::memcpy(out, mapped_base + (u64)r * row_bytes,
+                                row_bytes);
+            }
+        }
+
         fn gather_sync(const u32 *rows, int n_tokens, float *out) -> void
         {
             const size_t total = (size_t)n_tokens * n_heads;
             if (resident)
             {
-                std::lock_guard<std::mutex> lk(cache_mu);
                 for (size_t i = 0; i < total; ++i)
                 {
                     const u32 r = rows[i];
@@ -509,16 +524,8 @@ namespace qwen4
                         std::memset(dst, 0, (size_t)dim * sizeof(float));
                         continue;
                     }
-                    if (const u8 *hit = cache.find(r))
-                    {
-                        ++stat_hits;
-                        ple_dequant_scaled(type, hit, dim, scale, dst);
-                        continue;
-                    }
-                    ++stat_misses;
-                    const u8 *row_ptr = mapped_base + (u64)r * row_bytes;
-                    cache.insert(r, row_ptr);
-                    ple_dequant_scaled(type, row_ptr, dim, scale, dst);
+                    ple_dequant_scaled(type, mapped_base + (u64)r * row_bytes,
+                                       dim, scale, dst);
                 }
                 return;
             }

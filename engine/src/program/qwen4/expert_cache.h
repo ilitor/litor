@@ -88,21 +88,70 @@ namespace qwen4
         return m;
     }
 
+    il fn pack_mat_rows(int ty, const u8 *src, u8 *dst, int n_rows, int n_cols,
+                        size_t n_bytes) -> void
+    {
+        if (ty == 158)
+        {
+            const int nb = n_cols / 256, np = nb / 2;
+            for (int r = 0; r < n_rows; ++r)
+                for (int p = 0; p < np; ++p)
+                {
+                    const u8 *b0 = src + ((size_t)r * nb + 2 * p) * 98;
+                    const u8 *b1 = b0 + 98;
+                    u8 *dp = dst + ((size_t)r * np + p) * 196;
+                    std::memcpy(dp + 0, b0 + 2, 64);
+                    std::memcpy(dp + 64, b1 + 2, 64);
+                    std::memcpy(dp + 128, b0 + 66, 32);
+                    std::memcpy(dp + 160, b1 + 66, 32);
+                    std::memcpy(dp + 192, b0 + 0, 2);
+                    std::memcpy(dp + 194, b1 + 0, 2);
+                }
+        }
+        else if (ty == 161)
+        {
+            const int nb = n_cols / 256, np = nb / 2;
+            for (int r = 0; r < n_rows; ++r)
+                for (int p = 0; p < np; ++p)
+                {
+                    const u8 *b0 = src + ((size_t)r * nb + 2 * p) * 110;
+                    const u8 *b1 = b0 + 110;
+                    u8 *dp = dst + ((size_t)r * np + p) * 220;
+                    std::memcpy(dp + 0, b0 + 2, 64);
+                    std::memcpy(dp + 64, b1 + 2, 64);
+                    std::memcpy(dp + 128, b0 + 74, 32);
+                    std::memcpy(dp + 160, b1 + 74, 32);
+                    std::memcpy(dp + 192, b0 + 66, 8);
+                    std::memcpy(dp + 200, b1 + 66, 8);
+                    std::memcpy(dp + 208, b0 + 106, 4);
+                    std::memcpy(dp + 212, b1 + 106, 4);
+                    std::memcpy(dp + 216, b0 + 0, 2);
+                    std::memcpy(dp + 218, b1 + 0, 2);
+                }
+        }
+        else
+            std::memcpy(dst, src, n_bytes);
+    }
+
     il fn pack_expert_blob(const litor::kernels::NativeExpertLayout &lay,
                            const u8 *raw_gate, const u8 *raw_up,
                            const u8 *raw_down, int e, u8 *dst) -> void
     {
         const size_t g_bytes = lay.up_off;
         const size_t d_bytes = (size_t)lay.n_embd * lay.d_row;
+        const int n_ff = (int)lay.n_ff, n_embd = (int)lay.n_embd;
         if (raw_up)
         {
-            std::memcpy(dst, raw_gate + (size_t)e * g_bytes, g_bytes);
-            std::memcpy(dst + lay.up_off, raw_up + (size_t)e * g_bytes, g_bytes);
+            pack_mat_rows(lay.gu_type, raw_gate + (size_t)e * g_bytes, dst,
+                          n_ff, n_embd, g_bytes);
+            pack_mat_rows(lay.gu_type, raw_up + (size_t)e * g_bytes,
+                          dst + lay.up_off, n_ff, n_embd, g_bytes);
         }
         else
-            std::memcpy(dst, raw_gate + (size_t)e * (2 * g_bytes), 2 * g_bytes);
-        std::memcpy(dst + lay.down_off, raw_down + (size_t)e * d_bytes,
-                    d_bytes);
+            pack_mat_rows(lay.gu_type, raw_gate + (size_t)e * (2 * g_bytes),
+                          dst, 2 * n_ff, n_embd, 2 * g_bytes);
+        pack_mat_rows(lay.d_type, raw_down + (size_t)e * d_bytes,
+                      dst + lay.down_off, n_embd, n_ff, d_bytes);
     }
 
     struct layer_expert_src
@@ -118,6 +167,8 @@ namespace qwen4
         elastic_t vram_map;
         bool vram_elastic = false;
         int vram_cap = 0;
+        bool all_vram = false;
+        bool all_uva = false;
         float priority = 1.0f;
         u64 decay_tick = 0;
         std::vector<i32> vram_slot_of;
@@ -126,6 +177,7 @@ namespace qwen4
         std::vector<u64> last_tick;
         std::vector<u8 *> ram_ptr;
         std::vector<u8> ram_pinned;
+        std::vector<unsigned long long> ram_dev_ptr;
     };
 
     struct host_slab
@@ -139,6 +191,9 @@ namespace qwen4
     {
         static constexpr int stage_slots = 32;
         static constexpr int wave_size = 16;
+        static constexpr int pf_stage_slots = 176;
+        static constexpr int dec_max_tok = 8;
+        static constexpr int max_pf_cpu_ent = 256;
 
         int n_layers = 0;
         int n_expert = 0;
@@ -159,6 +214,16 @@ namespace qwen4
         u8 *vram_stage = nullptr;
         size_t stage_stride = 0;
         u8 *host_stage = nullptr;
+        elastic_t pf_stage_map;
+        u8 *pf_stage = nullptr;
+        bool pf_stage_elastic = false;
+        bool pf_stage_mapped = false;
+        cudaEvent_t pf_copy_done = nullptr;
+        cudaEvent_t pf_comp_done = nullptr;
+        bool pf_comp_armed = false;
+        int pf_prefetched_layer = -1;
+        std::vector<i32> pf_slot_of;
+        std::vector<int> scratch_pf_hits;
 
         cx static int meta_ring = 64;
         u8 *d_meta[meta_ring] = {};
@@ -169,6 +234,8 @@ namespace qwen4
         u32 meta_cursor = 0;
 
         i32 *d_vram_slot_of = nullptr;
+        unsigned long long *d_ram_dev_ptr = nullptr;
+        unsigned long long *d_exp_ptr = nullptr;
         u8 *d_hit_meta = nullptr;
         unsigned long long *d_hit_ptr = nullptr;
         i32 *d_hit_start = nullptr;
@@ -187,12 +254,16 @@ namespace qwen4
         int gpu_miss_mode = -1;
         int gpu_miss_pct = 100;
         int iq_miss_pct = 100;
-        int dec_wave = 5;
+        int dec_wave = 8;
         float cold_min = 0.0f;
         int cold_cap = 0;
         float cold_mass = 0.0f;
         int cold_first_layer = 6;
         int cold_last_pad = 9;
+        int cold_protect = -1;
+        bool uva_decode_en = false;
+        bool vram_decode_en = false;
+        bool pf_cpu_en = true;
 
         void *d_scratch = nullptr;
         size_t scratch_bytes = 0;
@@ -215,6 +286,8 @@ namespace qwen4
         const void *pending_xq = nullptr;
 
         u64 tick = 0;
+        u64 slot_epoch = 0;
+        u64 mtp_slot_epoch = 0;
         u64 stat_vram_hits = 0;
         u64 stat_ram_hits = 0;
         u64 stat_cpu_hits = 0;
@@ -224,6 +297,7 @@ namespace qwen4
         double prof_hits_ms = 0.0;
         double prof_miss_ms = 0.0;
         bool prof_on = false;
+        bool fast_all_vram_en = true;
 
         std::vector<int> scratch_list;
         std::vector<int> scratch_cnt;
@@ -239,6 +313,84 @@ namespace qwen4
         ~expert_cache() { release(); }
         expert_cache(const expert_cache &) = delete;
         expert_cache &operator=(const expert_cache &) = delete;
+
+        il fn update_all_vram(layer_expert_src &l) const -> void
+        {
+            if (l.vram_cap < n_expert || (int)l.vram_slot_of.size() != n_expert)
+            {
+                l.all_vram = false;
+                return;
+            }
+            for (int e = 0; e < n_expert; ++e)
+                if (l.vram_slot_of[e] < 0)
+                {
+                    l.all_vram = false;
+                    return;
+                }
+            l.all_vram = true;
+        }
+
+        il fn update_all_uva(layer_expert_src &l) const -> void
+        {
+            if ((int)l.vram_slot_of.size() != n_expert ||
+                (int)l.ram_dev_ptr.size() != n_expert)
+            {
+                l.all_uva = false;
+                return;
+            }
+            for (int e = 0; e < n_expert; ++e)
+                if (l.vram_slot_of[e] < 0 && l.ram_dev_ptr[e] == 0ull)
+                {
+                    l.all_uva = false;
+                    return;
+                }
+            l.all_uva = true;
+        }
+
+        fn sync_layer_exp_ptrs(int li, cudaStream_t stream) -> void
+        {
+            auto &l = layers[li];
+            update_all_vram(l);
+            update_all_uva(l);
+            if (d_exp_ptr && d_ram_dev_ptr && d_vram_slot_of)
+                litor::kernels::q4_set_exp_ptrs(
+                    d_exp_ptr + (size_t)li * n_expert,
+                    d_vram_slot_of + (size_t)li * n_expert,
+                    d_ram_dev_ptr + (size_t)li * n_expert,
+                    (u64)(uintptr_t)l.vram_arena, (u64)l.lay.bytes, n_expert,
+                    stream);
+        }
+
+        il fn fast_all_vram(int li) const -> bool
+        {
+            return fast_all_vram_en && !prof_on && layers[li].all_vram;
+        }
+
+        il fn fast_decode_uva(int li, int n_tokens) const -> bool
+        {
+            return uva_decode_en && !prof_on && n_tokens <= 8 &&
+                   !layers[li].all_vram && layers[li].all_uva;
+        }
+
+        il fn fast_vram_decode(int li, int n_tokens) const -> bool
+        {
+            return vram_decode_en && !prof_on && n_tokens <= 8 &&
+                   !layers[li].all_vram &&
+                   layers[li].vram_cap >= std::max(32, n_used * 4);
+        }
+
+        il fn fast_gpu_only(int li, int n_tokens) const -> bool
+        {
+            return fast_all_vram(li) || fast_decode_uva(li, n_tokens) ||
+                   fast_vram_decode(li, n_tokens);
+        }
+
+        il fn vram_mask_for(int li, int n_tokens) const -> const i32 *
+        {
+            return fast_vram_decode(li, n_tokens)
+                       ? (d_vram_slot_of + (size_t)li * n_expert)
+                       : nullptr;
+        }
 
         static fn cu_ok(cudaError_t e, const char *what) -> void
         {
@@ -281,6 +433,19 @@ namespace qwen4
             if (host_stage)
                 cudaFreeHost(host_stage);
             host_stage = nullptr;
+            if (pf_copy_done)
+                cudaEventDestroy(pf_copy_done);
+            if (pf_comp_done)
+                cudaEventDestroy(pf_comp_done);
+            pf_copy_done = nullptr;
+            pf_comp_done = nullptr;
+            pf_comp_armed = false;
+            pf_prefetched_layer = -1;
+            if (pf_stage_elastic)
+                pf_stage_map.release();
+            pf_stage = nullptr;
+            pf_stage_elastic = false;
+            pf_stage_mapped = false;
             for (int b = 0; b < 2; ++b)
             {
                 if (copy_done[b])
@@ -311,9 +476,15 @@ namespace qwen4
             pending_xq = nullptr;
             if (d_vram_slot_of)
                 cudaFree(d_vram_slot_of);
+            if (d_ram_dev_ptr)
+                cudaFree(d_ram_dev_ptr);
+            if (d_exp_ptr)
+                cudaFree(d_exp_ptr);
             if (d_hit_meta)
                 cudaFree(d_hit_meta);
             d_vram_slot_of = nullptr;
+            d_ram_dev_ptr = nullptr;
+            d_exp_ptr = nullptr;
             d_hit_meta = nullptr;
             d_hit_ptr = nullptr;
             d_hit_start = nullptr;
@@ -374,12 +545,16 @@ namespace qwen4
         }
 
         static fn required_scratch_bytes(int max_tok, int num_expert,
-                                         int num_used, int ff) -> size_t
+                                         int num_used, int ff,
+                                         bool all_i8 = false) -> size_t
         {
             const size_t cap_groups = (size_t)num_expert;
             const size_t cap_entries = (size_t)std::max(8, max_tok) * num_used;
+            const size_t grp_entries =
+                all_i8 ? ((size_t)std::min(15, std::max(8, max_tok)) * num_used)
+                       : cap_entries;
             return std::max(
-                litor::kernels::native_expert_scratch_bytes((i64)cap_entries,
+                litor::kernels::native_expert_scratch_bytes((i64)grp_entries,
                                                             (i64)ff),
                 litor::kernels::native_expert_i8_scratch_bytes(
                     (i64)cap_entries, (i64)cap_groups, (i64)ff));
@@ -421,7 +596,7 @@ namespace qwen4
             gpu_miss_mode = -1;
             gpu_miss_pct = 100;
             iq_miss_pct = 100;
-            dec_wave = 5;
+            dec_wave = 8;
             bool gpu_pct_set = false;
             bool iq_pct_set = false;
             if (const char *v = std::getenv("LITOR_Q4_GPU_MISS"))
@@ -438,9 +613,11 @@ namespace qwen4
             }
             if (const char *v = std::getenv("LITOR_Q4_DEC_WAVE"))
                 dec_wave = std::clamp(std::atoi(v), 1, wave_size);
-            cold_min = 0.0f;
-            cold_cap = 0;
-            cold_mass = 0.0f;
+            const char *q4_t_env = std::getenv("LITOR_Q4_TURBO");
+            const bool q4_turbo = q4_t_env && *q4_t_env == '1';
+            cold_min = q4_turbo ? 0.085f : 0.0f;
+            cold_cap = q4_turbo ? 1 : 0;
+            cold_mass = q4_turbo ? 0.22f : 0.0f;
             cold_first_layer = 6;
             cold_last_pad = 9;
             if (const char *v = std::getenv("LITOR_Q4_COLD_MIN"))
@@ -453,13 +630,28 @@ namespace qwen4
                 cold_first_layer = std::max(0, std::atoi(v));
             if (const char *v = std::getenv("LITOR_Q4_COLD_LAST"))
                 cold_last_pad = std::max(0, std::atoi(v));
+            cold_protect = q4_turbo ? 2 : -1;
+            if (const char *v = std::getenv("LITOR_Q4_COLD_PROTECT"))
+                cold_protect = std::max(0, std::atoi(v));
+            uva_decode_en = false;
+            if (const char *v = std::getenv("LITOR_Q4_UVA_DECODE"))
+                uva_decode_en = (*v == '1');
+            vram_decode_en = false;
+            if (const char *v = std::getenv("LITOR_Q4_VRAM_DECODE"))
+                vram_decode_en = (*v == '1');
+            pf_cpu_en = true;
+            if (const char *v = std::getenv("LITOR_Q4_PF_CPU"))
+                pf_cpu_en = (*v != '0');
 
             stage_stride = 0;
             double total_prio_bytes = 0.0;
+            bool all_i8 = true;
             for (int li = 0; li < n_layers; ++li)
             {
                 auto &l = layers[li];
                 l.i8_ok = litor::kernels::native_expert_i8_supported(l.lay);
+                if (!l.i8_ok)
+                    all_i8 = false;
                 l.cpu_ok = litor::kernels::q4_cpu_type_ok(l.lay.gu_type) &&
                            litor::kernels::q4_cpu_type_ok(l.lay.d_type);
                 l.vram_slot_of.assign(n_expert, -1);
@@ -467,6 +659,8 @@ namespace qwen4
                 l.last_tick.assign(n_expert, 0);
                 l.ram_ptr.assign(n_expert, nullptr);
                 l.ram_pinned.assign(n_expert, 0);
+                l.ram_dev_ptr.assign(n_expert, 0ull);
+                l.all_uva = false;
                 l.vram_arena = nullptr;
                 l.vram_elastic = false;
                 stage_stride = std::max(stage_stride, l.lay.bytes);
@@ -483,11 +677,8 @@ namespace qwen4
 
             const size_t cap_groups = (size_t)n_expert;
             const size_t cap_entries = (size_t)max_tokens * n_used;
-            scratch_bytes = std::max(
-                litor::kernels::native_expert_scratch_bytes(
-                    (i64)cap_entries, (i64)n_ff),
-                litor::kernels::native_expert_i8_scratch_bytes(
-                    (i64)cap_entries, (i64)cap_groups, (i64)n_ff));
+            scratch_bytes = required_scratch_bytes(max_tokens, n_expert, n_used,
+                                                   n_ff, all_i8);
 
             const size_t stage_vram = (size_t)stage_slots * stage_stride;
             const size_t xq_bytes =
@@ -545,6 +736,16 @@ namespace qwen4
             cu_ok(cudaEventCreateWithFlags(&route_d2h_done,
                                            cudaEventDisableTiming),
                   "q4 d2h event");
+            cu_ok(cudaEventCreateWithFlags(&pf_copy_done,
+                                           cudaEventDisableTiming),
+                  "q4 pf copy ev");
+            cu_ok(cudaEventCreateWithFlags(&pf_comp_done,
+                                           cudaEventDisableTiming),
+                  "q4 pf comp ev");
+            pf_comp_armed = false;
+            pf_prefetched_layer = -1;
+            pf_slot_of.assign(n_expert, -1);
+            scratch_pf_hits.reserve(n_expert);
             meta_slot_bytes =
                 (cap_groups * sizeof(unsigned long long) +
                  (cap_groups + 1) * sizeof(i32) + sizeof(i32) +
@@ -553,6 +754,24 @@ namespace qwen4
             cu_ok(cudaMalloc(&d_vram_slot_of,
                              (size_t)n_layers * n_expert * sizeof(i32)),
                   "q4 d_vram_slot_of");
+            cu_ok(cudaMalloc(&d_ram_dev_ptr,
+                             (size_t)n_layers * n_expert *
+                                 sizeof(unsigned long long)),
+                  "q4 d_ram_dev_ptr");
+            cu_ok(cudaMalloc(&d_exp_ptr,
+                             (size_t)n_layers * n_expert *
+                                 sizeof(unsigned long long)),
+                  "q4 d_exp_ptr");
+            cu_ok(cudaMemsetAsync(d_ram_dev_ptr, 0,
+                                  (size_t)n_layers * n_expert *
+                                      sizeof(unsigned long long),
+                                  compute_stream),
+                  "q4 z ram_dev_ptr");
+            cu_ok(cudaMemsetAsync(d_exp_ptr, 0,
+                                  (size_t)n_layers * n_expert *
+                                      sizeof(unsigned long long),
+                                  compute_stream),
+                  "q4 z exp_ptr");
             cu_ok(cudaMalloc(&d_hit_meta, meta_slot_bytes), "q4 d_hit_meta");
             {
                 const size_t off_ptr = 0;
@@ -588,10 +807,13 @@ namespace qwen4
                                 cudaHostAllocDefault),
                   "q4 h_weights");
             const size_t max_cpu_ent =
-                (size_t)cpu_expert_pool::max_tok * (size_t)n_used;
+                std::max<size_t>((size_t)cpu_expert_pool::max_tok *
+                                     (size_t)n_used,
+                                 (size_t)max_pf_cpu_ent);
             cu_ok(cudaHostAlloc(&h_x_in,
-                                (size_t)cpu_expert_pool::max_tok * n_embd *
-                                    sizeof(float),
+                                (size_t)std::max(max_tokens,
+                                                 cpu_expert_pool::max_tok) *
+                                    n_embd * sizeof(float),
                                 cudaHostAllocDefault),
                   "q4 h_x_in");
             for (int b = 0; b < 2; ++b)
@@ -615,31 +837,65 @@ namespace qwen4
             vram_bytes = stage_vram + own_sc_b + own_xq_b;
             vram_slots_total = 0;
 
+            size_t full_active_bytes = 0;
+            size_t pinned_bytes = 0;
+            double unpinned_prio_bytes = 0.0;
+            for (int li = 0; li < n_layers; ++li)
+            {
+                const float pr = layers[li].priority;
+                const size_t fb = (size_t)n_expert * layers[li].lay.bytes;
+                if (pr > 0.0f)
+                    full_active_bytes += fb;
+                if (pr >= 2.0f)
+                    pinned_bytes += fb;
+                else if (pr > 0.0f)
+                    unpinned_prio_bytes += (double)pr * (double)fb;
+            }
+            const bool fit_all_active =
+                full_active_bytes > 0 && avail_vram >= full_active_bytes;
+            const bool pin_ok = !fit_all_active && pinned_bytes > 0 &&
+                                avail_vram > pinned_bytes * 2;
+            const size_t rem_vram =
+                pin_ok ? (avail_vram - pinned_bytes) : avail_vram;
+            const double eff_prio_bytes =
+                pin_ok ? unpinned_prio_bytes : total_prio_bytes;
+
             const bool use_vmm = elastic_t::supported();
+            if (use_vmm && max_tokens >= 512 && !fit_all_active)
+            {
+                pf_stage_map.reserve((size_t)pf_stage_slots * stage_stride,
+                                     2u << 20);
+                pf_stage_elastic = (pf_stage_map.base != nullptr);
+            }
             for (int li = 0; li < n_layers; ++li)
             {
                 auto &l = layers[li];
                 const float pr = li < (int)layer_priority.size()
                                      ? layer_priority[li]
                                      : 1.0f;
+                const size_t full_b = (size_t)n_expert * l.lay.bytes;
                 const double share =
-                    (pr > 0.0f && total_prio_bytes > 0.0)
-                        ? ((double)pr *
-                           (double)((size_t)n_expert * l.lay.bytes)) /
-                              total_prio_bytes
+                    (pr > 0.0f && eff_prio_bytes > 0.0)
+                        ? ((double)pr * (double)full_b) / eff_prio_bytes
                         : 0.0;
-                size_t layer_budget = (size_t)((double)avail_vram * share);
+                size_t layer_budget =
+                    fit_all_active
+                        ? (pr > 0.0f ? full_b : 0)
+                        : ((pin_ok && pr >= 2.0f)
+                               ? full_b
+                               : (size_t)((double)rem_vram * share));
                 const int max_cap =
-                    (pr > 0.0f && pr < 0.75f) ? std::min(n_expert, 80) : n_expert;
+                    (!fit_all_active && pr > 0.0f && pr < 0.75f)
+                        ? std::min(n_expert, 80)
+                        : n_expert;
                 int cap = pr > 0.0f
                               ? (int)std::min<size_t>((size_t)max_cap,
                                                       layer_budget / l.lay.bytes)
                               : 0;
                 if (pr > 0.0f && use_vmm)
                 {
-                    const size_t chunk_b = 4u << 20;
-                    const size_t max_b = (size_t)max_cap * l.lay.bytes;
-                    l.vram_map.reserve(max_b, chunk_b);
+                    const size_t chunk_b = 2u << 20;
+                    l.vram_map.reserve(full_b, chunk_b);
                     if (cap > 0)
                     {
                         const size_t need_b = (size_t)cap * l.lay.bytes;
@@ -680,38 +936,6 @@ namespace qwen4
                 vram_slots_total += (size_t)cap;
             }
 
-            int stg_idx = 0;
-            for (int li = 0; li < n_layers; ++li)
-            {
-                auto &l = layers[li];
-                for (int e = 0; e < l.vram_cap; ++e)
-                {
-                    const int slot_s = stg_idx & 1;
-                    if (stg_idx >= 2)
-                        cu_ok(cudaEventSynchronize(copy_done[slot_s]),
-                              "q4 preload sync");
-                    u8 *hb = host_stage + (size_t)slot_s * stage_stride;
-                    pack_expert_blob(l.lay, l.raw_gate, l.raw_up, l.raw_down, e,
-                                     hb);
-                    cu_ok(cudaMemcpyAsync(
-                              l.vram_arena + (size_t)e * l.lay.bytes, hb,
-                              l.lay.bytes, cudaMemcpyHostToDevice,
-                              compute_stream),
-                          "q4 preload vram expert");
-                    cu_ok(cudaEventRecord(copy_done[slot_s], compute_stream),
-                          "q4 preload rec");
-                    ++stg_idx;
-                    l.vram_slot_of[e] = e;
-                    l.vram_held[e] = e;
-                }
-                cu_ok(cudaMemcpyAsync(d_vram_slot_of + (size_t)li * n_expert,
-                                      l.vram_slot_of.data(),
-                                      (size_t)n_expert * sizeof(i32),
-                                      cudaMemcpyHostToDevice, compute_stream),
-                      "q4 init slot_of");
-            }
-            cu_ok(cudaStreamSynchronize(compute_stream), "q4 preload finish");
-
             const host_mem_info hm = query_host_mem();
             const bool low_ram =
                 hm.total_phys > 0 && hm.total_phys <= (24ull << 30);
@@ -741,6 +965,70 @@ namespace qwen4
             if (ram_budget_cap > 0)
                 ram_budget = std::min<u64>(ram_budget, (u64)ram_budget_cap);
 
+            {
+                const char *p2_env = std::getenv("LITOR_Q4_P2_PACK");
+                const bool allow_p2 = !(p2_env && *p2_env == '0');
+                if (allow_p2 && (n_embd % 512 == 0) && (n_ff % 512 == 0) &&
+                    !low_ram &&
+                    ram_budget >= full_active_bytes + (256ull << 20))
+                {
+                    for (int li = 0; li < n_layers; ++li)
+                    {
+                        auto &l = layers[li];
+                        if (l.lay.gu_type == 18)
+                            l.lay.gu_type = 158;
+                        else if (l.lay.gu_type == 21)
+                            l.lay.gu_type = 161;
+                        if (l.lay.d_type == 18)
+                            l.lay.d_type = 158;
+                        else if (l.lay.d_type == 21)
+                            l.lay.d_type = 161;
+                        l.i8_ok =
+                            litor::kernels::native_expert_i8_supported(l.lay);
+                        l.cpu_ok =
+                            litor::kernels::q4_cpu_type_ok(l.lay.gu_type) &&
+                            litor::kernels::q4_cpu_type_ok(l.lay.d_type);
+                    }
+                }
+            }
+
+            int stg_idx = 0;
+            for (int li = 0; li < n_layers; ++li)
+            {
+                auto &l = layers[li];
+                for (int e = 0; e < l.vram_cap; ++e)
+                {
+                    const int slot_s = stg_idx & 1;
+                    if (stg_idx >= 2)
+                        cu_ok(cudaEventSynchronize(copy_done[slot_s]),
+                              "q4 preload sync");
+                    u8 *hb = host_stage + (size_t)slot_s * stage_stride;
+                    pack_expert_blob(l.lay, l.raw_gate, l.raw_up, l.raw_down, e,
+                                     hb);
+                    cu_ok(cudaMemcpyAsync(
+                              l.vram_arena + (size_t)e * l.lay.bytes, hb,
+                              l.lay.bytes, cudaMemcpyHostToDevice,
+                              compute_stream),
+                          "q4 preload vram expert");
+                    cu_ok(cudaEventRecord(copy_done[slot_s], compute_stream),
+                          "q4 preload rec");
+                    ++stg_idx;
+                    l.vram_slot_of[e] = e;
+                    l.vram_held[e] = e;
+                }
+                cu_ok(cudaMemcpyAsync(d_vram_slot_of + (size_t)li * n_expert,
+                                      l.vram_slot_of.data(),
+                                      (size_t)n_expert * sizeof(i32),
+                                      cudaMemcpyHostToDevice, compute_stream),
+                      "q4 init slot_of");
+                update_all_vram(l);
+            }
+            if (const char *nf = std::getenv("LITOR_Q4_NO_FAST_ALLVRAM"))
+                fast_all_vram_en = (*nf != '1');
+            ++slot_epoch;
+            ++mtp_slot_epoch;
+            cu_ok(cudaStreamSynchronize(compute_stream), "q4 preload finish");
+
             u64 pinned_budget = ram_budget;
             if (hm.wddm_budget != ~u64{0})
             {
@@ -759,6 +1047,7 @@ namespace qwen4
 
             const size_t chunk_bytes = low_ram ? (128u << 20) : (256u << 20);
             u8 *cur_slab = nullptr;
+            u8 *cur_dev_slab = nullptr;
             size_t cur_off = 0, cur_cap = 0;
             bool cur_is_pinned = false;
             ram_bytes = 0;
@@ -766,13 +1055,22 @@ namespace qwen4
             ram_experts_total = 0;
             mmap_experts_total = 0;
 
-            auto alloc_ram_slot = [&](size_t need, bool &out_pinned) -> u8 *
+            const char *au_env = std::getenv("LITOR_Q4_AUTO_UVA");
+            const bool want_uva_map =
+                uva_decode_en || (au_env != nullptr && *au_env == '1');
+            auto alloc_ram_slot = [&](size_t need, bool &out_pinned,
+                                      unsigned long long &out_dev) -> u8 *
             {
+                out_dev = 0ull;
                 if (cur_slab && cur_off + need <= cur_cap)
                 {
-                    u8 *p = cur_slab + cur_off;
+                    const size_t at = cur_off;
+                    u8 *p = cur_slab + at;
                     cur_off += need;
                     out_pinned = cur_is_pinned;
+                    if (cur_dev_slab)
+                        out_dev =
+                            (unsigned long long)(uintptr_t)(cur_dev_slab + at);
                     return p;
                 }
                 if (ram_bytes + need > ram_budget)
@@ -782,15 +1080,38 @@ namespace qwen4
                 if (ask < need)
                     return nullptr;
                 void *mem = nullptr;
+                void *dev_mem = nullptr;
                 bool is_pin = false;
-                if (pinned_ram_bytes + ask <= pinned_budget &&
-                    cudaHostAlloc(&mem, ask, cudaHostAllocDefault) ==
-                        cudaSuccess)
+                if (pinned_ram_bytes + ask <= pinned_budget)
                 {
-                    is_pin = true;
-                    pinned_ram_bytes += ask;
+                    const unsigned int hflags =
+                        want_uva_map ? cudaHostAllocMapped
+                                     : cudaHostAllocDefault;
+                    if (cudaHostAlloc(&mem, ask, hflags) == cudaSuccess)
+                        is_pin = true;
+                    else
+                    {
+                        cudaGetLastError();
+                        if (want_uva_map &&
+                            cudaHostAlloc(&mem, ask, cudaHostAllocDefault) ==
+                                cudaSuccess)
+                            is_pin = true;
+                        else
+                            cudaGetLastError();
+                    }
+                    if (is_pin)
+                    {
+                        pinned_ram_bytes += ask;
+                        if (want_uva_map &&
+                            cudaHostGetDevicePointer(&dev_mem, mem, 0) !=
+                                cudaSuccess)
+                        {
+                            cudaGetLastError();
+                            dev_mem = nullptr;
+                        }
+                    }
                 }
-                else
+                if (!is_pin)
                 {
                     cudaGetLastError();
 #ifdef _WIN32
@@ -804,10 +1125,13 @@ namespace qwen4
                         return nullptr;
                 }
                 cur_slab = static_cast<u8 *>(mem);
+                cur_dev_slab = static_cast<u8 *>(dev_mem);
                 cur_cap = ask;
                 cur_off = need;
                 cur_is_pinned = is_pin;
                 out_pinned = is_pin;
+                if (cur_dev_slab)
+                    out_dev = (unsigned long long)(uintptr_t)cur_dev_slab;
                 ram_slabs.push_back({cur_slab, ask, is_pin});
                 ram_bytes += ask;
                 return cur_slab;
@@ -824,13 +1148,15 @@ namespace qwen4
                 for (int e = l.vram_cap; e < n_expert; ++e)
                 {
                     bool is_pin = false;
-                    u8 *dst = alloc_ram_slot(l.lay.bytes, is_pin);
+                    unsigned long long dptr = 0ull;
+                    u8 *dst = alloc_ram_slot(l.lay.bytes, is_pin, dptr);
                     if (dst)
                     {
                         pack_expert_blob(l.lay, l.raw_gate, l.raw_up,
                                          l.raw_down, e, dst);
                         l.ram_ptr[e] = dst;
                         l.ram_pinned[e] = is_pin ? 1 : 0;
+                        l.ram_dev_ptr[e] = dptr;
                         ++ram_experts_total;
                     }
                     else
@@ -857,7 +1183,8 @@ namespace qwen4
                             continue;
                         any_rem = true;
                         bool is_pin = false;
-                        u8 *dst = alloc_ram_slot(l.lay.bytes, is_pin);
+                        unsigned long long dptr = 0ull;
+                        u8 *dst = alloc_ram_slot(l.lay.bytes, is_pin, dptr);
                         if (!dst)
                         {
                             out_of_ram = true;
@@ -867,9 +1194,23 @@ namespace qwen4
                                          l.raw_down, e, dst);
                         l.ram_ptr[e] = dst;
                         l.ram_pinned[e] = is_pin ? 1 : 0;
+                        l.ram_dev_ptr[e] = dptr;
                     }
                 }
             }
+            for (int li = 0; li < n_layers; ++li)
+            {
+                cu_ok(cudaMemcpyAsync(
+                          d_ram_dev_ptr + (size_t)li * n_expert,
+                          layers[li].ram_dev_ptr.data(),
+                          (size_t)n_expert * sizeof(unsigned long long),
+                          cudaMemcpyHostToDevice, compute_stream),
+                      "q4 init ram_dev_ptr");
+                sync_layer_exp_ptrs(li, compute_stream);
+            }
+            ++slot_epoch;
+            ++mtp_slot_epoch;
+            cu_ok(cudaStreamSynchronize(compute_stream), "q4 init uva sync");
             if (mmap_experts_total > 0)
             {
                 if (!gpu_pct_set)
@@ -877,13 +1218,28 @@ namespace qwen4
                 if (!iq_pct_set)
                     iq_miss_pct = 80;
             }
+            else if (cpu.enabled && pinned_ram_bytes < ram_bytes)
+            {
+                if (!gpu_pct_set)
+                    gpu_miss_pct = 85;
+                if (!iq_pct_set)
+                    iq_miss_pct = 85;
+            }
+            else if (cpu.enabled && ram_experts_total > 0)
+            {
+                if (!gpu_pct_set)
+                    gpu_miss_pct = 75;
+                if (!iq_pct_set)
+                    iq_miss_pct = 75;
+            }
             const char *ciq = std::getenv("LITOR_Q4_CPU_IQ");
             if (ciq && ciq[0] == '0')
             {
                 auto slow_iq = [](int t) -> bool
                 {
-                    return t == 16 || t == 17 || t == 18 || t == 19 ||
-                           t == 20 || t == 21 || t == 22 || t == 23 || t == 29;
+                    return t == 16 || t == 17 || t == 18 || t == 158 ||
+                           t == 19 || t == 20 || t == 21 || t == 161 ||
+                           t == 22 || t == 23 || t == 29;
                 };
                 for (int li = 0; li < n_layers; ++li)
                     if (slow_iq(layers[li].lay.gu_type) ||
@@ -892,12 +1248,119 @@ namespace qwen4
             }
         }
 
+        fn rebalance_hot_vram(cudaStream_t stream) -> void
+        {
+            bool any_changed = false;
+            int stg_idx = 0;
+            std::vector<int> order(n_expert);
+            std::vector<u8> want(n_expert);
+            std::vector<int> victims;
+            for (int li = 0; li < n_layers; ++li)
+            {
+                auto &l = layers[li];
+                if (l.vram_cap <= 0 || l.vram_cap >= n_expert || !l.vram_arena)
+                    continue;
+                bool has_heat = false;
+                for (int e = 0; e < n_expert; ++e)
+                {
+                    order[e] = e;
+                    if (l.heat[e] > 0.0f)
+                        has_heat = true;
+                }
+                if (!has_heat)
+                    continue;
+                std::partial_sort(order.begin(), order.begin() + l.vram_cap,
+                                  order.end(), [&](int a, int b)
+                                  {
+                                      if (l.heat[a] != l.heat[b])
+                                          return l.heat[a] > l.heat[b];
+                                      return a < b;
+                                  });
+                std::fill(want.begin(), want.end(), 0);
+                for (int k = 0; k < l.vram_cap; ++k)
+                    want[order[k]] = 1;
+                victims.clear();
+                for (int s = 0; s < l.vram_cap; ++s)
+                {
+                    const int he = l.vram_held[s];
+                    if (he < 0 || !want[he])
+                        victims.push_back(s);
+                }
+                if (victims.empty())
+                    continue;
+                size_t vi = 0;
+                bool layer_changed = false;
+                for (int k = 0; k < l.vram_cap && vi < victims.size(); ++k)
+                {
+                    const int e = order[k];
+                    if (l.vram_slot_of[e] >= 0)
+                        continue;
+                    const int dst_s = victims[vi++];
+                    const int old_e = l.vram_held[dst_s];
+                    if (old_e >= 0)
+                        l.vram_slot_of[old_e] = -1;
+                    if (l.ram_ptr[e] && l.ram_pinned[e])
+                    {
+                        cu_ok(cudaMemcpyAsync(
+                                  l.vram_arena + (size_t)dst_s * l.lay.bytes,
+                                  l.ram_ptr[e], l.lay.bytes,
+                                  cudaMemcpyHostToDevice, stream),
+                              "q4 rebal pinned");
+                    }
+                    else
+                    {
+                        const int slot_s = stg_idx & 1;
+                        if (stg_idx >= 2)
+                            cu_ok(cudaEventSynchronize(copy_done[slot_s]),
+                                  "q4 rebal sync");
+                        u8 *hb = host_stage + (size_t)slot_s * stage_stride;
+                        if (l.ram_ptr[e])
+                            std::memcpy(hb, l.ram_ptr[e], l.lay.bytes);
+                        else
+                            pack_expert_blob(l.lay, l.raw_gate, l.raw_up,
+                                             l.raw_down, e, hb);
+                        cu_ok(cudaMemcpyAsync(
+                                  l.vram_arena + (size_t)dst_s * l.lay.bytes,
+                                  hb, l.lay.bytes, cudaMemcpyHostToDevice,
+                                  stream),
+                              "q4 rebal stage");
+                        cu_ok(cudaEventRecord(copy_done[slot_s], stream),
+                              "q4 rebal rec");
+                        ++stg_idx;
+                    }
+                    l.vram_held[dst_s] = e;
+                    l.vram_slot_of[e] = dst_s;
+                    ++stat_promotions;
+                    layer_changed = true;
+                }
+                if (layer_changed)
+                {
+                    cu_ok(cudaMemcpyAsync(
+                              d_vram_slot_of + (size_t)li * n_expert,
+                              l.vram_slot_of.data(),
+                              (size_t)n_expert * sizeof(i32),
+                              cudaMemcpyHostToDevice, stream),
+                          "q4 rebal slot_of");
+                    sync_layer_exp_ptrs(li, stream);
+                    any_changed = true;
+                }
+            }
+            if (any_changed)
+            {
+                ++slot_epoch;
+                cu_ok(cudaStreamSynchronize(stream), "q4 rebal finish");
+            }
+        }
+
         fn cap_prefill_heat(float cap = 1.5f) -> void
         {
             for (auto &l : layers)
+            {
+                l.decay_tick = 0u;
                 for (float &h : l.heat)
                     if (h > cap)
                         h = cap;
+            }
         }
 
         fn grow_vram(size_t reserve_bytes, cudaStream_t stream) -> size_t
@@ -918,14 +1381,23 @@ namespace qwen4
             while (progressed)
             {
                 progressed = false;
+                bool trunk_full = true;
+                for (int li = 0; li < n_layers; ++li)
+                    if (layers[li].vram_elastic && layers[li].priority >= 0.75f &&
+                        layers[li].vram_cap < n_expert)
+                    {
+                        trunk_full = false;
+                        break;
+                    }
                 for (int li = 0; li < n_layers; ++li)
                 {
                     auto &l = layers[li];
                     if (!l.vram_elastic || l.priority <= 0.0f)
                         continue;
-                    const int max_cap = l.priority < 0.75f
-                                            ? std::min(n_expert, 80)
-                                            : n_expert;
+                    const int max_cap =
+                        (!trunk_full && l.priority < 0.75f)
+                            ? std::min(n_expert, 80)
+                            : n_expert;
                     if (l.vram_cap >= max_cap)
                         continue;
                     if ((steps & 3) == 0)
@@ -1022,10 +1494,103 @@ namespace qwen4
                                       (size_t)n_expert * sizeof(i32),
                                       cudaMemcpyHostToDevice, stream),
                       "q4 grow slot_of");
+                sync_layer_exp_ptrs(li, stream);
             }
             if (added > 0)
+            {
+                ++slot_epoch;
+                for (int li = 0; li < n_layers; ++li)
+                    if (dirty[li] && layers[li].priority >= 2.0f)
+                        ++mtp_slot_epoch;
                 cu_ok(cudaStreamSynchronize(stream), "q4 grow done sync");
+            }
             return added;
+        }
+
+        fn pf_stage_want_bytes() const -> size_t
+        {
+            const char *e = std::getenv("LITOR_Q4_PF_STAGE");
+            if (!e || *e != '1')
+                return 0;
+            return (pf_stage_elastic && mmap_experts_total == 0 &&
+                    pinned_ram_bytes > 0)
+                       ? ((size_t)pf_stage_slots * stage_stride)
+                       : 0;
+        }
+
+        fn pf_stage_short_of() const -> size_t
+        {
+            const size_t w = pf_stage_want_bytes();
+            return w > 0 ? pf_stage_map.short_of(w) : 0;
+        }
+
+        fn ensure_pf_stage(cudaStream_t stream) -> void
+        {
+            const size_t w = pf_stage_want_bytes();
+            if (w == 0 || pf_stage_mapped)
+                return;
+            const size_t b0 = pf_stage_map.mapped;
+            if (!pf_stage_map.resize(w))
+            {
+                shrink_vram(pf_stage_map.short_of(w) + (64u << 20), stream);
+                if (!pf_stage_map.resize(w))
+                    return;
+            }
+            vram_bytes += pf_stage_map.mapped - b0;
+            pf_stage = pf_stage_map.base;
+            pf_stage_mapped = true;
+            pf_prefetched_layer = -1;
+        }
+
+        fn release_pf_stage() -> void
+        {
+            if (!pf_stage_elastic || !pf_stage_mapped)
+                return;
+            if (copy_stream)
+                cu_ok(cudaStreamSynchronize(copy_stream), "q4 pf stg rel sync");
+            const size_t b0 = pf_stage_map.mapped;
+            pf_stage_map.resize(0);
+            if (b0 >= pf_stage_map.mapped)
+                vram_bytes -= (b0 - pf_stage_map.mapped);
+            pf_stage = nullptr;
+            pf_stage_mapped = false;
+            pf_prefetched_layer = -1;
+            pf_comp_armed = false;
+        }
+
+        fn prefetch_prefill_layer(int li) -> void
+        {
+            if (!pf_stage_mapped || !pf_stage || li < 0 || li >= n_layers)
+                return;
+            const auto &l = layers[li];
+            if (l.all_vram || l.priority >= 2.0f)
+                return;
+            if (pf_comp_armed)
+                cu_ok(cudaStreamWaitEvent(copy_stream, pf_comp_done, 0),
+                      "q4 pf wait comp");
+            std::fill(pf_slot_of.begin(), pf_slot_of.end(), -1);
+            int slot = 0;
+            for (int e = 0; e < n_expert && slot < pf_stage_slots; ++e)
+            {
+                if (l.vram_slot_of[e] >= 0)
+                    continue;
+                const u8 *src = l.ram_ptr[e];
+                if (!src || !l.ram_pinned[e])
+                    continue;
+                u8 *dst = pf_stage + (size_t)slot * stage_stride;
+                cu_ok(cudaMemcpyAsync(dst, src, l.lay.bytes,
+                                      cudaMemcpyHostToDevice, copy_stream),
+                      "q4 pf prefetch");
+                pf_slot_of[e] = slot++;
+            }
+            if (slot > 0)
+            {
+                cu_ok(cudaEventRecord(pf_copy_done, copy_stream),
+                      "q4 pf copy rec");
+                pf_prefetched_layer = li;
+            }
+            else
+                pf_prefetched_layer = -1;
         }
 
         fn shrink_vram(size_t need_bytes, cudaStream_t stream) -> size_t
@@ -1118,21 +1683,26 @@ namespace qwen4
                 return 0;
             };
             std::vector<u8> shrunk_layers(n_layers, 0);
-            bool progressed = true;
-            while (freed < need_bytes && progressed)
+            for (int pass = 0; pass < 2 && freed < need_bytes; ++pass)
             {
-                progressed = false;
-                for (int li = n_layers - 1; li >= 0 && freed < need_bytes; --li)
+                bool progressed = true;
+                while (freed < need_bytes && progressed)
                 {
-                    auto &l = layers[li];
-                    if (l.vram_cap <= 0)
-                        continue;
-                    const size_t d = shrink_layer(l);
-                    if (d > 0)
+                    progressed = false;
+                    for (int li = n_layers - 1; li >= 0 && freed < need_bytes;
+                         --li)
                     {
-                        freed += d;
-                        shrunk_layers[li] = 1;
-                        progressed = true;
+                        auto &l = layers[li];
+                        if (l.vram_cap <= 0 ||
+                            (pass == 0 && l.priority >= 2.0f))
+                            continue;
+                        const size_t d = shrink_layer(l);
+                        if (d > 0)
+                        {
+                            freed += d;
+                            shrunk_layers[li] = 1;
+                            progressed = true;
+                        }
                     }
                 }
             }
@@ -1146,10 +1716,17 @@ namespace qwen4
                                       (size_t)n_expert * sizeof(i32),
                                       cudaMemcpyHostToDevice, stream),
                       "q4 shrink slot_of");
+                sync_layer_exp_ptrs(li, stream);
                 synced = true;
             }
             if (synced)
+            {
+                ++slot_epoch;
+                for (int li = 0; li < n_layers; ++li)
+                    if (shrunk_layers[li] && layers[li].priority >= 2.0f)
+                        ++mtp_slot_epoch;
                 cu_ok(cudaStreamSynchronize(stream), "q4 shrink slot sync");
+            }
             return freed;
         }
 
@@ -1208,16 +1785,30 @@ namespace qwen4
             const int n_pairs = n_tokens * n_used;
             auto is_iq = [](int t) -> bool
             {
-                return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 ||
-                       t == 22 || t == 29;
+                return t == 16 || t == 17 || t == 18 || t == 158 || t == 19 ||
+                       t == 21 || t == 161 || t == 22 || t == 29;
             };
             const int pct_l =
                 (is_iq(l.lay.gu_type) || is_iq(l.lay.d_type)) ? iq_miss_pct
                                                                : gpu_miss_pct;
             pending_use_i8 = n_tokens >= 16 && l.i8_ok;
-            pending_use_cpu = n_tokens <= cpu_expert_pool::max_tok &&
-                              cpu.enabled && l.cpu_ok && gpu_miss_mode < 900 &&
-                              (gpu_miss_mode >= 0 || pct_l < 100);
+            pending_hits_launched = false;
+            pending_xq = d_xq;
+            if (fast_gpu_only(li, n_tokens))
+            {
+                pending_use_cpu = false;
+                return;
+            }
+            const bool dec_cpu =
+                n_tokens <= dec_max_tok && cpu.enabled &&
+                l.cpu_ok && gpu_miss_mode < 900 &&
+                (gpu_miss_mode >= 0 || pct_l < 100);
+            const bool pf_cpu =
+                n_tokens > dec_max_tok &&
+                n_tokens <= max_tokens && pf_cpu_en && cpu.enabled &&
+                (mmap_experts_total > 0 || n_tokens < 1024) &&
+                l.cpu_ok && !l.all_vram && l.vram_cap < (n_expert * 7) / 8;
+            pending_use_cpu = dec_cpu || pf_cpu;
             cu_ok(cudaEventRecord(route_ready, stream), "q4 route rec");
             cu_ok(cudaStreamWaitEvent(copy_stream, route_ready, 0),
                   "q4 route wait");
@@ -1234,8 +1825,6 @@ namespace qwen4
                           (size_t)n_tokens * n_embd * sizeof(float),
                           cudaMemcpyDeviceToHost, copy_stream),
                       "q4 d2h x");
-            pending_hits_launched = false;
-            pending_xq = d_xq;
             cu_ok(cudaEventRecord(route_d2h_done, copy_stream),
                   "q4 d2h done rec");
         }
@@ -1248,14 +1837,37 @@ namespace qwen4
                    (cold_min > 0.0f || cold_cap > 0) && cold_mass > 0.0f;
         }
 
-        fn launch_gpu_hits_async(int li, const i32 *d_ids,
-                                 const float *d_weights, int n_tokens,
-                                 const void *ext_xq, float *out,
+        fn launch_gpu_hits_async(int li, const i32 *d_ids, float *d_weights,
+                                 int n_tokens, const void *ext_xq, float *out,
                                  cudaStream_t stream) -> void
         {
             const auto &l = layers[li];
             pending_xq = ext_xq ? ext_xq : d_xq;
-            if (l.vram_cap <= 0 || cold_prune_active(li, n_tokens) || prof_on)
+            if (fast_decode_uva(li, n_tokens))
+            {
+                const i64 cap_ent = (i64)n_tokens * n_used;
+                const i64 cap_grp = std::min<i64>((i64)n_expert, cap_ent);
+                const bool do_cold = cold_prune_active(li, n_tokens);
+                const int c_prot =
+                    cold_protect >= 0
+                        ? cold_protect
+                        : (n_used <= 4 ? 1 : (n_used <= 6 ? 2 : 3));
+                litor::kernels::q4_pack_uva_experts(
+                    d_ids, d_weights, d_vram_slot_of + (size_t)li * n_expert,
+                    d_exp_ptr + (size_t)li * n_expert, n_tokens, n_used,
+                    n_expert, do_cold ? cold_min : 0.0f,
+                    do_cold ? cold_cap : 0, do_cold ? cold_mass : 0.0f, c_prot,
+                    d_hit_ptr, d_hit_start, d_hit_ngrp, d_hit_dst, d_hit_tok,
+                    stream);
+                litor::kernels::native_expert_grouped(
+                    l.lay, d_hit_ptr, d_hit_start, d_hit_ngrp, d_hit_dst,
+                    d_hit_tok, cap_grp, cap_ent, pending_xq, d_scratch, out,
+                    stream, std::min<i64>(cap_grp, 28));
+                pending_hits_launched = true;
+                return;
+            }
+            if (l.vram_cap <= 0 ||
+                (!l.all_vram && cold_prune_active(li, n_tokens)) || prof_on)
                 return;
             const i64 cap_ent = (i64)n_tokens * n_used;
             const i64 cap_grp =
@@ -1265,7 +1877,7 @@ namespace qwen4
                 (u64)(uintptr_t)l.vram_arena, (u64)l.lay.bytes, (int)cap_ent,
                 n_used, n_expert, d_hit_ptr, d_hit_start, d_hit_ngrp,
                 d_hit_dst, d_hit_tok, stream);
-            if (pending_use_i8 && l.i8_ok)
+            if (n_tokens >= 16 && l.i8_ok)
                 litor::kernels::native_expert_i8(
                     l.lay, d_hit_ptr, d_hit_start, d_hit_ngrp, d_hit_dst,
                     d_hit_tok, cap_grp, cap_ent, pending_xq, d_scratch, out,
@@ -1274,7 +1886,8 @@ namespace qwen4
                 litor::kernels::native_expert_grouped(
                     l.lay, d_hit_ptr, d_hit_start, d_hit_ngrp, d_hit_dst,
                     d_hit_tok, cap_grp, cap_ent, pending_xq, d_scratch, out,
-                    stream, cap_grp);
+                    stream,
+                    l.all_vram ? cap_grp : std::min<i64>(cap_grp, 16));
             pending_hits_launched = true;
         }
 
@@ -1298,6 +1911,16 @@ namespace qwen4
             const int n_pairs = n_tokens * n_used;
             const bool use_i8 = pending_use_i8;
             const bool use_cpu = pending_use_cpu;
+            if (fast_gpu_only(li, n_tokens) && pending_hits_launched)
+            {
+                if (l.all_vram)
+                    stat_vram_hits += (u64)n_pairs;
+                else
+                    stat_ram_hits += (u64)n_pairs;
+                pending_hits_launched = false;
+                pending_xq = nullptr;
+                return;
+            }
             cu_ok(cudaEventSynchronize(route_d2h_done), "q4 route sync");
             const auto t_routed = prof_on ? clk::now() : clk::time_point{};
             if (prof_on)
@@ -1329,8 +1952,13 @@ namespace qwen4
                         for (int b = a + 1; b < n_act; ++b)
                             if (wts[order[b]] > wts[order[a]])
                                 std::swap(order[a], order[b]);
+                    const int c_prot =
+                        cold_protect >= 0
+                            ? cold_protect
+                            : (n_used <= 4 ? 1 : (n_used <= 6 ? 2 : 3));
                     const float thresh = cold_min * orig_sum;
-                    const float max_single = 0.12f * orig_sum;
+                    const float max_single =
+                        (n_used <= 6 ? 0.165f : 0.125f) * orig_sum;
                     const float max_drop = cold_mass * orig_sum;
                     float kept_sq = 0.0f, dropped_sum = 0.0f;
                     int cold_kept = 0;
@@ -1347,7 +1975,7 @@ namespace qwen4
                             kept_sq += w * w;
                             continue;
                         }
-                        if (r < 3)
+                        if (r < c_prot)
                         {
                             kept_sq += w * w;
                             ++cold_kept;
@@ -1460,7 +2088,10 @@ namespace qwen4
                         hits.push_back(e);
                     stat_vram_hits += (u64)e_count[e];
                 }
-                else if (use_cpu)
+                else if (use_cpu &&
+                         e_count[e] <=
+                             (n_tokens > dec_max_tok ? 10
+                                                     : cpu_expert_pool::max_tok))
                     cpu_misses.push_back(e);
                 else
                 {
@@ -1471,13 +2102,48 @@ namespace qwen4
                         stat_mmap_hits += (u64)e_count[e];
                 }
             }
-            if (!cpu_misses.empty())
+            if (!cpu_misses.empty() && n_tokens > dec_max_tok)
+            {
+                std::sort(cpu_misses.begin(), cpu_misses.end(),
+                          [&](int a, int b)
+                          {
+                              if (e_count[a] != e_count[b])
+                                  return e_count[a] < e_count[b];
+                              return l.heat[a] < l.heat[b];
+                          });
+                const int pf_job_cap =
+                    std::min<int>((int)cpu_misses.size(),
+                                  std::min(24, cpu_expert_pool::max_jobs));
+                int kept = 0, ent_sum = 0;
+                for (int k = 0; k < pf_job_cap; ++k)
+                {
+                    const int c = e_count[cpu_misses[k]];
+                    if (ent_sum + c > max_pf_cpu_ent)
+                        break;
+                    ent_sum += c;
+                    ++kept;
+                }
+                for (size_t k = (size_t)kept; k < cpu_misses.size(); ++k)
+                {
+                    const int e = cpu_misses[k];
+                    misses.push_back(e);
+                    if (l.ram_ptr[e])
+                        stat_ram_hits += (u64)e_count[e];
+                    else
+                        stat_mmap_hits += (u64)e_count[e];
+                }
+                cpu_misses.resize((size_t)kept);
+                for (int e : cpu_misses)
+                    stat_cpu_hits += (u64)e_count[e];
+            }
+            else if (!cpu_misses.empty())
             {
                 const int m_ram = (int)cpu_misses.size();
                 auto is_iq32 = [](int t) -> bool
                 {
-                    return t == 16 || t == 17 || t == 18 || t == 19 ||
-                           t == 21 || t == 22 || t == 29;
+                    return t == 16 || t == 17 || t == 18 || t == 158 ||
+                           t == 19 || t == 21 || t == 161 || t == 22 ||
+                           t == 29;
                 };
                 const bool is_iq =
                     is_iq32(l.lay.gu_type) || is_iq32(l.lay.d_type);
@@ -1485,19 +2151,27 @@ namespace qwen4
                 int want_gpu = 0;
                 if (gpu_miss_mode >= 0)
                     want_gpu = std::min(m_ram, gpu_miss_mode);
+                else if (pct_use >= 100)
+                    want_gpu = m_ram;
                 else if (pct_use > 0)
                 {
-                    if (m_ram > 6 && pct_use >= 75 && pct_use < 100)
-                    {
-                        const int base_gpu = (6 * pct_use + 50) / 100;
-                        const int tail_pct = is_iq ? 45 : 40;
-                        want_gpu =
-                            base_gpu + ((m_ram - 6) * tail_pct + 50) / 100;
-                    }
+                    int single_cnt = 0;
+                    for (int e : cpu_misses)
+                        if (e_count[e] == 1)
+                            ++single_cnt;
+                    if ((m_ram <= 4 || single_cnt == 0) &&
+                        mmap_experts_total == 0)
+                        want_gpu = m_ram;
                     else
+                    {
                         want_gpu = (m_ram * pct_use + 50) / 100;
-                    if (want_gpu == 0 && m_ram >= 2)
-                        want_gpu = 1;
+                        if (m_ram >= 2 && want_gpu >= m_ram)
+                            want_gpu = m_ram - 1;
+                        if (mmap_experts_total == 0)
+                            want_gpu = std::max(want_gpu, m_ram - single_cnt);
+                        if (want_gpu == 0 && m_ram >= 2)
+                            want_gpu = 1;
+                    }
                 }
                 const int min_gpu =
                     std::max(0, m_ram - cpu_expert_pool::max_jobs);
@@ -1538,6 +2212,111 @@ namespace qwen4
             }
 
             const auto t_hits0 = prof_on ? clk::now() : clk::time_point{};
+            bool trigger_next_pf = false;
+            if (!allow_promote && n_tokens >= 512 && pf_stage_mapped &&
+                pf_stage)
+            {
+                if (pf_prefetched_layer == li && !misses.empty())
+                {
+                    auto &pf_hits = scratch_pf_hits;
+                    pf_hits.clear();
+                    size_t rem_w = 0;
+                    for (size_t k = 0; k < misses.size(); ++k)
+                    {
+                        const int e = misses[k];
+                        if (pf_slot_of[e] >= 0)
+                            pf_hits.push_back(e);
+                        else
+                            misses[rem_w++] = e;
+                    }
+                    misses.resize(rem_w);
+                    if (!pf_hits.empty())
+                    {
+                        cu_ok(cudaStreamWaitEvent(stream, pf_copy_done, 0),
+                              "q4 wait pf copy");
+                        int pf_ent = 0;
+                        for (int e : pf_hits)
+                            pf_ent += e_count[e];
+                        dispatch_packed(
+                            l, (int)pf_hits.size(), pf_ent, use_i8, stream, out,
+                            [&](unsigned long long *hp, i32 *hs, i32 *hng,
+                                i32 *hdst, i32 *htok)
+                            {
+                                int ent = 0;
+                                for (size_t g = 0; g < pf_hits.size(); ++g)
+                                {
+                                    const int e = pf_hits[g];
+                                    hp[g] = (unsigned long long)(uintptr_t)(
+                                        pf_stage +
+                                        (size_t)pf_slot_of[e] * stage_stride);
+                                    hs[g] = ent;
+                                    const int cnt = e_count[e], base = e_off[e];
+                                    std::memcpy(hdst + ent,
+                                                all_dst.data() + base,
+                                                (size_t)cnt * sizeof(i32));
+                                    std::memcpy(htok + ent,
+                                                all_tok.data() + base,
+                                                (size_t)cnt * sizeof(i32));
+                                    ent += cnt;
+                                }
+                                hs[pf_hits.size()] = ent;
+                                *hng = (i32)pf_hits.size();
+                            });
+                        cu_ok(cudaEventRecord(pf_comp_done, stream),
+                              "q4 pf comp rec");
+                        pf_comp_armed = true;
+                    }
+                }
+                pf_prefetched_layer = -1;
+                trigger_next_pf =
+                    (li + 1 < n_layers && layers[li + 1].priority < 2.0f);
+            }
+
+            auto stage_wave = [&](int buf, size_t m0, size_t mn)
+            {
+                if (comp_armed[buf])
+                    cu_ok(cudaStreamWaitEvent(copy_stream, comp_done[buf], 0),
+                          "q4 wait comp");
+                bool synced = false;
+                for (size_t k = 0; k < mn; ++k)
+                {
+                    const int e = misses[m0 + k];
+                    u8 *dst = vram_stage +
+                              (size_t)(buf * wave_size + (int)k) * stage_stride;
+                    const u8 *src = l.ram_ptr[e];
+                    if (!src || !l.ram_pinned[e])
+                    {
+                        if (!synced)
+                        {
+                            cu_ok(cudaEventSynchronize(copy_done[buf]),
+                                  "q4 host stage sync");
+                            synced = true;
+                        }
+                        u8 *tmp =
+                            host_stage +
+                            (size_t)(buf * wave_size + (int)k) * stage_stride;
+                        if (src)
+                            std::memcpy(tmp, src, l.lay.bytes);
+                        else
+                            pack_expert_blob(l.lay, l.raw_gate, l.raw_up,
+                                             l.raw_down, e, tmp);
+                        src = tmp;
+                    }
+                    cu_ok(cudaMemcpyAsync(dst, src, l.lay.bytes,
+                                          cudaMemcpyHostToDevice, copy_stream),
+                          "q4 dma expert");
+                }
+                cu_ok(cudaEventRecord(copy_done[buf], copy_stream),
+                      "q4 copy rec");
+            };
+
+            const size_t eff_wave =
+                n_tokens <= 8 ? (size_t)dec_wave : (size_t)wave_size;
+            const size_t first_wave =
+                std::min<size_t>(eff_wave, misses.size());
+            if (first_wave > 0)
+                stage_wave(0, 0, first_wave);
+
             int cpu_ent = 0;
             const int cbuf = (int)(cpu_cursor & 1u);
             if (!cpu_misses.empty())
@@ -1587,51 +2366,6 @@ namespace qwen4
                           l.lay.d_row, h_x_in, n_tokens, nj, h_cpu_out[cbuf]);
             }
 
-            auto stage_wave = [&](int buf, size_t m0, size_t mn)
-            {
-                if (comp_armed[buf])
-                    cu_ok(cudaStreamWaitEvent(copy_stream, comp_done[buf], 0),
-                          "q4 wait comp");
-                bool synced = false;
-                for (size_t k = 0; k < mn; ++k)
-                {
-                    const int e = misses[m0 + k];
-                    u8 *dst = vram_stage +
-                              (size_t)(buf * wave_size + (int)k) * stage_stride;
-                    const u8 *src = l.ram_ptr[e];
-                    if (!src || !l.ram_pinned[e])
-                    {
-                        if (!synced)
-                        {
-                            cu_ok(cudaEventSynchronize(copy_done[buf]),
-                                  "q4 host stage sync");
-                            synced = true;
-                        }
-                        u8 *tmp =
-                            host_stage +
-                            (size_t)(buf * wave_size + (int)k) * stage_stride;
-                        if (src)
-                            std::memcpy(tmp, src, l.lay.bytes);
-                        else
-                            pack_expert_blob(l.lay, l.raw_gate, l.raw_up,
-                                             l.raw_down, e, tmp);
-                        src = tmp;
-                    }
-                    cu_ok(cudaMemcpyAsync(dst, src, l.lay.bytes,
-                                          cudaMemcpyHostToDevice, copy_stream),
-                          "q4 dma expert");
-                }
-                cu_ok(cudaEventRecord(copy_done[buf], copy_stream),
-                      "q4 copy rec");
-            };
-
-            const size_t eff_wave =
-                n_tokens <= 8 ? (size_t)dec_wave : (size_t)wave_size;
-            const size_t first_wave =
-                std::min<size_t>(eff_wave, misses.size());
-            if (first_wave > 0)
-                stage_wave(0, 0, first_wave);
-
             if (!hits.empty())
             {
                 int hit_ent = 0;
@@ -1671,6 +2405,7 @@ namespace qwen4
             }
 
             const auto t_miss0 = prof_on ? clk::now() : clk::time_point{};
+            int dec_prom_rem = (l.decay_tick <= 28u) ? 4 : 1;
             if (!misses.empty())
             {
                 for (size_t w0 = 0, wi = 0; w0 < misses.size();
@@ -1699,7 +2434,8 @@ namespace qwen4
                             i32 *hdst, i32 *htok)
                         {
                             int ent = 0;
-                            for (size_t k = 0; k < wn; ++k)
+                            bool promoted_any = false;
+                        for (size_t k = 0; k < wn; ++k)
                             {
                                 const int e = misses[w0 + k];
                                 hp[k] = (unsigned long long)(uintptr_t)(
@@ -1718,7 +2454,10 @@ namespace qwen4
                             *hng = (i32)wn;
                         });
 
-                    if (allow_promote && l.vram_cap > 0)
+                    const bool dec_rr_ok =
+                        (n_tokens > 8) || (l.decay_tick <= 28u) ||
+                        (((int)l.decay_tick & 7) == (li & 7));
+                    if (allow_promote && dec_rr_ok && l.vram_cap > 0)
                     {
                         const bool pf_prom = n_tokens > 8;
                         i16 upd_old[32], upd_new[32], upd_slot[32];
@@ -1732,16 +2471,20 @@ namespace qwen4
                                 upd_new, upd_slot, upd_n, stream);
                             upd_n = 0;
                         };
+                        bool promoted_any = false;
                         for (size_t k = 0; k < wn; ++k)
                         {
+                            if (!pf_prom && dec_prom_rem <= 0)
+                                break;
                             const int e = misses[w0 + k];
                             const float eh = l.heat[e];
                             if (pf_prom && eh <= 0.0f)
                                 continue;
+                            if (!pf_prom && eh < 1.35f)
+                                continue;
                             int victim = -1;
                             float min_h =
-                                pf_prom ? (eh * 0.90f)
-                                        : (eh >= 2.0f ? (eh * 0.85f) : 0.001f);
+                                pf_prom ? (eh * 0.90f) : (eh * 0.48f);
                             for (int s = 0; s < l.vram_cap; ++s)
                             {
                                 const int he = l.vram_held[s];
@@ -1760,6 +2503,8 @@ namespace qwen4
                             }
                             if (victim >= 0)
                             {
+                                if (!pf_prom)
+                                    --dec_prom_rem;
                                 const int old_e = l.vram_held[victim];
                                 if (old_e >= 0)
                                     l.vram_slot_of[old_e] = -1;
@@ -1782,15 +2527,29 @@ namespace qwen4
                                 if (upd_n == 32)
                                     flush_upd();
                                 ++stat_promotions;
+                                promoted_any = true;
                             }
                         }
                         flush_upd();
+                        if (promoted_any)
+                        {
+                            if (uva_decode_en ||
+                                (!l.ram_dev_ptr.empty() &&
+                                 l.ram_dev_ptr[0] != 0ull))
+                                sync_layer_exp_ptrs(li, stream);
+                            if (l.all_vram)
+                                ++slot_epoch;
+                            if (l.priority >= 2.0f)
+                                ++mtp_slot_epoch;
+                        }
                     }
                     cu_ok(cudaEventRecord(comp_done[buf], stream),
                           "q4 comp rec");
                     comp_armed[buf] = true;
                 }
             }
+            if (trigger_next_pf)
+                prefetch_prefill_layer(li + 1);
 
             if (cpu_ent > 0)
             {

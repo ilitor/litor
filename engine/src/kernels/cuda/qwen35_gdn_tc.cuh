@@ -807,18 +807,29 @@ il fn gdn_tc_launch_t(float* state, void* conv, const float* ab,
                       int n_tok, int nk, int nv, float eps,
                       cudaStream_t s) -> bool
 {
-    int dev = 0, major = 0, smem = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess
-        || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
-                                  dev)
-               != cudaSuccess
-        || cudaDeviceGetAttribute(&smem,
-                                  cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)
-               != cudaSuccess)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16)
     {
         (void) cudaGetLastError();
         return false;
     }
+    static int dev_major[16] = {}, dev_smem[16] = {};
+    if (dev_major[dev] == 0)
+    {
+        int mj = 0, sm = 0;
+        if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev)
+                != cudaSuccess
+            || cudaDeviceGetAttribute(
+                   &sm, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)
+                   != cudaSuccess)
+        {
+            (void) cudaGetLastError();
+            return false;
+        }
+        dev_major[dev] = mj > 0 ? mj : -1;
+        dev_smem[dev] = sm;
+    }
+    const int major = dev_major[dev], smem = dev_smem[dev];
     cx size_t smem_scan = h_f16 ? gtc_smem_scan_f16 : gtc_smem_scan_f32;
     if (major < 8 || (size_t) smem < smem_scan || n_tok <= 0)
         return false;

@@ -8,21 +8,24 @@ constexpr int I8_LD = 36;
 constexpr int I8_RS = 20;
 constexpr int I8_NT = 256;
 
+__host__ __device__ constexpr int i8_base_type(int t) { return t == 158 ? 18 : t == 161 ? 21 : t; }
 __host__ __device__ constexpr int i8_block_bytes(int t) {
-    return t == 16 ? 66 : t == 17 ? 74 : t == 22 ? 82 : t == 18 ? 98 : t == 21 ? 110 : t == 20 ? 18 : t == 42 ? 18 : t == 23 ? 136 : t == 29 ? 56 : t == 6 ? 22 : t == 8 ? 34 :
-           t == 12 ? 144 : t == 13 ? 176 : t == 14 ? 210 : t == 7 ? 24 : 0;
+    const int b = i8_base_type(t);
+    return b == 16 ? 66 : b == 17 ? 74 : b == 22 ? 82 : b == 18 ? 98 : b == 21 ? 110 : b == 20 ? 18 : b == 42 ? 18 : b == 23 ? 136 : b == 29 ? 56 : b == 6 ? 22 : b == 8 ? 34 :
+           b == 12 ? 144 : b == 13 ? 176 : b == 14 ? 210 : b == 7 ? 24 : 0;
 }
-__host__ __device__ constexpr int i8_block_vals(int t) { return t == 20 || t == 6 || t == 8 || t == 7 ? 32 : t == 42 ? 64 : 256; }
-__host__ __device__ constexpr int i8_grid_words(int t) { return t == 16 ? 512 : t == 17 ? 1024 : t == 22 ? 2048 : t == 18 ? 256 : t == 21 ? 512 : t == 29 ? 2048 : 4; }
-__host__ __device__ constexpr bool i8_two_scales(int t) { return t == 17 || t == 22 || t == 29 || t == 14; }
-__host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7; }
-__host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }
-__host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
-__host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8; }
-__host__ __device__ constexpr bool i8_d_type(int t) { return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 6 || t == 8 || t == 7 || t == 12 || t == 13 || t == 14; }
+__host__ __device__ constexpr int i8_block_vals(int t) { const int b = i8_base_type(t); return b == 20 || b == 6 || b == 8 || b == 7 ? 32 : b == 42 ? 64 : 256; }
+__host__ __device__ constexpr int i8_grid_words(int t) { const int b = i8_base_type(t); return b == 16 ? 512 : b == 17 ? 1024 : b == 22 ? 2048 : b == 18 ? 256 : b == 21 ? 512 : b == 29 ? 2048 : 4; }
+__host__ __device__ constexpr bool i8_two_scales(int t) { const int b = i8_base_type(t); return b == 17 || b == 22 || b == 29 || b == 14; }
+__host__ __device__ constexpr bool i8_unit_scale(int t) { const int b = i8_base_type(t); return b == 20 || b == 42 || b == 6 || b == 8 || b == 7; }
+__host__ __device__ constexpr bool i8_wide_scale(int t) { return i8_base_type(t) == 23; }
+__host__ __device__ constexpr bool i8_sign_type(int t) { const int b = i8_base_type(t); return b == 16 || b == 17 || b == 18 || b == 21 || b == 22; }
+__host__ __device__ constexpr bool i8_raw_sign_type(int t) { const int b = i8_base_type(t); return b == 21 || b == 22; }
+__host__ __device__ constexpr bool i8_gu_type(int t) { const int b = i8_base_type(t); return b == 16 || b == 17 || b == 18 || b == 21 || b == 22 || b == 23 || b == 29 || b == 42 || b == 12 || b == 13 || b == 14 || b == 8; }
+__host__ __device__ constexpr bool i8_d_type(int t) { const int b = i8_base_type(t); return b == 16 || b == 17 || b == 18 || b == 20 || b == 21 || b == 22 || b == 23 || b == 29 || b == 42 || b == 6 || b == 8 || b == 7 || b == 12 || b == 13 || b == 14; }
 
-__host__ __device__ constexpr bool i8_min_type(int t) { return t == 12 || t == 13 || t == 7; }
-__host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 12 || t == 13 || t == 14 || t == 7); }
+__host__ __device__ constexpr bool i8_min_type(int t) { const int b = i8_base_type(t); return b == 12 || b == 13 || b == 7; }
+__host__ __device__ constexpr bool i8_tile8_type(int t) { const int b = i8_base_type(t); return !(b == 12 || b == 13 || b == 14 || b == 7); }
 
 template <int T> constexpr int I8NR = T == 8 ? 9 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;
 template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T == 12 ? 10 : T == 13 || T == 14 ? 18 : 5;
@@ -133,8 +136,8 @@ __device__ __forceinline__ void i8_load(I8P blob, const I8Off& of, int st, uint3
         r[0] = i8_ldw(a + 8); r[1] = i8_ldw(a + 12); r[2] = i8_ldw(a + 16); r[3] = i8_ldw(a + 20); r[4] = i8_ldw(a + 4); r[5] = i8_ldw(a);
     } else if constexpr (T == 23) {
         I8P a = blob + (bi * 136 + 8 + 64 * par) + of.o4;
-        r[0] = i8_ld32(a); r[1] = i8_ld32(a + 4); r[2] = i8_ld32(a + 8); r[3] = i8_ld32(a + 12);
-        r[4] = i8_ld32(blob + (bi * 136) + of.o0); r[5] = i8_ld32(blob + (bi * 136 + 4) + of.o0);
+        r[0] = i8_ldw(a); r[1] = i8_ldw(a + 4); r[2] = i8_ldw(a + 8); r[3] = i8_ldw(a + 12);
+        r[4] = i8_ldw(blob + (bi * 136) + of.o0); r[5] = i8_ldw(blob + (bi * 136 + 4) + of.o0);
     } else if constexpr (T == 29) {
         r[0] = i8_ld32(blob + (bi * 56 + 16 * par) + of.o4);
         r[1] = i8_ld16(blob + (bi * 56 + 32 + 8 * par) + of.o2);
@@ -160,6 +163,20 @@ __device__ __forceinline__ void i8_load(I8P blob, const I8Off& of, int st, uint3
         I8P a4 = blob + (bi * 82 + 16 * par) + of.o4, b1 = blob + (bi * 82 + 4 * par) + of.o1;
         r[0] = i8_ld32(a4 + 2); r[1] = i8_ld32(a4 + 34);
         r[2] = i8_ld16(blob + (bi * 82) + of.o0); r[3] = i8_ld8(b1 + 66); r[4] = i8_ld8(b1 + 74);
+    } else if constexpr (T == 158) {
+        const uint32_t p2 = (bi >> 1) * 196u, b1 = bi & 1u;
+        I8P a8 = blob + (p2 + b1 * 64u + 32u * par) + of.o8;
+        r[0] = i8_ldw(a8); r[1] = i8_ldw(a8 + 4);
+        r[2] = i8_ldw(blob + (p2 + 128u + b1 * 32u + 16u * par) + of.o4);
+        r[3] = i8_ld16(blob + (p2 + 192u + 2u * b1) + of.o0);
+    } else if constexpr (T == 161) {
+        const uint32_t p2 = (bi >> 1) * 220u, b1 = bi & 1u;
+        I8P a8 = blob + (p2 + b1 * 64u + 32u * par) + of.o8;
+        r[0] = i8_ldw(a8); r[1] = i8_ldw(a8 + 4);
+        r[2] = i8_ldw(blob + (p2 + 128u + b1 * 32u + 16u * par) + of.o4);
+        r[3] = i8_ld16(blob + (p2 + 216u + 2u * b1) + of.o0);
+        r[4] = i8_ld8(blob + (p2 + 192u + b1 * 8u + 4u * par) + of.o1);
+        r[5] = i8_ld8(blob + (p2 + 208u + b1 * 4u + 2u * par) + of.oh);
     } else if constexpr (T == 18) {
         I8P a8 = blob + (bi * 98 + 32 * par) + of.o8, a4 = blob + (bi * 98 + 16 * par) + of.o4;
         r[0] = i8_ld32(a8 + 2); r[1] = i8_ld32(a8 + 6); r[2] = i8_ld32(a4 + 66); r[3] = i8_ld16(blob + (bi * 98) + of.o0);
@@ -223,9 +240,9 @@ __device__ __forceinline__ void i8_pack(const uint32_t (&r)[I8NR<T>], int ib, ui
         w[0] = r[0]; w[1] = r[1]; w[2] = r[2] | (r[3] << 16);
     } else if constexpr (T == 22) {
         w[0] = r[0]; w[1] = r[1]; w[2] = r[2] | (r[3] << 16) | (r[4] << 24);
-    } else if constexpr (T == 18) {
+    } else if constexpr (T == 18 || T == 158) {
         w[0] = r[0]; w[1] = r[1]; w[2] = r[2]; w[3] = r[3];
-    } else if constexpr (T == 21) {
+    } else if constexpr (T == 21 || T == 161) {
         w[0] = r[0]; w[1] = r[1]; w[2] = r[2];
         w[3] = r[3] | (r[4] << 16) | (((r[5] >> (4 * (ib & 1))) & 15) << 24);
     } else {
@@ -352,7 +369,7 @@ __device__ __forceinline__ void i8_convert(const uint32_t (&w)[I8NW<T>], const u
         m0 = (int) (2 * (sc & 15) + 1);
         m1 = (int) (2 * (sc >> 4) + 1);
         base = i8_half(w[2]) * 0.125f;
-    } else if constexpr (T == 18) {
+    } else if constexpr (T == 18 || T == 158) {
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint32_t i0 = (w[l >> 1] >> (16 * (l & 1))) & 255, i1 = (w[l >> 1] >> (16 * (l & 1) + 8)) & 255;
@@ -360,7 +377,7 @@ __device__ __forceinline__ void i8_convert(const uint32_t (&w)[I8NW<T>], const u
         }
         m0 = m1 = (int) (2 * (w[2] >> 28) + 1);
         base = i8_half(w[3]) * 0.25f;
-    } else if constexpr (T == 21) {
+    } else if constexpr (T == 21 || T == 161) {
         const uint32_t qh = (w[3] >> 16) & 255;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -394,8 +411,8 @@ __device__ __forceinline__ const uint32_t* i8_grid_src() {
     if constexpr (T == 16) return (const uint32_t*) iq2xxs_grid;
     else if constexpr (T == 17) return (const uint32_t*) iq2xs_grid;
     else if constexpr (T == 22) return (const uint32_t*) iq2s_grid;
-    else if constexpr (T == 18) return (const uint32_t*) iq3xxs_grid;
-    else if constexpr (T == 21) return (const uint32_t*) iq3s_grid;
+    else if constexpr (T == 18 || T == 158) return (const uint32_t*) iq3xxs_grid;
+    else if constexpr (T == 21 || T == 161) return (const uint32_t*) iq3s_grid;
     else if constexpr (T == 29) return (const uint32_t*) iq1s_grid_gpu;
     else return nullptr;
 }
@@ -518,7 +535,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     if constexpr (i8_sign_type(T)) {
         const uint32_t b = (uint32_t) tid;
         uint32_t sb = b;
-        if constexpr (T != 21 && T != 22) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
+        if constexpr (!i8_raw_sign_type(T)) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
         uint32_t mlo = 0, mhi = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -781,10 +798,30 @@ struct I8BSmem {
 };
 
 template <int T>
+__device__ __forceinline__ void i8_load_bp_p2(I8P rowb, int bi, int ib, uint32_t (&r)[I8NR<T>]) {
+    const uint32_t b1 = (uint32_t) bi & 1u;
+    if constexpr (T == 158) {
+        I8P p2 = rowb + (size_t) (bi >> 1) * 196u;
+        r[0] = i8_ldw(p2 + b1 * 64u + 8u * ib);
+        r[1] = i8_ldw(p2 + b1 * 64u + 8u * ib + 4u);
+        r[2] = i8_ldw(p2 + 128u + b1 * 32u + 4u * ib);
+        r[3] = i8_ld16(p2 + 192u + 2u * b1);
+    } else {
+        I8P p2 = rowb + (size_t) (bi >> 1) * 220u;
+        r[0] = i8_ldw(p2 + b1 * 64u + 8u * ib);
+        r[1] = i8_ldw(p2 + b1 * 64u + 8u * ib + 4u);
+        r[2] = i8_ldw(p2 + 128u + b1 * 32u + 4u * ib);
+        r[3] = i8_ld16(p2 + 216u + 2u * b1);
+        r[4] = i8_ld8(p2 + 192u + b1 * 8u + (uint32_t) ib);
+        r[5] = i8_ld8(p2 + 208u + b1 * 4u + (uint32_t) (ib >> 1));
+    }
+}
+
+template <int T>
 __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>]) {
     if constexpr (T == 23) {
-        r[0] = i8_ld32(bp + 8 + 16 * ib); r[1] = i8_ld32(bp + 12 + 16 * ib); r[2] = i8_ld32(bp + 16 + 16 * ib); r[3] = i8_ld32(bp + 20 + 16 * ib);
-        r[4] = i8_ld32(bp); r[5] = i8_ld32(bp + 4);
+        r[0] = i8_ldw(bp + 8 + 16 * ib); r[1] = i8_ldw(bp + 12 + 16 * ib); r[2] = i8_ldw(bp + 16 + 16 * ib); r[3] = i8_ldw(bp + 20 + 16 * ib);
+        r[4] = i8_ldw(bp); r[5] = i8_ldw(bp + 4);
     } else if constexpr (T == 29) {
         r[0] = i8_ld32(bp + 4 * ib); r[1] = i8_ld16(bp + 32 + 2 * ib); r[2] = i8_ld32(bp + 48); r[3] = i8_ld32(bp + 52);
     } else if constexpr (T == 6) {
@@ -852,7 +889,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     if constexpr (i8_sign_type(T)) {
         const uint32_t b = (uint32_t) tid;
         uint32_t sb = b;
-        if constexpr (T != 21 && T != 22) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
+        if constexpr (!i8_raw_sign_type(T)) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
         uint32_t mlo = 0, mhi = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -890,7 +927,8 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         if constexpr (i8_block_vals(T) == 256) { bi = sb >> 3; ib = sb & 7; }
         else if constexpr (i8_block_vals(T) == 64) { bi = sb >> 1; ib = sb & 1; }
         else { bi = sb; ib = 0; }
-        i8_load_bp<T>(wrowb + (size_t) bi * i8_block_bytes(T), ib, r);
+        if constexpr (T == 158 || T == 161) i8_load_bp_p2<T>(wrowb, bi, ib, r);
+        else i8_load_bp<T>(wrowb + (size_t) bi * i8_block_bytes(T), ib, r);
     };
     auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
         uint32_t q[8], w[I8NW<T>];
@@ -1015,6 +1053,277 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 }
 
 #if !defined(__HIPCC__)
+__host__ __device__ constexpr bool i8m_type(int t) { return !i8_two_scales(t) && !i8_min_type(t) && (i8_gu_type(t) || i8_d_type(t)); }
+
+__device__ __forceinline__ void i8_ldsm_x4(int (&r)[4], const void* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((unsigned) __cvta_generic_to_shared(p)));
+#else
+    (void) r; (void) p;
+#endif
+}
+
+__device__ __forceinline__ void i8_mma_s8(int (&d)[4], int a0, int a1, int a2, int a3, int b0, int b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {0,0,0,0};"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void) d; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+#endif
+}
+
+template <int T, bool GU, int TM>
+__global__ void __launch_bounds__(I8_NT, 2)
+i8m_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+           const int32_t* __restrict__ n_groups, const int32_t* __restrict__ tile_off,
+           const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
+           block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    using SM = I8Smem<T, TM, false>;
+    constexpr int BM = SM::BM;
+    constexpr int NT = TM;
+    extern __shared__ uint4 i8_dyn[];
+    uint32_t* const smem = (uint32_t*) i8_dyn;
+    uint32_t* const s_grid = smem;
+    uint32_t* const s_sg = smem + SM::o_sg;
+    uint32_t* const s_w = smem + SM::o_w;
+    uint32_t* const s_a = smem + SM::o_a;
+    uint32_t* const s_r = smem + SM::o_r;
+    float* const s_ad = (float*) (smem + SM::o_d);
+    auto s_src = [&](int i) -> int& { return *(int*) (s_r + (i >> 2) * I8_RS + 16 + (i & 3)); };
+
+    const int ng = *n_groups;
+    const int ti = blockIdx.x;
+    if (ti >= tile_off[ng]) return;
+    int lo = 0, hi = ng - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (tile_off[mid] <= ti) lo = mid; else hi = mid - 1;
+    }
+    const int g = lo;
+    const int e_lo = grp_start[g] + (ti - tile_off[g]) * BM;
+    const int e_hi = min(grp_start[g + 1], e_lo + BM);
+    const int nv = e_hi - e_lo;
+    I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
+    const int tid = threadIdx.x;
+    const int K = GU ? (int) L.n_embd : (int) L.n_ff;
+    const int ns = K / I8_KS;
+    const size_t wrb = GU ? L.gu_row : L.d_row;
+
+    if constexpr (i8_grid_words(T) > 4) {
+        const uint32_t* src = i8_grid_src<T>();
+        for (int i = tid; i < i8_grid_words(T); i += I8_NT) s_grid[i] = src[i];
+    }
+    if constexpr (i8_sign_type(T)) {
+        const uint32_t b = (uint32_t) tid;
+        uint32_t sb = b;
+        if constexpr (!i8_raw_sign_type(T)) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
+        uint32_t mlo = 0, mhi = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            mlo |= ((sb >> k) & 1u) ? (0xFFu << (8 * k)) : 0u;
+            mhi |= ((sb >> (4 + k)) & 1u) ? (0xFFu << (8 * k)) : 0u;
+        }
+        *(uint2*) (s_sg + 2 * b) = make_uint2(mlo, mhi);
+    }
+    uint32_t kv[4] = {0, 0, 0, 0};
+    if constexpr (T == 20 || T == 23) {
+        const uint32_t* t = (const uint32_t*) kvalues_iq4nl;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) kv[i] = t[i];
+    }
+    if (tid < BM) s_src(tid) = (e_lo + tid < e_hi) ? (GU ? ent_idx[e_lo + tid] : e_lo + tid) : -1;
+    __syncthreads();
+
+    const int wr = tid >> 2, wp = tid & 3;
+    uint32_t row_off;
+    if constexpr (GU) row_off = (uint32_t) ((wr >= 32 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 32 + (wr & 31)) * wrb);
+    else row_off = (uint32_t) (L.down_off + (size_t) (blockIdx.y * 64 + wr) * wrb);
+    const I8Off woff = i8_offs<T>(row_off, wp);
+    I8P const abase = I8_GPTR(A);
+    const bool a_thr = tid < 4 * BM;
+    uint32_t a_vo = 0;
+    if (a_thr) {
+        const int src = s_src(tid >> 2);
+        a_vo = (uint32_t) ((size_t) (src >= 0 ? src : 0) * (size_t) ((K / 32) * 36) + (size_t) (tid & 3) * 36);
+    }
+
+    auto load_w = [&](int st, uint32_t (&r)[I8NR<T>]) { i8_load<T>(blob, woff, st, r); };
+    auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
+        uint32_t q[8], w[I8NW<T>];
+        int m0, m1;
+        float base, minv = 0.0f;
+        const int ibs = (st * 4 + wp) & 7;
+        i8_pack<T>(r, ibs, w);
+        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
+        uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8_LD + wp * 8);
+        dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
+        dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
+        *(uint4*) (s_r + b * SM::SZ_R + wr * I8_RS + wp * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), 0u);
+    };
+    auto load_a = [&](int st, uint32_t (&ar)[9]) {
+        if (a_thr) {
+            I8P p = abase + (size_t) st * 144 + a_vo;
+#pragma unroll
+            for (int k = 0; k < 9; ++k) ar[k] = i8_ldw(p + 4 * k);
+        }
+    };
+    auto store_a = [&](int b, const uint32_t (&ar)[9]) {
+        if (a_thr) {
+            uint4* d = (uint4*) (s_a + b * SM::SZ_A + (tid >> 2) * I8_LD + (tid & 3) * 8);
+            d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
+            d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
+            s_ad[b * SM::SZ_D + tid] = __uint_as_float(ar[0]);
+        }
+    };
+
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wr_w = warp & 3, wc_w = warp >> 2;
+    const int r0 = 16 * wr_w;
+    const int c0 = (BM / 2) * wc_w;
+    const int g_l = lane >> 2, t_l = lane & 3;
+    const int ra = r0 + g_l, rb = ra + 8;
+    const int a_row = r0 + (lane & 7) + 8 * ((lane >> 3) & 1);
+    const int a_col = 4 * (lane >> 4);
+    const int b_row_off = (lane & 7) + 8 * (lane >> 4);
+    const int b_col = 4 * ((lane >> 3) & 1);
+    float acc[NT][4] = {};
+
+    uint32_t wraw[I8NR<T>], ar[9];
+#pragma unroll
+    for (int k = 0; k < 9; ++k) ar[k] = 0;
+    load_w(0, wraw);
+    load_a(0, ar);
+    store_w(0, 0, wraw);
+    store_a(0, ar);
+    __syncthreads();
+
+    auto scale_i = [](int s, uint32_t m) -> int {
+        if constexpr (i8_unit_scale(T)) return s;
+        else if constexpr (i8_wide_scale(T)) return s * (int) m;
+        else return __mul24(s, (int) m);
+    };
+
+    for (int st = 0; st < ns; ++st) {
+        const int b = st & 1;
+        if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
+        const uint32_t* const W = s_w + b * SM::SZ_W;
+        const uint32_t* const Ab = s_a + b * SM::SZ_A;
+        const uint32_t* const Rb = s_r + b * SM::SZ_R;
+        const float* const Db = s_ad + b * SM::SZ_D;
+#pragma unroll
+        for (int blk = 0; blk < 4; ++blk) {
+            const uint4 rca = *(const uint4*) (Rb + ra * I8_RS + blk * 4);
+            const uint4 rcb = *(const uint4*) (Rb + rb * I8_RS + blk * 4);
+            const float ba = __uint_as_float(rca.z), bb = __uint_as_float(rcb.z);
+            int av[4];
+            i8_ldsm_x4(av, W + a_row * I8_LD + blk * 8 + a_col);
+#pragma unroll
+            for (int j = 0; j < NT; j += 2) {
+                if (c0 + 8 * j >= nv) break;
+                int bv[4];
+                i8_ldsm_x4(bv, Ab + (c0 + 8 * j + b_row_off) * I8_LD + blk * 8 + b_col);
+                int d0[4], d1[4];
+                i8_mma_s8(d0, av[0], av[1], av[2], av[3], bv[0], bv[1]);
+                i8_mma_s8(d1, av[0], av[1], av[2], av[3], bv[2], bv[3]);
+                const int col0 = c0 + 8 * j + 2 * t_l;
+                const float ax0 = Db[col0 * 4 + blk];
+                const float ax1 = Db[(col0 + 1) * 4 + blk];
+                acc[j][0] = fmaf((float) scale_i(d0[0], rca.x), ba * ax0, acc[j][0]);
+                acc[j][1] = fmaf((float) scale_i(d0[1], rca.x), ba * ax1, acc[j][1]);
+                acc[j][2] = fmaf((float) scale_i(d0[2], rcb.x), bb * ax0, acc[j][2]);
+                acc[j][3] = fmaf((float) scale_i(d0[3], rcb.x), bb * ax1, acc[j][3]);
+                if (c0 + 8 * (j + 1) < nv) {
+                    const int col2 = col0 + 8;
+                    const float ax2 = Db[col2 * 4 + blk];
+                    const float ax3 = Db[(col2 + 1) * 4 + blk];
+                    acc[j + 1][0] = fmaf((float) scale_i(d1[0], rca.x), ba * ax2, acc[j + 1][0]);
+                    acc[j + 1][1] = fmaf((float) scale_i(d1[1], rca.x), ba * ax3, acc[j + 1][1]);
+                    acc[j + 1][2] = fmaf((float) scale_i(d1[2], rcb.x), bb * ax2, acc[j + 1][2]);
+                    acc[j + 1][3] = fmaf((float) scale_i(d1[3], rcb.x), bb * ax3, acc[j + 1][3]);
+                }
+            }
+        }
+        if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
+        __syncthreads();
+    }
+
+    if constexpr (GU) {
+        constexpr int F_LD = BM + 1;
+        float* const F = (float*) s_w;
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const int col0 = c0 + 8 * j + 2 * t_l;
+            if (col0 < nv) {
+                F[ra * F_LD + col0] = acc[j][0];
+                F[rb * F_LD + col0] = acc[j][2];
+            }
+            if (col0 + 1 < nv) {
+                F[ra * F_LD + col0 + 1] = acc[j][1];
+                F[rb * F_LD + col0 + 1] = acc[j][3];
+            }
+        }
+        __syncthreads();
+        const int nb = (int) (L.n_ff / 32);
+        constexpr int EPW = BM / 8;
+        for (int k = 0; k < EPW; ++k) {
+            const int el = EPW * warp + k;
+            if (el >= nv) break;
+            const float gv = F[lane * F_LD + el], uv = F[(32 + lane) * F_LD + el];
+            const float h = (gv / (1.0f + __expf(-gv))) * uv;
+            float amax = fabsf(h);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float d_inv = 127.0f / amax;
+            block_q8_1* hb = hq + (size_t) (e_lo + el) * nb + blockIdx.y;
+            hb->qs[lane] = i8_code(h, d_inv, amax);
+            if (lane == 0) i8_put_scale(hb, amax, d_inv);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const int col0 = c0 + 8 * j + 2 * t_l;
+            if (col0 < nv) {
+                float* o = out + (size_t) ent_idx[e_lo + col0] * L.n_embd + (size_t) blockIdx.y * 64;
+                o[ra] = acc[j][0];
+                o[rb] = acc[j][2];
+            }
+            if (col0 + 1 < nv) {
+                float* o = out + (size_t) ent_idx[e_lo + col0 + 1] * L.n_embd + (size_t) blockIdx.y * 64;
+                o[ra] = acc[j][1];
+                o[rb] = acc[j][3];
+            }
+        }
+    }
+#else
+    (void) grp_ptr; (void) grp_start; (void) n_groups; (void) tile_off; (void) ent_idx; (void) A; (void) hq; (void) out; (void) L;
+    __trap();
+#endif
+}
+
+inline bool i8m_arch_ok() {
+    static const int env = [] {
+        const char* v = std::getenv("LITOR_I8_TC");
+        return v && v[0] ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int maj = 0;
+        const bool g = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8;
+        if (!g) (void) cudaGetLastError();
+        ok[dev] = g ? 2 : 1;
+    }
+    return ok[dev] == 2;
+}
+#endif
+
+#if !defined(__HIPCC__)
 #include "i8h_volta.cuh"
 #endif
 
@@ -1047,9 +1356,15 @@ template <int T, bool GU, int TM, bool GG>
 void i8_launch_tm_g(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8Smem<T, TM, GG>::bytes;
 #if !defined(__HIPCC__)
-    if (smem > 48 * 1024) {
-        cudaFuncSetAttribute(i8_kernel<T, GU, TM, false, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        cudaFuncSetAttribute(i8_kernel<T, GU, TM, true, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    static bool attr_ok = false;
+    if (!attr_ok) {
+        if (smem > 48 * 1024) {
+            cudaFuncSetAttribute(i8_kernel<T, GU, TM, false, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+            cudaFuncSetAttribute(i8_kernel<T, GU, TM, true, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        }
+        cudaFuncSetAttribute(i8_kernel<T, GU, TM, false, GG>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(i8_kernel<T, GU, TM, true, GG>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        attr_ok = true;
     }
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
@@ -1077,7 +1392,12 @@ template <int T, bool GU>
 void i8b_launch(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8BSmem<T>::bytes;
 #if !defined(__HIPCC__)
-    if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    static bool attr_ok = false;
+    if (!attr_ok) {
+        if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        attr_ok = true;
+    }
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 64 : a.L.n_embd / 128));
     if constexpr (GU)
@@ -1099,9 +1419,11 @@ size_t i8_sm_dyn(int t, int tm, bool gg) {
     switch (t) {
         case 16: return i8_sm<16>(tm, gg);
         case 17: return i8_sm<17>(tm, gg);
-        case 18: return i8_sm<18>(tm, gg);
+        case 18:
+        case 158: return i8_sm<18>(tm, gg);
         case 20: return i8_sm<20>(tm, gg);
-        case 21: return i8_sm<21>(tm, gg);
+        case 21:
+        case 161: return i8_sm<21>(tm, gg);
         case 22: return i8_sm<22>(tm, gg);
         case 23: return i8_sm<23>(tm, gg);
         case 29: return i8_sm<29>(tm, gg);
@@ -1138,17 +1460,46 @@ bool i8_smem_launches(size_t bytes) {
 }
 #endif
 size_t i8_smem_limit() {
-    int dev = 0, v = 0;
-    size_t lim = 48 * 1024;
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && v > 0) lim = (size_t) v;
-    const int o = i8_env_int("LITOR_I8_SMEM_LIMIT", 0);
-    return o > 0 && (size_t) o < lim ? (size_t) o : lim;
+    static size_t lim_dev[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 48 * 1024; }
+    if (lim_dev[dev] == 0) {
+        int v = 0;
+        size_t lim = 48 * 1024;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && v > 0) lim = (size_t) v;
+        else (void) cudaGetLastError();
+        const int o = i8_env_int("LITOR_I8_SMEM_LIMIT", 0);
+        lim_dev[dev] = o > 0 && (size_t) o < lim ? (size_t) o : lim;
+    }
+    return lim_dev[dev];
 }
 #if !defined(__HIPCC__)
+template <int T, bool GU, int TM>
+void i8m_launch(const I8Args& a, cudaStream_t s) {
+    constexpr size_t smem = I8Smem<T, TM, false>::bytes;
+    static bool attr_ok = false;
+    if (!attr_ok) {
+        if (smem > 48 * 1024) cudaFuncSetAttribute(i8m_kernel<T, GU, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        cudaFuncSetAttribute(i8m_kernel<T, GU, TM>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        attr_ok = true;
+    }
+    const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
+    if constexpr (GU)
+        i8m_kernel<T, true, TM><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L);
+    else
+        i8m_kernel<T, false, TM><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L);
+    i8_note_launch(GU, TM, smem);
+}
+
 template <int T, bool GU>
 void i8h_launch(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8HSmem<T>::bytes;
-    if (smem > 48 * 1024) cudaFuncSetAttribute(i8h_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    static bool attr_ok = false;
+    if (!attr_ok) {
+        if (smem > 48 * 1024) cudaFuncSetAttribute(i8h_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        cudaFuncSetAttribute(i8h_kernel<T, GU>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        attr_ok = true;
+    }
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
     if constexpr (GU)
         i8h_kernel<T, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L);
@@ -1160,6 +1511,13 @@ void i8h_launch(const I8Args& a, cudaStream_t s) {
 template <int T, bool GU>
 void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
 #if !defined(__HIPCC__)
+    if constexpr (i8m_type(T)) {
+        if ((tm == 2 || tm == 4) && !a.gg && a.bisect == 0 && i8m_arch_ok()) {
+            if (tm == 2) i8m_launch<T, GU, 2>(a, s);
+            else i8m_launch<T, GU, 4>(a, s);
+            return;
+        }
+    }
     if constexpr (i8h_type(T)) {
         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }
     }

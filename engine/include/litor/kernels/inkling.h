@@ -101,12 +101,15 @@ namespace litor::kernels
 
     fn ink_kv_row_bytes_q4(int n_head_kv, int head_dim) -> size_t;
 
+    fn ink_kv_pool_bytes(int n_head_kv, int ring_rows) -> size_t;
+
     struct ink_kv
     {
         const float *k = nullptr, *v = nullptr, *k_w = nullptr, *v_w = nullptr,
                     *k_taps = nullptr, *v_taps = nullptr;
         float *k_ring = nullptr, *v_ring = nullptr;
         void *k_cache = nullptr, *v_cache = nullptr;
+        void *k_pool = nullptr;
 
         const float *k_taps_w = nullptr, *v_taps_w = nullptr, *k_taps_x = nullptr,
                     *v_taps_x = nullptr;
@@ -125,6 +128,7 @@ namespace litor::kernels
         const float *q_scale = nullptr, *r_scale = nullptr, *tau = nullptr,
                     *rel_bias = nullptr;
         const void *k_cache = nullptr, *v_cache = nullptr;
+        const void *k_pool = nullptr;
 
         float *out = nullptr, *scratch = nullptr;
         int n_head = 0, n_head_kv = 0, head_dim = 0, n_rel = 0, extent = 0,
@@ -302,6 +306,9 @@ namespace litor::kernels
 
     fn ink_set_route_min(float share, int renorm = 0,
                          float core_share = -1.0f, float max_drop = 1.0f) -> void;
+
+    fn ink_set_route_alpha(int k_train, int alpha_mode,
+                           float global_alpha = 1.0f) -> void;
 
     il cx int ink_group = 4;
 

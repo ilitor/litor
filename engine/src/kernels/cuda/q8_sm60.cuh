@@ -65,20 +65,27 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
     }
 }
 
-inline int blocks_per_sm() {
-    static const int v = [] {
-        const char* e = std::getenv("LITOR_Q8_SM60_BPS");
-        const int n = e ? std::atoi(e) : 0;
-        return n > 0 ? n : 4;
-    }();
-    return v;
+inline int sm_count() {
+    static int sms[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 48; }
+    if (sms[dev] == 0) {
+        int n = 0;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) {
+            (void) cudaGetLastError();
+            n = 48;
+        }
+        sms[dev] = n;
+    }
+    return sms[dev];
 }
 
-inline int sm_count() {
-    int dev = 0, n = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
-        return 48;
-    return n > 0 ? n : 48;
+inline int blocks_per_sm() {
+    static const int env = [] {
+        const char* e = std::getenv("LITOR_Q8_SM60_BPS");
+        return e ? std::atoi(e) : 0;
+    }();
+    return env > 0 ? env : (sm_count() >= 48 ? 8 : 4);
 }
 
 template<int NCOLS, int TPR>
@@ -116,11 +123,64 @@ __global__ void warp1_kernel(const int8_t* __restrict__ qs, const half* __restri
 }
 
 template<int NCOLS>
+__launch_bounds__(128, 4)
+__global__ void warp_cols_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
+                                 const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
+    extern __shared__ int4 q8w_smem[];
+    int8_t* sx = reinterpret_cast<int8_t*>(q8w_smem);
+    const int nb = n_in / 32;
+    float* sd = reinterpret_cast<float*>(sx + std::size_t(NCOLS) * n_in);
+    const int tid = int(threadIdx.y) * 32 + int(threadIdx.x);
+    const int q_ints = NCOLS * (n_in / 4);
+    int* dst_q = reinterpret_cast<int*>(sx);
+    for (int i = tid; i < q_ints; i += 128)
+        dst_q[i] = reinterpret_cast<const int*>(x[i >> 3].qs)[i & 7];
+    for (int b = tid; b < NCOLS * nb; b += 128)
+        sd[b] = __low2float(x[b].ds);
+    __syncthreads();
+
+    const int row = int(blockIdx.x) * 4 + int(threadIdx.y);
+    if (row >= n_out) return;
+    const int lane = int(threadIdx.x);
+    const int nch = n_in / 16;
+    const int4* w = reinterpret_cast<const int4*>(qs + std::size_t(row) * n_in);
+    const half* d = dpl + std::size_t(row) * nb;
+    float acc[NCOLS] = {};
+    for (int c = lane; c < nch; c += 32) {
+        const int4 wv = __ldcs(w + c);
+        const float dw = __half2float(__ldcs(d + (c >> 1)));
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const int4 xv = reinterpret_cast<const int4*>(sx + std::size_t(j) * n_in)[c];
+            int s = LITOR_DP4A(wv.x, xv.x, 0);
+            s = LITOR_DP4A(wv.y, xv.y, s);
+            s = LITOR_DP4A(wv.z, xv.z, s);
+            s = LITOR_DP4A(wv.w, xv.w, s);
+            acc[j] += dw * sd[j * nb + (c >> 1)] * float(s);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float v = acc[j];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+    }
+}
+
+template<int NCOLS>
 void launch_cols(const int8_t* qs, const half* d, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
     if constexpr (NCOLS == 1) {
         if (n_in >= 1024 && n_out >= 128) {
             const unsigned blocks = unsigned((n_out + 3) / 4);
             warp1_kernel<<<blocks, dim3(32, 4), 0, s>>>(qs, d, x, y, n_in, n_out);
+            return;
+        }
+    } else {
+        const std::size_t sm = smem_bytes(NCOLS, n_in);
+        if (n_in >= 1024 && n_out >= 128 && sm <= MAX_SMEM) {
+            const unsigned blocks = unsigned((n_out + 3) / 4);
+            warp_cols_kernel<NCOLS><<<blocks, dim3(32, 4), sm, s>>>(qs, d, x, y, n_in, n_out);
             return;
         }
     }

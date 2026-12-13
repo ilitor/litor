@@ -212,16 +212,16 @@ namespace qwen4
         const u8 *w_up = nullptr;
         const u8 *w_down = nullptr;
         int nt = 0;
-        int tok_idx[8] = {};
-        int out_slot[8] = {};
+        int tok_idx[24] = {};
+        int out_slot[24] = {};
         std::atomic<int> gu_rem{0};
         std::atomic<u8> act_ready{0};
     };
 
     struct cpu_expert_pool
     {
-        static constexpr int max_tok = 8;
-        static constexpr int max_jobs = 64;
+        static constexpr int max_tok = 24;
+        static constexpr int max_jobs = 128;
         static constexpr int gu_tile = 16;
         static constexpr int down_tile = 32;
 
@@ -251,7 +251,11 @@ namespace qwen4
         float *cur_out_base = nullptr;
 
         cpu_exp_job jobs[max_jobs];
-        std::vector<u8> act_x[max_tok];
+        int act_x_cap = 0;
+        size_t act_x_stride = 0;
+        u32 cur_act_tag = 0;
+        std::vector<u8> act_x_pool;
+        std::vector<u32> act_x_tag;
         std::vector<float> ff_buf;
         std::vector<u8> h_act_buf;
         size_t h_act_stride = 0;
@@ -297,20 +301,27 @@ namespace qwen4
             const int hw = (int)std::thread::hardware_concurrency();
             const auto cores = detect_physical_cores(&det_phys);
             const int n_phys = det_phys > 0 ? det_phys : std::max(1, hw / 2);
-            const int auto_t = std::min(
-                std::max(1, hw - 1),
-                n_phys + (hw > n_phys ? (hw - n_phys) / 2 : 0));
+            const int smt_t =
+                hw >= n_phys * 2 ? (n_phys + n_phys / 2) : n_phys;
+            const int auto_t = std::max(1, std::min(hw - 1, smt_t));
             const int total_t =
                 req > 0 ? std::clamp(req, 1, 32) : std::clamp(auto_t, 1, 24);
             n_workers = std::max(0, total_t - 1);
+#if defined(_WIN32)
+            bool pin_on = false;
+#else
             bool pin_on = true;
+#endif
             if (const char *pv = std::getenv("LITOR_Q4_CPU_PIN"))
                 pin_on = (std::atoi(pv) != 0);
             const size_t max_act =
                 std::max(litor::kernels::q4_cpu_act_bytes(1, embd),
                          litor::kernels::q4_cpu_act_bytes(3, embd));
-            for (int t = 0; t < max_tok; ++t)
-                act_x[t].assign(max_act, 0);
+            act_x_stride = (max_act + 63u) & ~size_t(63u);
+            act_x_cap = 64;
+            cur_act_tag = 0;
+            act_x_pool.assign((size_t)act_x_cap * act_x_stride, 0);
+            act_x_tag.assign((size_t)act_x_cap, 0u);
             h_act_stride =
                 std::max(litor::kernels::q4_cpu_act_bytes(1, ff),
                          litor::kernels::q4_cpu_act_bytes(3, ff));
@@ -348,7 +359,8 @@ namespace qwen4
                 float *fp[max_tok];
                 for (int t = 0; t < jb.nt; ++t)
                 {
-                    ap[t] = act_x[jb.tok_idx[t]].data();
+                    ap[t] = act_x_pool.data() +
+                            (size_t)jb.tok_idx[t] * act_x_stride;
                     fp[t] = ff_buf.data() +
                             ((size_t)j * max_tok + t) * (size_t)n_ff;
                 }
@@ -410,7 +422,7 @@ namespace qwen4
             for (;;)
             {
                 bool got = false;
-                for (int spin = 0; spin < 80000; ++spin)
+                for (int spin = 0; spin < 16000; ++spin)
                 {
                     if (epoch.load(std::memory_order_acquire) != my_ep)
                     {
@@ -451,11 +463,36 @@ namespace qwen4
             n_jobs = count;
             cur_out_base = out_base;
 
+            if (n_tokens > act_x_cap)
+            {
+                act_x_cap = std::max(n_tokens, act_x_cap * 2);
+                act_x_pool.assign((size_t)act_x_cap * act_x_stride, 0);
+                act_x_tag.assign((size_t)act_x_cap, 0u);
+                cur_act_tag = 0;
+            }
+            if (++cur_act_tag == 0u)
+            {
+                std::fill(act_x_tag.begin(), act_x_tag.end(), 0u);
+                cur_act_tag = 1u;
+            }
             const int gu_ak = litor::kernels::q4_cpu_act_kind(gu_type);
-            for (int t = 0; t < n_tokens; ++t)
-                litor::kernels::q4_cpu_quant_act(
-                    gu_ak, x_host + (size_t)t * n_embd, act_x[t].data(),
-                    n_embd);
+            for (int j = 0; j < count; ++j)
+            {
+                const auto &jb = jobs[j];
+                for (int t = 0; t < jb.nt; ++t)
+                {
+                    const int ti = jb.tok_idx[t];
+                    if (ti >= 0 && ti < n_tokens &&
+                        act_x_tag[ti] != cur_act_tag)
+                    {
+                        act_x_tag[ti] = cur_act_tag;
+                        litor::kernels::q4_cpu_quant_act(
+                            gu_ak, x_host + (size_t)ti * n_embd,
+                            act_x_pool.data() + (size_t)ti * act_x_stride,
+                            n_embd);
+                    }
+                }
+            }
 
             n_gu_tiles_per_job = (n_ff + gu_tile - 1) / gu_tile;
             n_down_tiles_per_job = (n_embd + down_tile - 1) / down_tile;

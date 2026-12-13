@@ -5,6 +5,7 @@
 #include "litor/core/defaults_026.hpp"
 #include "litor/core/sm120_series.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -19,11 +20,14 @@ __device__ __forceinline__ float h2f(const uint8_t* p) {
     return __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
 }
 __device__ __forceinline__ uint16_t f2bf(float f) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __bfloat16_as_ushort(__float2bfloat16_rn(f));
+#else
     uint32_t u = __float_as_uint(f);
-
     if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64u);
     u += 0x7fffu + ((u >> 16) & 1u);
     return (uint16_t) (u >> 16);
+#endif
 }
 __device__ __forceinline__ void put(uint16_t* o, int i, float v) { o[i] = f2bf(v); }
 struct H16 { uint16_t v; };
@@ -276,8 +280,20 @@ bool dequant_wide_on() {
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
 
-        per_dev[dev] = (major == 6 && minor == 1) || (major == 8 && minor == 6) ||
-                       (major == 8 && minor == 0 && litor::sm80_default_on(nullptr, litor::qwen_defaults_026())) ? 2 : 1;
+        per_dev[dev] = (major == 6 && minor == 1) ||
+                       (major == 8 && minor == 0 ? litor::sm80_default_on(nullptr, litor::qwen_defaults_026()) : major >= 8) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+bool dequant_vec_on() {
+    static int per_dev[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        per_dev[dev] = (major >= 8 || litor::core::tc_sm75_enabled(major, minor)) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
@@ -403,13 +419,8 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         return;
     }
 
-    int dev = 0, cmaj = 0, cmin = 0;
     const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && ((uint64_t) ld * sizeof(T)) % 16 == 0 &&
-                     cudaGetDevice(&dev) == cudaSuccess &&
-                     cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                     cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                     litor::core::tc_sm75_enabled(cmaj, cmin);
-    if (!vec) cudaGetLastError();
+                     dequant_vec_on();
 #define LITOR_DQ(TY)                                                                                     \
     if (vec) dequant_kernel<TY, T, true><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);    \
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);       \

@@ -9,20 +9,25 @@ try
 {
     options o = parse(argc, argv);
 
-#ifdef _WIN32
     {
-        cudaDeviceProp prop{};
-
+        const int cc = ink_device_cc();
+        int sms = 0;
+        {
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+                cudaGetLastError();
+        }
         const char *native = std::getenv("LITOR_INK_NATIVE");
-        g_native_only = cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major >= 7 && native && *native == '1';
+        g_native_only = cc >= 61 && native && *native == '1';
         const char *mma = std::getenv("LITOR_INK_MMA");
-        g_mma = prop.major >= 7 && !(mma && *mma == '0');
+        g_mma = cc >= 61 && !(mma && *mma == '0');
         if (const char *v = std::getenv("LITOR_INK_MMA_MIN"))
             g_mma_min = std::clamp(std::atoi(v), 2, 1024);
 
         const char *win = std::getenv("LITOR_INK_WINDOW");
         g_window = g_mma ? (win ? std::clamp(std::atoi(win), 16, max_window)
-                                : (prop.major >= 8 ? 1024 : 512))
+                                : (cc >= 80 && sms >= 48 ? 2048 : (cc >= 80 ? 1024 : 512)))
                          : 64;
         const char *fuse = std::getenv("LITOR_INK_FUSE");
         const char *in_place = std::getenv("LITOR_INK_INPLACE");
@@ -32,13 +37,14 @@ try
 
         g_fuse = !(fuse && *fuse == '0');
 
+#ifdef _WIN32
         if (!std::getenv("LITOR_Q8_SM60"))
             _putenv_s("LITOR_Q8_SM60", "1");
+#else
+        setenv("LITOR_Q8_SM60", "1", 0);
+#endif
         g_native_only = g_native_only || g_mma;
     }
-#else
-    setenv("LITOR_Q8_SM60", "1", 0);
-#endif
     if (const char *em = std::getenv("LITOR_INK_EXPERT_MIN"))
         g_expert_min = (float)std::atof(em);
     if (const char *cm = std::getenv("LITOR_INK_CORE_MIN"))
@@ -64,6 +70,24 @@ try
             return qwen4::run(file, o);
     }
     model_t m = load_model(file);
+    {
+        int req_u = o.n_used;
+        if (req_u <= 0)
+            if (const char *nu = std::getenv("LITOR_INK_N_USED"))
+                req_u = std::atoi(nu);
+        if (req_u > 0)
+            m.hp.n_used = std::clamp(req_u, 1, std::min(16, m.hp.n_expert));
+        int am = o.expert_norm;
+        if (am < 0)
+            if (const char *am_e = std::getenv("LITOR_INK_ALPHA_MODE"))
+                am = std::atoi(am_e);
+        if (am < 0)
+            am = (m.hp.n_used != m.hp.n_used_train) ? 2 : 0;
+        float ga = o.expert_alpha;
+        if (const char *ga_e = std::getenv("LITOR_INK_GLOBAL_ALPHA"))
+            ga = (float)std::atof(ga_e);
+        ink_set_route_alpha(m.hp.n_used_train, am, ga);
+    }
     const hparams &hp = m.hp;
 
     if (!o.embed_swap.empty())

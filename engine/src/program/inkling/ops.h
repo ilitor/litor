@@ -39,7 +39,7 @@ namespace
         static const bool use_f16_acc = []
         {
             const char *v = std::getenv("LITOR_INK_GEMM16");
-            return v && *v == '1';
+            return ink_device_cc() >= 70 && v && *v == '1';
         }();
         const size_t out_n = (size_t)n_tok * w.n_out;
         if (use_f16_acc && n_tok >= 32 && w.n_out >= 256 && s.mmq_x && out_n * sizeof(u16) <= s.mmq_x_bytes)
@@ -98,12 +98,7 @@ namespace
     {
         if (!g_mma || n_tok < g_mma_min)
             return false;
-        static const bool dense_mmq = []
-        {
-            const char *v = std::getenv("LITOR_INK_DMMQ");
-            return v && *v == '1';
-        }();
-        if (dense_mmq && w.type == 8 && w.n_in % 64 == 0 && w.n_out % 128 == 0)
+        if (ink_dense_mmq_on() && w.type == 8 && w.n_in % 64 == 0 && w.n_out % 128 == 0)
         {
             if (!xq)
             {
@@ -377,7 +372,18 @@ namespace
                               hp.n_conv * hp.n_head_kv};
         }
 
-        const bool side_gate = n_tok <= side_gate_max && fused('G') && fused('q') && !g_trace && !skipped('a') && !skipped('p') && inq[0] && native_path(lay.gate.type) && native_path(lay.wo.type);
+        static const bool side_gate_1_off = []
+        {
+            const char *v = std::getenv("LITOR_INK_SIDE_GATE");
+            if (v && *v)
+                return *v == '0';
+            int dev = 0, sms = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+                cudaGetLastError();
+            return sms >= 48;
+        }();
+        const bool side_gate = n_tok <= side_gate_max && !(n_tok == 1 && side_gate_1_off) && fused('G') && fused('q') && !g_trace && !skipped('a') && !skipped('p') && inq[0] && native_path(lay.gate.type) && native_path(lay.wo.type);
         const bool grouped =
             group_gemvs(lay, s, inq, n_tok, stream, kt, n_kt, &kt_done, side_gate);
         bool x0_ready = false;
@@ -446,6 +452,7 @@ namespace
         kv.v_ring = v.hist_v;
         kv.k_cache = v.k_cache;
         kv.v_cache = v.v_cache;
+        kv.k_pool = lay.swa ? nullptr : v.k_pool;
         kv.kv_q4 = lay.swa ? swa_kv_q4_on(hp) : kv_q4_on(hp);
         kv.kv_q8t = !lay.swa && !kv.kv_q4 && kv_q8t_on(hp);
 
@@ -478,6 +485,7 @@ namespace
         a.rel_bias = lay.rel_bias;
         a.k_cache = v.k_cache;
         a.v_cache = v.v_cache;
+        a.k_pool = kv.k_pool;
         a.scratch = s.attn_scratch;
         a.n_head = hp.n_head;
         a.n_head_kv = hp.n_head_kv;
@@ -511,11 +519,13 @@ namespace
                 kv_b.v_ring = vb.hist_v;
                 kv_b.k_cache = vb.k_cache;
                 kv_b.v_cache = vb.v_cache;
+                kv_b.k_pool = lay.swa ? nullptr : vb.k_pool;
                 ink_attn ab = a;
                 ab.store = fused('s');
                 ab.kv = kv_b;
                 ab.k_cache = vb.k_cache;
                 ab.v_cache = vb.v_cache;
+                ab.k_pool = kv_b.k_pool;
                 ab.ring_rows = vb.ring;
                 ab.out_q = nullptr;
                 ab.warp_decode = fused('w');
@@ -754,29 +764,38 @@ namespace
                                 hp.situ_lb, stream, w_prune);
                 if (!ink_expert_mmq(r.dev, true, s.order, s.bounds, actq, 1, gu,
                                     hp.n_expert, pairs, s.mmq_x, stream))
-                    throw std::runtime_error("ink_expert_mmq: the down matrices' "
-                                             "shapes are not covered");
+                {
+                    if (ink_device_cc() >= 70)
+                        throw std::runtime_error("ink_expert_mmq: the down matrices' "
+                                                 "shapes are not covered");
+                    ink_expert_group(ids, s.order, s.lead, pairs, stream);
+                    ink_expert_rows(r.dev, true, ids, s.order, s.lead, actq, gu,
+                                    pairs, hp.n_used, s.miss, stream);
+                }
                 ink_expert_sum(r.dev, ids, s.weights_dev + pair, gu, to, count,
                                hp.n_used, stream);
                 return;
             }
-            ink_to_f16(f + (size_t)first * hp.n_embd, s.x16,
-                       (size_t)count * hp.n_embd, stream);
-            if (ink_expert_mma(r.dev, false, s.order, s.bounds, s.x16, hp.n_used,
-                               gu, hp.n_expert, count, stream))
+            if (ink_device_cc() >= 70)
             {
-                ink_expert_situ_f16(r.dev, ids, gu, s.act16, pairs, hp.situ_beta,
-                                    hp.situ_lb, stream, w_prune);
-                if (ink_expert_mma(r.dev, true, s.order, s.bounds, s.act16, 1, gu,
-                                   hp.n_expert, count, stream))
+                ink_to_f16(f + (size_t)first * hp.n_embd, s.x16,
+                           (size_t)count * hp.n_embd, stream);
+                if (ink_expert_mma(r.dev, false, s.order, s.bounds, s.x16, hp.n_used,
+                                   gu, hp.n_expert, count, stream))
                 {
-                    ink_expert_sum(r.dev, ids, s.weights_dev + pair, gu, to, count,
-                                   hp.n_used, stream);
-                    return;
+                    ink_expert_situ_f16(r.dev, ids, gu, s.act16, pairs, hp.situ_beta,
+                                        hp.situ_lb, stream, w_prune);
+                    if (ink_expert_mma(r.dev, true, s.order, s.bounds, s.act16, 1, gu,
+                                       hp.n_expert, count, stream))
+                    {
+                        ink_expert_sum(r.dev, ids, s.weights_dev + pair, gu, to, count,
+                                       hp.n_used, stream);
+                        return;
+                    }
                 }
+                throw std::runtime_error(
+                    "ink_expert_mma: this layer's shapes or types are not covered");
             }
-            throw std::runtime_error(
-                "ink_expert_mma: this layer's shapes or types are not covered");
         }
 
         ink_expert_group(ids, s.order, s.lead, pairs, stream);

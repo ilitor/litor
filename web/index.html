@@ -46,7 +46,7 @@
       </div>
       <button class="update-pill" id="update-pill" type="button" hidden aria-haspopup="dialog" aria-controls="update-modal" data-tip="Nueva actualización de LITOR disponible" data-i18n-tip="update.pill_tip">
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7"/></svg>
-        <span class="mono" id="update-pill-ver">v0.0.5</span>
+        <span class="mono" id="update-pill-ver">v0.0.6</span>
       </button>
       <button class="lang-btn" id="lang-btn" type="button" aria-haspopup="dialog" aria-controls="lang-modal" aria-label="Idioma" data-i18n-aria="top.lang_aria" data-tip="Idioma de la interfaz (EN / ES / PT)" data-i18n-tip="top.lang_tip">
         <span class="lang-btn__flag" id="lang-btn-flag" aria-hidden="true"></span>
@@ -450,10 +450,11 @@
           <label class="turbo-toggle" for="qd-turbo">
             <input type="checkbox" id="qd-turbo">
             <span class="turbo-toggle__body">
-              <span class="turbo-toggle__head"><strong data-i18n="turbo.short_title">Modo Turbo</strong><span class="turbo-pill" data-i18n="turbo.short_pill">poda smart + Q4/Q5</span></span>
-              <span class="turbo-toggle__sub" data-i18n="turbo.short_sub">Acelera decode y prefill en Inkling con mínima pérdida. Apagado = 100% lossless.</span>
+              <span class="turbo-toggle__head"><strong data-i18n="turbo.short_title">Modo Turbo</strong><span class="turbo-pill" data-i18n="turbo.short_pill">no lossless</span></span>
+              <span class="turbo-toggle__sub" data-i18n="turbo.short_sub">Poda L2-RMS en expertos MoE y spec 5 para subir tok/s. Apagado = 100% lossless.</span>
             </span>
           </label>
+          <div class="turbo-warn" id="qd-turbo-warn" role="status" hidden data-i18n="turbo.warn">Aviso: Modo Turbo no es lossless. Usa poda aproximada de expertos MoE con renormalización L2 para maximizar tok/s. Desactivalo para salida 100% lossless.</div>
         </div>
       </div>
       <div class="quick-drawer__foot">
@@ -660,10 +661,11 @@
             <label class="turbo-toggle" for="p-turbo">
               <input type="checkbox" id="p-turbo">
               <span class="turbo-toggle__body">
-                <span class="turbo-toggle__head"><strong data-i18n="turbo.full_title">Modo Turbo (poda inteligente + recuantización de atención)</strong><span class="turbo-pill" data-i18n="turbo.full_pill">altos tok/s</span></span>
-                <span class="turbo-toggle__sub" data-i18n="turbo.full_sub">Ruteo por capas renormalizado + salto en capas externas + compactación NVFP4 en Inkling MoE (y spec 5 en Bonsai). Desactivado = 100% lossless.</span>
+                <span class="turbo-toggle__head"><strong data-i18n="turbo.full_title">Modo Turbo (aproximado, no lossless)</strong><span class="turbo-pill" data-i18n="turbo.full_pill">no lossless</span></span>
+                <span class="turbo-toggle__sub" data-i18n="turbo.full_sub">Poda L2-RMS en capas medias + cap cold + spec 5 en Qwen4/Swift-Qwen4, compactación NVFP4 + poda L2 en Inkling-2 y spec 5 en Ternary-Bonsai. Desactivado = 100% lossless.</span>
               </span>
             </label>
+            <div class="turbo-warn" id="p-turbo-warn" role="status" hidden data-i18n="turbo.warn">Aviso: Modo Turbo no es lossless. Usa poda aproximada de expertos MoE con renormalización L2 para maximizar tok/s. Desactivalo para salida 100% lossless.</div>
           </div>
 
           <div class="rp-block rp-apply-wrap">
@@ -688,7 +690,7 @@
             <div class="upd-strip__info">
               <span class="upd-strip__title" data-i18n="update.panel_title">Actualizaciones de LITOR</span>
               <span class="upd-strip__meta mono">
-                <span id="p-upd-ver">v0.0.5</span>
+                <span id="p-upd-ver">v0.0.6</span>
                 <span aria-hidden="true">·</span>
                 <span class="upd-strip__st" id="p-upd-status" data-st="ok" data-i18n="update.status_up_to_date">Al día</span>
               </span>
@@ -764,6 +766,7 @@
           </div>
           <select class="field-in hub-sel" id="hub-preset" aria-label="Filtro">
             <option value="recommended" selected data-i18n="hub.preset.rec">Recomendados LITOR</option>
+            <option value="qwen4">Qwen4 / Swift-Qwen4</option>
             <option value="inkling">Inkling-2</option>
             <option value="qwen35">Ternary-Bonsai / Qwen3.5</option>
             <option value="embed">Mistral Embed</option>
@@ -977,12 +980,12 @@
     <div class="upd-vers">
       <div class="upd-ver">
         <span class="upd-ver__k" data-i18n="update.cur_ver">Instalada</span>
-        <strong class="mono" id="upd-cur-ver">v0.0.5</strong>
+        <strong class="mono" id="upd-cur-ver">v0.0.6</strong>
       </div>
       <span class="upd-arrow mono" aria-hidden="true">-&gt;</span>
       <div class="upd-ver upd-ver--new">
         <span class="upd-ver__k" data-i18n="update.new_ver">Última versión</span>
-        <strong class="mono" id="upd-new-ver">v0.0.5</strong>
+        <strong class="mono" id="upd-new-ver">v0.0.6</strong>
       </div>
     </div>
     <div class="upd-meta mono muted" id="upd-meta"></div>

@@ -1092,15 +1092,27 @@ fn dot_iq2_s(const block_iq2_s *x, int nb, const void *const *act, int nt,
         res[t] = hsum8(acc[t]);
 }
 
-il fn unpack_iq3_xxs_sub(const block_iq3_xxs &b, int h, __m256i one8,
+il fn hsum4_i32_8(__m256i v0, __m256i v1, __m256i v2,
+                  __m256i v3) noexcept -> __m128i
+{
+    const __m256i t01 = _mm256_hadd_epi32(v0, v1);
+    const __m256i t23 = _mm256_hadd_epi32(v2, v3);
+    const __m256i t = _mm256_hadd_epi32(t01, t23);
+    return _mm_add_epi32(_mm256_castsi256_si128(t),
+                         _mm256_extracti128_si256(t, 1));
+}
+
+il fn unpack_iq3_xxs_raw(const u8 *qs, const u8 *aux, int h, __m256i one8,
                          __m256i &g, __m256i &sgn) noexcept -> int
 {
-    const __m256i idx =
-        _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(b.qs + 8 * h)));
-    g = _mm256_i32gather_epi32(reinterpret_cast<const int *>(iq3xxs_grid), idx,
-                               4);
+    const u8 *q3 = qs + 8 * h;
+    g = _mm256_set_epi32(
+        (int)iq3xxs_grid[q3[7]], (int)iq3xxs_grid[q3[6]],
+        (int)iq3xxs_grid[q3[5]], (int)iq3xxs_grid[q3[4]],
+        (int)iq3xxs_grid[q3[3]], (int)iq3xxs_grid[q3[2]],
+        (int)iq3xxs_grid[q3[1]], (int)iq3xxs_grid[q3[0]]);
     u32 aux32 = 0;
-    std::memcpy(&aux32, b.qs + 64 + 4 * h, 4);
+    std::memcpy(&aux32, aux + 4 * h, 4);
     const u8 sb[4] = {
         ksigns_iq2xs[(aux32 >> 0) & 127],
         ksigns_iq2xs[(aux32 >> 7) & 127],
@@ -1110,42 +1122,133 @@ il fn unpack_iq3_xxs_sub(const block_iq3_xxs &b, int h, __m256i one8,
     return (int)(aux32 >> 28);
 }
 
-fn dot_iq3_xxs(const block_iq3_xxs *x, int nb, const void *const *act, int nt,
-               float *res) -> void
+il fn unpack_iq3_xxs_sub(const block_iq3_xxs &b, int h, __m256i one8,
+                         __m256i &g, __m256i &sgn) noexcept -> int
+{
+    return unpack_iq3_xxs_raw(b.qs, b.qs + 64, h, one8, g, sgn);
+}
+
+il fn scale_iq3_xxs_4(__m128i sums, const int ls[4], i32 *dst) noexcept -> void
+{
+    alignas(16) i32 s[4];
+    _mm_store_si128((__m128i *)s, sums);
+    for (int k = 0; k < 4; ++k)
+        dst[k] = (ls[k] * s[k] + s[k] / 2) / 2;
+}
+
+template <bool P2>
+il fn iq3_xxs_blk_ptrs(const u8 *row, int i, const u8 *&qs, const u8 *&aux,
+                       u16 &d) noexcept -> void
+{
+    if constexpr (P2)
+    {
+        const u8 *p2 = row + (std::size_t)(i >> 1) * 196;
+        const int b1 = i & 1;
+        qs = p2 + b1 * 64;
+        aux = p2 + 128 + b1 * 32;
+        std::memcpy(&d, p2 + 192 + 2 * b1, 2);
+    }
+    else
+    {
+        const auto *b = reinterpret_cast<const block_iq3_xxs *>(row) + i;
+        qs = b->qs;
+        aux = b->qs + 64;
+        d = b->d;
+    }
+}
+
+template <bool P2>
+il fn dot_iq3_xxs_impl(const u8 *x, int nb, const void *const *act, int nt,
+                       float *res) -> void
 {
     const __m256i one8 = _mm256_set1_epi8(1);
     const __m256i ones = _mm256_set1_epi16(1);
+    if (nt == 1)
+    {
+        const auto *y0 = static_cast<const blk_q8_1 *>(act[0]);
+        __m256 acc0 = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i)
+        {
+            const u8 *qs = nullptr, *aux = nullptr;
+            u16 dh = 0;
+            iq3_xxs_blk_ptrs<P2>(x, i, qs, aux, dh);
+            const float xd = h2f(dh);
+            alignas(32) i32 si[8];
+            alignas(16) u16 yd[8];
+            __m256i pv[4];
+            int ls[4];
+            for (int q = 0; q < 2; ++q)
+            {
+                for (int k = 0; k < 4; ++k)
+                {
+                    const int h = 4 * q + k;
+                    __m256i g, sgn;
+                    ls[k] = unpack_iq3_xxs_raw(qs, aux, h, one8, g, sgn);
+                    const auto *yh = y0 + 8 * i + h;
+                    yd[h] = yh->d;
+                    const __m256i yv =
+                        _mm256_loadu_si256((const __m256i *)yh->qs);
+                    pv[k] = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(g, _mm256_sign_epi8(yv, sgn)),
+                        ones);
+                }
+                scale_iq3_xxs_4(hsum4_i32_8(pv[0], pv[1], pv[2], pv[3]), ls,
+                                si + 4 * q);
+            }
+            const __m256 dy =
+                _mm256_cvtph_ps(_mm_load_si128((const __m128i *)yd));
+            acc0 = _mm256_fmadd_ps(
+                _mm256_mul_ps(_mm256_set1_ps(xd), dy),
+                _mm256_cvtepi32_ps(_mm256_load_si256((const __m256i *)si)),
+                acc0);
+        }
+        res[0] = hsum8(acc0);
+        return;
+    }
     __m256 acc[max_nt];
     for (int t = 0; t < nt; ++t)
         acc[t] = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i)
     {
-        const float xd = h2f(x[i].d);
+        const u8 *qs = nullptr, *aux = nullptr;
+        u16 dh = 0;
+        iq3_xxs_blk_ptrs<P2>(x, i, qs, aux, dh);
+        const float xd = h2f(dh);
         alignas(32) i32 si[max_nt][8];
         alignas(16) u16 yd[max_nt][8];
-        for (int h = 0; h < 8; ++h)
+        for (int q = 0; q < 2; ++q)
         {
-            __m256i g, sgn;
-            const int ls = unpack_iq3_xxs_sub(x[i], h, one8, g, sgn);
+            __m256i g[4], sgn[4];
+            int ls[4];
+            for (int k = 0; k < 4; ++k)
+                ls[k] = unpack_iq3_xxs_raw(qs, aux, 4 * q + k, one8, g[k],
+                                           sgn[k]);
             for (int t = 0; t < nt; ++t)
             {
-                const auto *yh =
-                    static_cast<const blk_q8_1 *>(act[t]) + 8 * i + h;
-                yd[t][h] = yh->d;
-                const __m256i yv = _mm256_loadu_si256((const __m256i *)yh->qs);
-                const int sumi = hsum_i32_8(_mm256_madd_epi16(
-                    _mm256_maddubs_epi16(g, _mm256_sign_epi8(yv, sgn)), ones));
-                si[t][h] = (ls * sumi + sumi / 2) / 2;
+                const auto *yb =
+                    static_cast<const blk_q8_1 *>(act[t]) + 8 * i + 4 * q;
+                __m256i pv[4];
+                for (int k = 0; k < 4; ++k)
+                {
+                    yd[t][4 * q + k] = yb[k].d;
+                    const __m256i yv =
+                        _mm256_loadu_si256((const __m256i *)yb[k].qs);
+                    pv[k] = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(g[k], _mm256_sign_epi8(yv, sgn[k])),
+                        ones);
+                }
+                scale_iq3_xxs_4(hsum4_i32_8(pv[0], pv[1], pv[2], pv[3]), ls,
+                                si[t] + 4 * q);
             }
         }
         const __m256 vxd = _mm256_set1_ps(xd);
         for (int t = 0; t < nt; ++t)
         {
             const __m256 dy =
-                _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)yd[t]));
+                _mm256_cvtph_ps(_mm_load_si128((const __m128i *)yd[t]));
             acc[t] = _mm256_fmadd_ps(
                 _mm256_mul_ps(vxd, dy),
-                _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)si[t])),
+                _mm256_cvtepi32_ps(_mm256_load_si256((const __m256i *)si[t])),
                 acc[t]);
         }
     }
@@ -1153,12 +1256,68 @@ fn dot_iq3_xxs(const block_iq3_xxs *x, int nb, const void *const *act, int nt,
         res[t] = hsum8(acc[t]);
 }
 
-fn dot_pair_iq3_xxs(const block_iq3_xxs *xg, const block_iq3_xxs *xu, int nb,
-                    const void *const *act, int nt, float *rg,
-                    float *ru) -> void
+template <bool P2>
+il fn dot_pair_iq3_xxs_impl(const u8 *xg, const u8 *xu, int nb,
+                            const void *const *act, int nt, float *rg,
+                            float *ru) -> void
 {
     const __m256i one8 = _mm256_set1_epi8(1);
     const __m256i ones = _mm256_set1_epi16(1);
+    if (nt == 1)
+    {
+        const auto *y0 = static_cast<const blk_q8_1 *>(act[0]);
+        __m256 g_acc0 = _mm256_setzero_ps(), u_acc0 = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i)
+        {
+            const u8 *gqs = nullptr, *gaux = nullptr;
+            const u8 *uqs = nullptr, *uaux = nullptr;
+            u16 gdh = 0, udh = 0;
+            iq3_xxs_blk_ptrs<P2>(xg, i, gqs, gaux, gdh);
+            iq3_xxs_blk_ptrs<P2>(xu, i, uqs, uaux, udh);
+            const float g_xd = h2f(gdh), u_xd = h2f(udh);
+            alignas(32) i32 g_si[8], u_si[8];
+            alignas(16) u16 yd[8];
+            for (int q = 0; q < 2; ++q)
+            {
+                __m256i gp[4], up[4];
+                int gls[4], uls[4];
+                for (int k = 0; k < 4; ++k)
+                {
+                    const int h = 4 * q + k;
+                    __m256i gg, gsgn, ug, usgn;
+                    gls[k] = unpack_iq3_xxs_raw(gqs, gaux, h, one8, gg, gsgn);
+                    uls[k] = unpack_iq3_xxs_raw(uqs, uaux, h, one8, ug, usgn);
+                    const auto *yh = y0 + 8 * i + h;
+                    yd[h] = yh->d;
+                    const __m256i yv =
+                        _mm256_loadu_si256((const __m256i *)yh->qs);
+                    gp[k] = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(gg, _mm256_sign_epi8(yv, gsgn)),
+                        ones);
+                    up[k] = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(ug, _mm256_sign_epi8(yv, usgn)),
+                        ones);
+                }
+                scale_iq3_xxs_4(hsum4_i32_8(gp[0], gp[1], gp[2], gp[3]), gls,
+                                g_si + 4 * q);
+                scale_iq3_xxs_4(hsum4_i32_8(up[0], up[1], up[2], up[3]), uls,
+                                u_si + 4 * q);
+            }
+            const __m256 dy =
+                _mm256_cvtph_ps(_mm_load_si128((const __m128i *)yd));
+            g_acc0 = _mm256_fmadd_ps(
+                _mm256_mul_ps(_mm256_set1_ps(g_xd), dy),
+                _mm256_cvtepi32_ps(_mm256_load_si256((const __m256i *)g_si)),
+                g_acc0);
+            u_acc0 = _mm256_fmadd_ps(
+                _mm256_mul_ps(_mm256_set1_ps(u_xd), dy),
+                _mm256_cvtepi32_ps(_mm256_load_si256((const __m256i *)u_si)),
+                u_acc0);
+        }
+        rg[0] = hsum8(g_acc0);
+        ru[0] = hsum8(u_acc0);
+        return;
+    }
     __m256 g_acc[max_nt], u_acc[max_nt];
     for (int t = 0; t < nt; ++t)
     {
@@ -1167,28 +1326,49 @@ fn dot_pair_iq3_xxs(const block_iq3_xxs *xg, const block_iq3_xxs *xu, int nb,
     }
     for (int i = 0; i < nb; ++i)
     {
-        const float g_xd = h2f(xg[i].d), u_xd = h2f(xu[i].d);
+        const u8 *gqs = nullptr, *gaux = nullptr;
+        const u8 *uqs = nullptr, *uaux = nullptr;
+        u16 gdh = 0, udh = 0;
+        iq3_xxs_blk_ptrs<P2>(xg, i, gqs, gaux, gdh);
+        iq3_xxs_blk_ptrs<P2>(xu, i, uqs, uaux, udh);
+        const float g_xd = h2f(gdh), u_xd = h2f(udh);
         alignas(32) i32 g_si[max_nt][8], u_si[max_nt][8];
         alignas(16) u16 yd[max_nt][8];
-        for (int h = 0; h < 8; ++h)
+        for (int q = 0; q < 2; ++q)
         {
-            __m256i gg, gsgn, ug, usgn;
-            const int gls = unpack_iq3_xxs_sub(xg[i], h, one8, gg, gsgn);
-            const int uls = unpack_iq3_xxs_sub(xu[i], h, one8, ug, usgn);
+            __m256i gg[4], gsgn[4], ug[4], usgn[4];
+            int gls[4], uls[4];
+            for (int k = 0; k < 4; ++k)
+            {
+                const int h = 4 * q + k;
+                gls[k] =
+                    unpack_iq3_xxs_raw(gqs, gaux, h, one8, gg[k], gsgn[k]);
+                uls[k] =
+                    unpack_iq3_xxs_raw(uqs, uaux, h, one8, ug[k], usgn[k]);
+            }
             for (int t = 0; t < nt; ++t)
             {
-                const auto *yh =
-                    static_cast<const blk_q8_1 *>(act[t]) + 8 * i + h;
-                yd[t][h] = yh->d;
-                const __m256i yv = _mm256_loadu_si256((const __m256i *)yh->qs);
-                const int gsum = hsum_i32_8(_mm256_madd_epi16(
-                    _mm256_maddubs_epi16(gg, _mm256_sign_epi8(yv, gsgn)),
-                    ones));
-                const int usum = hsum_i32_8(_mm256_madd_epi16(
-                    _mm256_maddubs_epi16(ug, _mm256_sign_epi8(yv, usgn)),
-                    ones));
-                g_si[t][h] = (gls * gsum + gsum / 2) / 2;
-                u_si[t][h] = (uls * usum + usum / 2) / 2;
+                const auto *yb =
+                    static_cast<const blk_q8_1 *>(act[t]) + 8 * i + 4 * q;
+                __m256i gp[4], up[4];
+                for (int k = 0; k < 4; ++k)
+                {
+                    yd[t][4 * q + k] = yb[k].d;
+                    const __m256i yv =
+                        _mm256_loadu_si256((const __m256i *)yb[k].qs);
+                    gp[k] = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(gg[k],
+                                             _mm256_sign_epi8(yv, gsgn[k])),
+                        ones);
+                    up[k] = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(ug[k],
+                                             _mm256_sign_epi8(yv, usgn[k])),
+                        ones);
+                }
+                scale_iq3_xxs_4(hsum4_i32_8(gp[0], gp[1], gp[2], gp[3]), gls,
+                                g_si[t] + 4 * q);
+                scale_iq3_xxs_4(hsum4_i32_8(up[0], up[1], up[2], up[3]), uls,
+                                u_si[t] + 4 * q);
             }
         }
         const __m256 vg_xd = _mm256_set1_ps(g_xd);
@@ -1196,14 +1376,14 @@ fn dot_pair_iq3_xxs(const block_iq3_xxs *xg, const block_iq3_xxs *xu, int nb,
         for (int t = 0; t < nt; ++t)
         {
             const __m256 dy =
-                _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)yd[t]));
+                _mm256_cvtph_ps(_mm_load_si128((const __m128i *)yd[t]));
             g_acc[t] = _mm256_fmadd_ps(
                 _mm256_mul_ps(vg_xd, dy),
-                _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)g_si[t])),
+                _mm256_cvtepi32_ps(_mm256_load_si256((const __m256i *)g_si[t])),
                 g_acc[t]);
             u_acc[t] = _mm256_fmadd_ps(
                 _mm256_mul_ps(vu_xd, dy),
-                _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)u_si[t])),
+                _mm256_cvtepi32_ps(_mm256_load_si256((const __m256i *)u_si[t])),
                 u_acc[t]);
         }
     }
@@ -1214,38 +1394,86 @@ fn dot_pair_iq3_xxs(const block_iq3_xxs *xg, const block_iq3_xxs *xu, int nb,
     }
 }
 
-il fn unpack_iq3_s_sub(const block_iq3_s &b, int h, __m256i bit_m,
-                       __m256i c256, __m256i one8, __m256i &g, __m256i &sgn,
-                       __m256i &sc) noexcept -> void
+fn dot_iq3_xxs(const block_iq3_xxs *x, int nb, const void *const *act, int nt,
+               float *res) -> void
 {
-    const __m256i lo =
-        _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(b.qs + 8 * h)));
-    const __m256i vqh = _mm256_set1_epi32((int)b.qh[h]);
-    const __m256i hi = _mm256_and_si256(
-        _mm256_cmpeq_epi32(_mm256_and_si256(vqh, bit_m), bit_m), c256);
-    g = _mm256_i32gather_epi32(reinterpret_cast<const int *>(iq3s_grid),
-                               _mm256_or_si256(lo, hi), 4);
-    sgn = _mm256_or_si256(bytes_from_bits32(b.signs + 4 * h), one8);
-    const int ls = 1 + 2 * ((b.scales[h >> 1] >> (4 * (h & 1))) & 0x0f);
+    dot_iq3_xxs_impl<false>(reinterpret_cast<const u8 *>(x), nb, act, nt, res);
+}
+
+fn dot_pair_iq3_xxs(const block_iq3_xxs *xg, const block_iq3_xxs *xu, int nb,
+                    const void *const *act, int nt, float *rg,
+                    float *ru) -> void
+{
+    dot_pair_iq3_xxs_impl<false>(reinterpret_cast<const u8 *>(xg),
+                                 reinterpret_cast<const u8 *>(xu), nb, act, nt,
+                                 rg, ru);
+}
+
+il fn unpack_iq3_s_raw(const u8 *qs, const u8 *qh_p, const u8 *signs,
+                       const u8 *scales, int h, __m256i one8, __m256i &g,
+                       __m256i &sgn, __m256i &sc) noexcept -> void
+{
+    const u8 *q3 = qs + 8 * h;
+    const u32 qh = (u32)qh_p[h];
+    g = _mm256_set_epi32(
+        (int)iq3s_grid[q3[7] | (((qh >> 7) & 1u) << 8)],
+        (int)iq3s_grid[q3[6] | (((qh >> 6) & 1u) << 8)],
+        (int)iq3s_grid[q3[5] | (((qh >> 5) & 1u) << 8)],
+        (int)iq3s_grid[q3[4] | (((qh >> 4) & 1u) << 8)],
+        (int)iq3s_grid[q3[3] | (((qh >> 3) & 1u) << 8)],
+        (int)iq3s_grid[q3[2] | (((qh >> 2) & 1u) << 8)],
+        (int)iq3s_grid[q3[1] | (((qh >> 1) & 1u) << 8)],
+        (int)iq3s_grid[q3[0] | (((qh >> 0) & 1u) << 8)]);
+    sgn = _mm256_or_si256(bytes_from_bits32(signs + 4 * h), one8);
+    const int ls = 1 + 2 * ((scales[h >> 1] >> (4 * (h & 1))) & 0x0f);
     sc = _mm256_set1_epi16((i16)ls);
 }
 
-fn dot_iq3_s(const block_iq3_s *x, int nb, const void *const *act, int nt,
-             float *res) -> void
+template <bool P2>
+il fn iq3_s_blk_ptrs(const u8 *row, int i, const u8 *&qs, const u8 *&qh,
+                     const u8 *&signs, const u8 *&scales,
+                     u16 &d) noexcept -> void
 {
-    const __m256i bit_m = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
-    const __m256i c256 = _mm256_set1_epi32(0x100);
+    if constexpr (P2)
+    {
+        const u8 *p2 = row + (std::size_t)(i >> 1) * 220;
+        const int b1 = i & 1;
+        qs = p2 + b1 * 64;
+        signs = p2 + 128 + b1 * 32;
+        qh = p2 + 192 + b1 * 8;
+        scales = p2 + 208 + b1 * 4;
+        std::memcpy(&d, p2 + 216 + 2 * b1, 2);
+    }
+    else
+    {
+        const auto *b = reinterpret_cast<const block_iq3_s *>(row) + i;
+        qs = b->qs;
+        qh = b->qh;
+        signs = b->signs;
+        scales = b->scales;
+        d = b->d;
+    }
+}
+
+template <bool P2>
+il fn dot_iq3_s_impl(const u8 *x, int nb, const void *const *act, int nt,
+                     float *res) -> void
+{
     const __m256i one8 = _mm256_set1_epi8(1);
     __m256 acc[max_nt];
     for (int t = 0; t < nt; ++t)
         acc[t] = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i)
     {
-        const float xd = h2f(x[i].d);
+        const u8 *qs = nullptr, *qh = nullptr, *signs = nullptr,
+                 *scales = nullptr;
+        u16 dh = 0;
+        iq3_s_blk_ptrs<P2>(x, i, qs, qh, signs, scales, dh);
+        const float xd = h2f(dh);
         for (int h = 0; h < 8; ++h)
         {
             __m256i g, sgn, sc;
-            unpack_iq3_s_sub(x[i], h, bit_m, c256, one8, g, sgn, sc);
+            unpack_iq3_s_raw(qs, qh, signs, scales, h, one8, g, sgn, sc);
             acc_single_q8_1(xd, g, sgn, sc, 8 * i + h, act, nt, acc);
         }
     }
@@ -1253,11 +1481,11 @@ fn dot_iq3_s(const block_iq3_s *x, int nb, const void *const *act, int nt,
         res[t] = hsum8(acc[t]);
 }
 
-fn dot_pair_iq3_s(const block_iq3_s *xg, const block_iq3_s *xu, int nb,
-                  const void *const *act, int nt, float *rg, float *ru) -> void
+template <bool P2>
+il fn dot_pair_iq3_s_impl(const u8 *xg, const u8 *xu, int nb,
+                          const void *const *act, int nt, float *rg,
+                          float *ru) -> void
 {
-    const __m256i bit_m = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
-    const __m256i c256 = _mm256_set1_epi32(0x100);
     const __m256i one8 = _mm256_set1_epi8(1);
     __m256 g_acc[max_nt], u_acc[max_nt];
     for (int t = 0; t < nt; ++t)
@@ -1267,12 +1495,19 @@ fn dot_pair_iq3_s(const block_iq3_s *xg, const block_iq3_s *xu, int nb,
     }
     for (int i = 0; i < nb; ++i)
     {
-        const float g_xd = h2f(xg[i].d), u_xd = h2f(xu[i].d);
+        const u8 *gqs = nullptr, *gqh = nullptr, *gsg = nullptr,
+                 *gsc_p = nullptr;
+        const u8 *uqs = nullptr, *uqh = nullptr, *usg = nullptr,
+                 *usc_p = nullptr;
+        u16 gdh = 0, udh = 0;
+        iq3_s_blk_ptrs<P2>(xg, i, gqs, gqh, gsg, gsc_p, gdh);
+        iq3_s_blk_ptrs<P2>(xu, i, uqs, uqh, usg, usc_p, udh);
+        const float g_xd = h2f(gdh), u_xd = h2f(udh);
         for (int h = 0; h < 8; ++h)
         {
             __m256i gg, gsgn, gsc, ug, usgn, usc;
-            unpack_iq3_s_sub(xg[i], h, bit_m, c256, one8, gg, gsgn, gsc);
-            unpack_iq3_s_sub(xu[i], h, bit_m, c256, one8, ug, usgn, usc);
+            unpack_iq3_s_raw(gqs, gqh, gsg, gsc_p, h, one8, gg, gsgn, gsc);
+            unpack_iq3_s_raw(uqs, uqh, usg, usc_p, h, one8, ug, usgn, usc);
             acc_pair_q8_1(g_xd, gg, gsgn, gsc, u_xd, ug, usgn, usc, 8 * i + h,
                           act, nt, g_acc, u_acc);
         }
@@ -1282,6 +1517,20 @@ fn dot_pair_iq3_s(const block_iq3_s *xg, const block_iq3_s *xu, int nb,
         rg[t] = hsum8(g_acc[t]);
         ru[t] = hsum8(u_acc[t]);
     }
+}
+
+fn dot_iq3_s(const block_iq3_s *x, int nb, const void *const *act, int nt,
+             float *res) -> void
+{
+    dot_iq3_s_impl<false>(reinterpret_cast<const u8 *>(x), nb, act, nt, res);
+}
+
+fn dot_pair_iq3_s(const block_iq3_s *xg, const block_iq3_s *xu, int nb,
+                  const void *const *act, int nt, float *rg, float *ru) -> void
+{
+    dot_pair_iq3_s_impl<false>(reinterpret_cast<const u8 *>(xg),
+                               reinterpret_cast<const u8 *>(xu), nb, act, nt,
+                               rg, ru);
 }
 
 fn dot_iq1_s(const block_iq1_s *x, int nb, const void *const *act, int nt,
@@ -1410,6 +1659,9 @@ il fn dot_dispatch(int ty, const u8 *row, int n, const void *const *act, int nt,
         dot_iq3_xxs(reinterpret_cast<const block_iq3_xxs *>(row), n / 256, act,
                     nt, res);
         break;
+    case 158:
+        dot_iq3_xxs_impl<true>(row, n / 256, act, nt, res);
+        break;
     case 19:
         dot_iq1_s(reinterpret_cast<const block_iq1_s *>(row), n / 256, act, nt,
                   res);
@@ -1417,6 +1669,9 @@ il fn dot_dispatch(int ty, const u8 *row, int n, const void *const *act, int nt,
     case 21:
         dot_iq3_s(reinterpret_cast<const block_iq3_s *>(row), n / 256, act, nt,
                   res);
+        break;
+    case 161:
+        dot_iq3_s_impl<true>(row, n / 256, act, nt, res);
         break;
     case 22:
         dot_iq2_s(reinterpret_cast<const block_iq2_s *>(row), n / 256, act, nt,
@@ -1449,6 +1704,9 @@ il fn dot_pair_dispatch(int ty, const u8 *gp, const u8 *up, int n,
                          reinterpret_cast<const block_iq3_xxs *>(up), n / 256,
                          act, nt, rg, ru);
         break;
+    case 158:
+        dot_pair_iq3_xxs_impl<true>(gp, up, n / 256, act, nt, rg, ru);
+        break;
     case 20:
         dot_pair_iq4_nl(reinterpret_cast<const blk_iq4_nl *>(gp),
                         reinterpret_cast<const blk_iq4_nl *>(up), n / 32, act,
@@ -1458,6 +1716,9 @@ il fn dot_pair_dispatch(int ty, const u8 *gp, const u8 *up, int n,
         dot_pair_iq3_s(reinterpret_cast<const block_iq3_s *>(gp),
                        reinterpret_cast<const block_iq3_s *>(up), n / 256, act,
                        nt, rg, ru);
+        break;
+    case 161:
+        dot_pair_iq3_s_impl<true>(gp, up, n / 256, act, nt, rg, ru);
         break;
     case 23:
         dot_pair_iq4_xs(reinterpret_cast<const blk_iq4_xs *>(gp),
@@ -1476,13 +1737,15 @@ il fn dot_pair_dispatch(int ty, const u8 *gp, const u8 *up, int n,
 fn q4_cpu_type_ok(int ty) noexcept -> bool
 {
     return ty == 12 || ty == 13 || ty == 14 || ty == 16 || ty == 17 ||
-           ty == 18 || ty == 19 || ty == 20 || ty == 21 || ty == 22 ||
-           ty == 23 || ty == 29 || ty == 8 || ty == 2 || ty == 7;
+           ty == 18 || ty == 158 || ty == 19 || ty == 20 || ty == 21 ||
+           ty == 161 || ty == 22 || ty == 23 || ty == 29 || ty == 8 ||
+           ty == 2 || ty == 7;
 }
 
 fn q4_cpu_act_kind(int ty) noexcept -> int
 {
-    if (ty == 7 || ty == 18 || ty == 20 || ty == 21 || ty == 23)
+    if (ty == 7 || ty == 18 || ty == 158 || ty == 20 || ty == 21 ||
+        ty == 161 || ty == 23)
         return 3;
     if (ty == 12 || ty == 13 || ty == 14 || ty == 16 || ty == 17 ||
         ty == 19 || ty == 22 || ty == 29)

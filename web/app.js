@@ -1162,8 +1162,11 @@ function renderKvBoxes(box, lbl, wrap) {
 }
 
 function renderAllRuntime() {
-  if ($("qd-turbo")) $("qd-turbo").checked = Boolean(draft.turbo);
-  if ($("p-turbo")) $("p-turbo").checked = Boolean(draft.turbo);
+  const turboOn = Boolean(draft.turbo);
+  if ($("qd-turbo")) $("qd-turbo").checked = turboOn;
+  if ($("p-turbo")) $("p-turbo").checked = turboOn;
+  if ($("qd-turbo-warn")) $("qd-turbo-warn").hidden = !turboOn;
+  if ($("p-turbo-warn")) $("p-turbo-warn").hidden = !turboOn;
   renderKvBoxes($("qd-kv"), $("qd-kv-lbl"), $("qd-kv-wrap"));
   renderKvBoxes($("p-kv"), $("p-kv-lbl"), $("p-kv-wrap"));
   renderRuntimeWidgets($("qd-models"), $("qd-tiers"), $("qd-ctx"), $("qd-par"), $("qd-apply"), $("qd-models-n"), $("qd-prof-pct"), $("qd-ctx-lbl"), $("qd-par-lbl"));
@@ -1206,7 +1209,7 @@ function paintTopBar() {
   $("top-model-quant").hidden = q === "GGUF";
   const parTag = Number(runtime.parallel || 1) > 1 ? ` · ${runtime.parallel}×` : "";
   const kvTag = runtime.kv_mode === "q4" ? " · KV4" : "";
-  const turboTag = runtime.turbo ? " · Turbo" : "";
+  const turboTag = runtime.turbo ? ` · ${t("turbo.top_tag")}` : "";
   $("top-tier-ctx").textContent = runtime.loaded
     ? `${pLbl} · ${fmtCtx(runtime.ctx || 0)}${parTag}${kvTag}${turboTag}`
     : t("top.unloaded");
@@ -1795,7 +1798,7 @@ async function applyRuntime() {
       profile: runtime.profile,
       ctx: fmtCtx(runtime.ctx),
       par: runtime.parallel || 1,
-      turbo: (runtime.kv_mode === "q4" ? " · KV4" : "") + (runtime.turbo ? " · Turbo" : ""),
+      turbo: (runtime.kv_mode === "q4" ? " · KV4" : "") + (runtime.turbo ? ` · ${t("turbo.top_tag")}` : ""),
     }));
     await fetchPanel(true);
     refreshContextExact(true);
@@ -3247,7 +3250,7 @@ function renderHubDiscoverList() {
   for (const m of hubResults) {
     const row = document.createElement("button");
     row.type = "button";
-    row.className = "hub-row" + (hubSelectedId === m.id ? " is-active" : "");
+    row.className = "hub-row" + (m.pinned ? " hub-row--pinned" : "") + (hubSelectedId === m.id ? " is-active" : "");
     const av = hubAvatarMeta(m.author || m.name);
     const avEl = document.createElement("span");
     avEl.className = "hub-avatar";
@@ -3260,6 +3263,12 @@ function renderHubDiscoverList() {
     const sp = document.createElement("span");
     sp.textContent = m.name;
     nm.appendChild(sp);
+    if (m.pinned && m.e2e_tested) {
+      const p = document.createElement("span");
+      p.className = "hub-pin-pill";
+      p.textContent = t("hub.pinned_e2e");
+      nm.appendChild(p);
+    }
     if (m.compatible) {
       const d = document.createElement("span");
       d.className = "hub-dot hub-dot--ok";
@@ -3282,6 +3291,12 @@ function renderHubDiscoverList() {
       au.appendChild(v);
     }
     main.append(nm, au);
+    if (m.pinned && m.recommended_quant) {
+      const rec = document.createElement("div");
+      rec.className = "hub-row__rec mono";
+      rec.textContent = m.hw_tier ? `${m.recommended_quant} · ${m.hw_tier}` : m.recommended_quant;
+      main.appendChild(rec);
+    }
     const st = document.createElement("div");
     st.className = "hub-row__stats mono";
     const r1 = document.createElement("span");
@@ -3392,6 +3407,7 @@ function renderHubDetail(d) {
     s.textContent = txt;
     badges.appendChild(s);
   };
+  if (d.pinned && d.e2e_tested) addB(t("hub.badge_e2e"), "hub-badge--pin");
   if (d.compatible) addB(d.kind === "embed" ? t("hub.compat_embed") : t("hub.compat"), "hub-badge--ok");
   else addB(t("hub.ext_arch"), "hub-badge--warn");
   if (d.pipeline) addB(d.pipeline.replace(/-/g, " "), "hub-badge--purple");
@@ -3400,6 +3416,22 @@ function renderHubDetail(d) {
   if (d.base_model) addB(`Base: ${d.base_model}`);
   box.appendChild(badges);
 
+  if (d.pinned && d.e2e_key) {
+    const e2e = document.createElement("div");
+    e2e.className = "hub-e2e-card";
+    const p1 = document.createElement("div");
+    p1.className = "hub-e2e-card__note";
+    p1.textContent = t(d.e2e_key);
+    e2e.appendChild(p1);
+    if (d.recommended_quant) {
+      const p2 = document.createElement("div");
+      p2.className = "hub-e2e-card__rec mono";
+      p2.textContent = t("hub.rec_line", { quant: d.recommended_quant, hw: d.hw_tier || "-" });
+      e2e.appendChild(p2);
+    }
+    box.appendChild(e2e);
+  }
+
   const files = d.files || [];
   if (files.length) {
     const bar = document.createElement("div");
@@ -3407,10 +3439,15 @@ function renderHubDetail(d) {
     const sel = document.createElement("select");
     sel.id = "hub-quant-sel";
     sel.className = "field-in mono hub-quant-sel";
+    let recIdx = -1;
+    let instIdx = -1;
     files.forEach((f, idx) => {
+      if (instIdx < 0 && f.installed && f.role === "model" && f.compatible) instIdx = idx;
+      if (recIdx < 0 && f.recommended) recIdx = idx;
       const opt = document.createElement("option");
       opt.value = String(idx);
       const flags = [];
+      if (f.recommended) flags.push(t("hub.rec_short"));
       if (f.installed) flags.push(t("common.installed"));
       if (f.role === "mmproj") flags.push("mmproj");
       else if (f.role === "split") flags.push("Split");
@@ -3418,6 +3455,8 @@ function renderHubDetail(d) {
       opt.textContent = `${f.quant} · ${f.filename} (${fmtSizeBytes(f.size)})${flags.length ? " · " + flags.join(", ") : ""}`;
       sel.appendChild(opt);
     });
+    if (instIdx >= 0) sel.value = String(instIdx);
+    else if (recIdx >= 0) sel.value = String(recIdx);
     const cta = document.createElement("button");
     cta.id = "hub-cta-btn";
     cta.type = "button";

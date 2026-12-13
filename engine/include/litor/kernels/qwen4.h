@@ -14,7 +14,8 @@ namespace litor::kernels
                     void *xq_out = nullptr, void *bf16_out = nullptr);
 
     void q4_hc_down_silu(const float *lo_inj, float *lo, float *inj, int lr,
-                         int hc, int n_tokens, bool fused, void *stream);
+                         int hc, int n_tokens, bool fused, void *stream,
+                         void *lo_bf16_out = nullptr);
 
     void q4_hc_gate_mix(const float *xn, const float *gate, float *mixed, int n,
                         int hc, int n_tokens, void *stream);
@@ -88,6 +89,10 @@ namespace litor::kernels
                           int idx_dim, int n_rot, int pool, float eps,
                           float rope_base, void *stream);
 
+    void q4_qsa_ring_select(int32_t *sel_cells, int32_t *sel_counts,
+                            const int32_t *pos, int n_tokens, int max_sel,
+                            int ring_mask, int win_cap, void *stream);
+
     void q4_qsa_select(const float *q_idx, const void *k_pooled_f16,
                        float *scores, int32_t *sel_cells, int32_t *sel_counts,
                        const int32_t *pos, int n_tokens, int max_pools,
@@ -105,11 +110,22 @@ namespace litor::kernels
                             float *out, void *scratch, int n_tokens,
                             int max_sel, int n_head, int n_head_kv,
                             int head_dim, float scale, int kv_mode,
-                            void *stream);
+                            void *stream, const float *q_full = nullptr,
+                            int32_t *union_cells = nullptr,
+                            int32_t *union_counts = nullptr);
 
     void q4_moe_route(const float *logits, int32_t *ids, float *weights,
                       int n_expert, int n_used, int n_tokens, float prune_min,
-                      bool renorm_l2, void *stream);
+                      bool renorm_l2, void *stream, int k_train = 0,
+                      int alpha_mode = 0, float global_alpha = 1.0f,
+                      const int32_t *vram_slot_of = nullptr);
+
+    void q4_interleave_ab(const float *alpha, const float *beta, float *ab_out,
+                          int n_v, int n_tokens, void *stream);
+
+    void q4_ple_gather(uint32_t type, const void *table, uint32_t row_bytes,
+                       uint64_t n_rows, const uint32_t *rows, int total_rows,
+                       int dim, float scale, float *out, void *stream);
 
     void q4_moe_combine_shared(const float *parts, const float *weights,
                                const float *sh_out, const float *sh_gate_logit,
@@ -122,6 +138,12 @@ namespace litor::kernels
                         void *stream);
 
     bool q4_has_bf16_tc();
+
+    bool q4_use_q8_0_imma();
+
+    void q4_gemm_q8_0(const void *w_raw, const void *w_qs, const void *w_d,
+                      const void *x_q8_1, float *y_f32, int n_in, int n_out,
+                      int n_tokens, void *stream);
 
     void q4_gemm_f16(void *cublas, const void *w_f16, const void *x_f16,
                      float *y_f32, int n_in, int n_out, int n_tokens);
@@ -146,6 +168,21 @@ namespace litor::kernels
                            int n_expert, unsigned long long *grp_ptr,
                            int32_t *grp_start, int32_t *n_groups,
                            int32_t *ent_dst, int32_t *ent_tok, void *stream);
+
+    void q4_set_exp_ptrs(unsigned long long *d_exp_ptr,
+                         const int32_t *slot_of,
+                         const unsigned long long *d_ram_ptr,
+                         uint64_t arena_base, uint64_t exp_bytes,
+                         int n_expert, void *stream);
+
+    void q4_pack_uva_experts(const int32_t *ids, float *weights,
+                             const int32_t *slot_of,
+                             const unsigned long long *exp_ptr, int n_tokens,
+                             int n_used, int n_expert, float cold_min,
+                             int cold_cap, float cold_mass, int cold_protect,
+                             unsigned long long *grp_ptr, int32_t *grp_start,
+                             int32_t *n_groups, int32_t *ent_dst,
+                             int32_t *ent_tok, void *stream);
 
     void q4_update_vram_slot(int32_t *slot_of_layer, int old_e, int new_e,
                              int slot, void *stream);

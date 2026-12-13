@@ -346,6 +346,7 @@ namespace
         float *hist_k = nullptr, *hist_v = nullptr, *hist_attn = nullptr,
               *hist_ffn = nullptr;
         u8 *k_cache = nullptr, *v_cache = nullptr;
+        u8 *k_pool = nullptr;
         int ring = 0;
 
         elastic_t k_map, v_map;
@@ -477,6 +478,16 @@ namespace
         static const bool on = []
         {
             const char *v = std::getenv("LITOR_INK_SWA_Q4");
+            return v && *v == '1';
+        }();
+        return on && kv_q4_on(hp);
+    }
+
+    fn kv_q4_pool_on(const hparams &hp) -> bool
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("LITOR_INK_Q4_POOL");
             return v && *v == '1';
         }();
         return on && kv_q4_on(hp);
@@ -765,9 +776,10 @@ namespace
                                         std::max(hp.n_embd, hp.n_ff)),
                         ink_mmq_scratch((int)win, widest)))
                   : 0;
-        const size_t b_x16 = g_mma ? align256(win * n * sizeof(u16)) : 0;
+        const bool need_wmma = g_mma && ink_device_cc() >= 70;
+        const size_t b_x16 = need_wmma ? align256(win * n * sizeof(u16)) : 0;
         const size_t b_act16 =
-            g_mma ? align256(win * hp.n_used * hp.n_ff * sizeof(u16)) : 0;
+            need_wmma ? align256(win * hp.n_used * hp.n_ff * sizeof(u16)) : 0;
         const size_t pool2_bytes = std::max(b_mmq + b_actq, b_x16 + b_act16);
         u8 *pool2 = device_zeros<u8>(pool2_bytes);
         bytes_extra += pool2_bytes;
@@ -777,8 +789,11 @@ namespace
             s.mmq_x = pool2;
             s.mmq_x_bytes = pool2_bytes;
             s.actq = pool2 + b_mmq;
-            s.x16 = pool2;
-            s.act16 = pool2 + b_x16;
+            if (need_wmma)
+            {
+                s.x16 = pool2;
+                s.act16 = pool2 + b_x16;
+            }
         }
         else
         {
@@ -812,6 +827,12 @@ namespace
                     swa ? std::min(n_ctx, hp.n_swa + max_window) : n_ctx;
                 v.ring = (q4 || q8t) ? ((raw_ring + 31) & ~31) : raw_ring;
                 s.vram_bytes += 2 * ink_conv_ring * (kvdim + n) * sizeof(float);
+                if (!swa && q4 && v.ring <= 262144 && kv_q4_pool_on(hp))
+                {
+                    const size_t pb = ink_kv_pool_bytes(hp.n_head_kv, v.ring);
+                    v.k_pool = device_zeros<u8>(pb);
+                    s.vram_bytes += pb;
+                }
                 if (s.elastic && !swa)
                 {
                     const size_t chunk = q4 ? (kv_chunk / 2) : kv_chunk;

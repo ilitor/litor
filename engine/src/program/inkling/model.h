@@ -9,8 +9,8 @@ namespace
         int n_visit = 0, n_layer = 0;
         int n_embd = 0, n_ff = 0, n_head = 0, n_head_kv = 0, head_dim = 0,
             n_rel = 0, n_swa = 0, n_conv = 0;
-        int n_expert = 0, n_used = 0, block = 0, n_vocab_padded = 0, n_vocab = 0,
-            eos = -1;
+        int n_expert = 0, n_used = 0, n_used_train = 0, block = 0,
+            n_vocab_padded = 0, n_vocab = 0, eos = -1;
         int core_start = 0, core_end = 0, n_pass = 1, rank = 0;
         float eps = 0, qk_clip = 0, rel_clip = 0, log_floor = 0, log_alpha = 0,
               situ_beta = 0, situ_lb = 0;
@@ -487,7 +487,17 @@ namespace
     {
         const size_t rb = m.embd_row_bytes;
         for (const auto &[id, row] : m.embd_orig)
+        {
             std::memcpy(m.embd_host + (size_t)id * rb, row.data(), rb);
+            if (m.embd != nullptr)
+            {
+                cudaPointerAttributes attr{};
+                if (cudaPointerGetAttributes(&attr, m.embd) == cudaSuccess &&
+                    attr.type == cudaMemoryTypeDevice)
+                    cudaMemcpy(static_cast<u8 *>(const_cast<void *>(m.embd)) + (size_t)id * rb,
+                               row.data(), rb, cudaMemcpyHostToDevice);
+            }
+        }
         m.embd_orig.clear();
         if (file.empty())
             return 0;
@@ -515,6 +525,14 @@ namespace
                              { return o.first == id; }))
                 m.embd_orig.push_back({id, std::vector<u8>(dst, dst + rb)});
             std::memcpy(dst, row.data(), rb);
+            if (m.embd != nullptr)
+            {
+                cudaPointerAttributes attr{};
+                if (cudaPointerGetAttributes(&attr, m.embd) == cudaSuccess &&
+                    attr.type == cudaMemoryTypeDevice)
+                    cudaMemcpy(static_cast<u8 *>(const_cast<void *>(m.embd)) + (size_t)id * rb,
+                               row.data(), rb, cudaMemcpyHostToDevice);
+            }
         }
 
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -544,6 +562,7 @@ namespace
         hp.n_conv = (int)key("shortconv.l_cache");
         hp.n_expert = (int)key("expert_count");
         hp.n_used = (int)key("expert_used_count");
+        hp.n_used_train = hp.n_used;
         hp.block = (int)key("attn_res.block_size");
         hp.n_vocab_padded = (int)key("vocab_size");
         hp.n_vocab = (int)key("vocab_size_unpadded");
@@ -830,6 +849,31 @@ namespace
                     cudaGetLastError();
                     if (host_p)
                         cudaFreeHost(host_p);
+                }
+            }
+        }
+        {
+            const char *he = std::getenv("LITOR_INK_HOST_EMBD");
+            if (!(he && *he == '1'))
+            {
+                size_t free_b = 0, total_b = 0;
+                cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+                size_t exp_b = 0;
+                for (const layer_t &lay : m.layers)
+                    exp_b += (size_t)hp.n_expert * (lay.gate_up.bytes + lay.down.bytes);
+                if (free_b > exp_b + embd_bytes + (2ULL << 30))
+                {
+                    void *ve = nullptr;
+                    if (cudaMalloc(&ve, embd_bytes) == cudaSuccess)
+                    {
+                        cuda_ok(cudaMemcpy(ve, m.embd_host, embd_bytes,
+                                           cudaMemcpyHostToDevice),
+                                "embd vram");
+                        m.embd = ve;
+                        m.vram_bytes += embd_bytes;
+                    }
+                    else
+                        cudaGetLastError();
                 }
             }
         }

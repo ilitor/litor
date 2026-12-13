@@ -33,7 +33,11 @@ namespace
         bool kv_q8 = true;
         int kv_mode = 1;
         int prefill = 512;
+        bool prefill_set = false;
         bool no_graph = false;
+        int n_used = 0;
+        int expert_norm = -1;
+        float expert_alpha = 1.0f;
     };
 
     fn parse(int argc, char **argv) -> options
@@ -111,7 +115,26 @@ namespace
                 o.kv_q8 = o.kv_mode != 0;
             }
             else if (a == "--prefill")
-                o.prefill = std::clamp(std::stoi(value()), 1, 4096);
+            {
+                o.prefill = std::clamp(std::stoi(value()), 1, 16384);
+                o.prefill_set = true;
+            }
+            else if (a == "--n-used" || a == "--top-k-experts")
+                o.n_used = std::clamp(std::stoi(value()), 1, 16);
+            else if (a == "--expert-norm")
+            {
+                const std::string v = value();
+                o.expert_norm = v == "renorm"       ? 0
+                                : v == "global_alpha" ? 1
+                                : v == "token_alpha"  ? 2
+                                : v == "auto"         ? -1
+                                                      : -2;
+                if (o.expert_norm < -1)
+                    throw std::runtime_error(
+                        "--expert-norm auto, renorm, token_alpha or global_alpha");
+            }
+            else if (a == "--expert-alpha")
+                o.expert_alpha = std::stof(value());
             else if (a == "--nograph")
                 o.no_graph = true;
             else if (a == "--serve")

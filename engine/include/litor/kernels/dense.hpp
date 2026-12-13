@@ -53,6 +53,9 @@ namespace litor::kernels
     void dense_conv_window(const float *history, const float *x, const float *weights, float *out, int channels,
                            int n_tokens, void *stream);
 
+    void dense_conv_window_commit(float *history, const float *x, const float *weights, float *out, int channels,
+                                  int n_tokens, void *stream);
+
     void dense_conv_commit(float *history, const float *x, const int32_t *n_keep, int n_tokens, int channels,
                            void *stream);
 
@@ -86,6 +89,7 @@ namespace litor::kernels
     void dense_swiglu(const float *gate, const float *up, float *out, size_t n, void *stream);
 
     void *dense_cublas_create(void *stream);
+    void dense_cublas_destroy(void *cublas);
 
     void dense_gemm(void *cublas, const float *w, const float *x, float *y, int n_in, int rows, int n_tokens, int ldy);
 

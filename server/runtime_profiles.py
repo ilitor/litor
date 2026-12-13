@@ -141,18 +141,23 @@ LOSSLESS_QWEN4_ENV = {
     "LITOR_Q4_COLD_MIN": "0.0",
     "LITOR_Q4_COLD_CAP": "0",
     "LITOR_Q4_COLD_MASS": "0.0",
-    "LITOR_Q4_GPU_MISS_PCT": "100",
+    "LITOR_Q4_IQ_MISS_PCT": "75",
+    "LITOR_Q4_GPU_MISS_PCT": "75",
     "LITOR_Q4_TURBO": "0",
 }
 TURBO_QWEN4_ENV = {
     **LOSSLESS_QWEN4_ENV,
     "LITOR_Q4_TURBO": "1",
+    "LITOR_Q4_COLD_MIN": "0.085",
+    "LITOR_Q4_COLD_CAP": "1",
+    "LITOR_Q4_COLD_MASS": "0.22",
+    "LITOR_Q4_COLD_PROTECT": "2",
 }
 
 
 def qwen4_prefill_chunk(gpu_mib: int | None = None) -> int:
     vram_mib = int(gpu_mib) if (isinstance(gpu_mib, (int, float)) and gpu_mib > 0) else gpu_total_mib()
-    return 2048 if vram_mib >= 10000 else 1024
+    return 3584 if vram_mib >= 10000 else 1024
 
 
 def normalize_profile(name: str | None) -> str:
@@ -258,7 +263,14 @@ def apply_runtime_args(
         q4_kv = normalize_kv_mode(kv_mode)
         if int(ctx) > 524288 and gpu_total_mib() <= 18000:
             q4_kv = "q4"
-        args += ["--spec", "2", "--kv", q4_kv, "--prefill", str(qwen4_prefill_chunk()), "--vram-reserve-mib", str(p["vram_reserve_mib"])]
+        args += [
+            "--spec", "5" if turbo else "4",
+            "--kv", q4_kv,
+            "--prefill", str(qwen4_prefill_chunk()),
+            "--vram-reserve-mib", str(p["vram_reserve_mib"]),
+        ]
+        if turbo:
+            args += ["--expert-min", "0.055"]
         args += kept
         return args
     if is_qwen35:
@@ -342,7 +354,7 @@ def detect_turbo_from_args(args: list[str], env: dict[str, str] | None = None, i
         for i, a in enumerate(args):
             if a == "--spec" and i + 1 < len(args):
                 try:
-                    if int(args[i + 1]) >= 3:
+                    if int(args[i + 1]) >= 5:
                         return True
                 except ValueError:
                     pass
@@ -350,7 +362,9 @@ def detect_turbo_from_args(args: list[str], env: dict[str, str] | None = None, i
         if str(e.get("LITOR_Q4_TURBO") or "") == "1":
             return True
         try:
-            if int(e.get("LITOR_Q4_GPU_MISS_PCT") or 100) <= 25:
+            if e.get("LITOR_Q4_N_USED") is not None and int(e.get("LITOR_Q4_N_USED") or 8) < 8:
+                return True
+            if int(e.get("LITOR_Q4_GPU_MISS_PCT") or 75) <= 25:
                 return True
             if float(e.get("LITOR_Q4_COLD_MIN") or 0.0) > 0.0 and float(e.get("LITOR_Q4_COLD_MASS") or 0.0) > 0.0:
                 return True

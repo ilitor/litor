@@ -4,11 +4,13 @@
 
 Medições em RTX 3060 12 GB (`sm_86`, DDR4) e GTX 1070 8 GB (`sm_61`, DDR4). Voltar ao [README](README.md).
 
-## Qwen4-35B-A3B (`qwen4exp`, RTX 3060 12 GB, `v0.0.5` 100% Lossless)
+## Swift-Qwen4 e Qwen4-35B-A3B (`qwen4exp`, RTX 3060 12 GB, `v0.0.6` 100% Lossless)
 
 | Quant / Config | Ctx Ativo | KV | Prefill | Decode | Fidelidade / Notas |
 |---|---|---|---|---|---|
-| **`UD-IQ3_XXS` (15.5 GB)** | 8K | `Q8` | **1,203.6 tok/s** | **80.5 tok/s** | 100% lossless (`--spec 2`, `cold=0`) |
+| **`Swift-Qwen4 IQ3_XXS` (15.5 GB)** | 32K | `Q8` | **1,676.3 tok/s** | **89.1 tok/s** | 100% lossless (`--spec 4`, `k=8`, PLD + MTP) |
+| **`Swift-Qwen4 IQ3_XXS` (15.5 GB)** | 248K (cap 256K) | `Q4` | **1,536.7 tok/s** | **74.9 tok/s** | Roteamento 100% lossless (`k=8`, `3/3` agulhas OK) |
+| **`UD-IQ3_XXS` (15.5 GB)** | 8K | `Q8` | **1,203.6 tok/s** | **80.5 tok/s** | 100% lossless (`cold=0`) |
 | **`UD-IQ3_XXS` (15.5 GB)** | 32K / 64K | `Q8` | **1,095.3 / 1,056.1 tok/s** | **78.7 / 79.6 tok/s** | Contexto cheio `KV Q8`, prefill BF16 Tensor Core |
 | **`UD-IQ3_XXS` (15.5 GB)** | 128K | `Q8` | **1,038.1 tok/s** | **71.8 - 75.8 tok/s** | 128K cheio `KV Q8` + pool PLE/AVX2 assíncrono |
 | **`UD-IQ3_XXS` (15.5 GB)** | 252K (cap 256K) | `Q8` | **848.0 - 935.5 tok/s** | **52.2 tok/s** | 256K quase cheio `KV Q8` em 12 GB VRAM |
@@ -23,8 +25,8 @@ Medições em RTX 3060 12 GB (`sm_86`, DDR4) e GTX 1070 8 GB (`sm_61`, DDR4). Vo
 |---|---:|---:|---:|---|
 | PLE `direct-nvme` vs `ram` | `0.000000` | `1.0000000` | `0.00000` | Bit-exact |
 | Pool CPU AVX2 `1t` vs `6t` | `0.000000` | `1.0000000` | `0.00000` | Bit-exact |
-| Turbo Qwen4 `v0.0.3` (`cold=0`) | `0.000000` | `1.0000000` | `0.00000` | Zero perda de palavras |
-| Override manual por camadas (`L6..31`, `0.065/0.12`) | `0.017496` | `0.9757449` | `4.57488` | Guard seguro opt-in |
+| Default Lossless (`LITOR_Q4_TURBO=0`) | `0.000000` | `1.0000000` | `0.00000` | Zero perda de palavras |
+| Modo Turbo opt-in (`L6..30`, `LITOR_Q4_TURBO=1`) | `0.017496` | `0.9757449` | `4.57488` | Poda L2-RMS + cold cap (não lossless) |
 | Turbo anterior sem guard (`0.10/0.22`) | `0.082169` | `0.9403277` | `5.94384` | Removido (gerava erros) |
 
 ```text
@@ -72,11 +74,14 @@ Turbo anterior 0.10/0.22|########################################| 0.0822
 | Maya v1.1.75 (sem draft) | 30.9 tok/s | - | 262K |
 | Strata 0.1.71 (`SQv2-20`) | 25.9 tok/s | 360 tok/s (4K) | 60K |
 
-### GTX 1070 8 GB (`sm_61`)
+### GTX 1070 8 GB (`sm_61`, `v0.0.6` 100% Lossless `DP4A` + cuBLAS)
 
-| Modelo | Ctx | Decode (Lossless / Turbo) | Prefill 2K | Paridade vs `llama.cpp` |
+| Modelo | Ctx | Prefill 2K (`v0.0.5` -> `v0.0.6`) | Decode (`v0.0.5` -> `v0.0.6`) | Paridade |
 |---|---|---|---|---|
-| `Inkling-2-Mini-UD-Q2_K_XL` | 172K | **42.7 / 50.9 tok/s** | **124 tok/s** | **120/120** (`KLD 0.00058`) |
+| `Inkling-2-Mini-UD-Q2_K_XL` | 16K (`res 512`) | `62.8` -> **`233.0 tok/s`** (**3.71x**) | `17.3` -> **`19.5 tok/s`** (`+13.1%`) | **64/64 bit-exact** |
+| `Inkling-2-Mini-UD-Q2_K_XL` | 16K (`res 768`) | `68.7` -> **`246.1 tok/s`** (**3.58x**) | `21.3` -> **`22.2 tok/s`** | **64/64 bit-exact** |
+| `Inkling-2-Mini-UD-IQ3_XXS` | 16K (`res 768`) | `47.3` -> **`177.2 tok/s`** (**3.75x**) | `11.7` -> **`13.6 tok/s`** (`+16.5%`) | **64/64 bit-exact** |
+| `Inkling-2-Mini-UD-Q2_K_XL` (172K) | 172K | `124 tok/s` (anterior) | **42.7 / 50.9 tok/s** (Lossless / Turbo) | **120/120** (`KLD 0.00058`) |
 
 ## RAM Estimada do Sistema
 

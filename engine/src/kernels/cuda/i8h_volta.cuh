@@ -76,7 +76,7 @@ i8h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     if constexpr (i8_sign_type(T)) {
         const uint32_t b = (uint32_t) tid;
         uint32_t sb = b;
-        if constexpr (T != 21 && T != 22) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
+        if constexpr (!i8_raw_sign_type(T)) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
         uint32_t mlo = 0, mhi = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {

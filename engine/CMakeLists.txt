@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(litor VERSION 0.0.5 LANGUAGES CXX)
+project(litor VERSION 0.0.6 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,7 @@ endif()
 
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
 
 add_compile_definitions(LITOR_VERIFY_MAX_T=8 LITOR_Q6K_EXPERTS=1)
 
@@ -32,8 +33,11 @@ target_compile_options(litor_warnings INTERFACE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wall>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/W3>
-  "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:SHELL:-Xfatbin=-compress-all>"
-  "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:SHELL:-Xfatbin=--compress-mode=size>")
+  "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:SHELL:-Xfatbin=-compress-all>")
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+  target_compile_options(litor_warnings INTERFACE
+    "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:SHELL:-Xfatbin=--compress-mode=size>")
+endif()
 
 add_library(litor_core STATIC
   src/core/device.cu
@@ -64,6 +68,8 @@ set_source_files_properties(
   src/kernels/cuda/native_mmvq.cu
   src/kernels/cuda/dense.cu
   src/kernels/cuda/qwen35_kernels.cu
+  src/kernels/cuda/qwen4_kernels.cu
+  src/kernels/cuda/inkling.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 if(MSVC)
   set_source_files_properties(
@@ -81,6 +87,6 @@ if(MSVC)
   target_link_options(litor-engine PRIVATE $<$<NOT:$<CONFIG:Release>>:/PDBALTPATH:%_PDB%>)
 endif()
 target_include_directories(litor-engine PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-target_link_libraries(litor-engine PRIVATE litor_kernels CUDA::cudart CUDA::cublas CUDA::cuda_driver)
+target_link_libraries(litor-engine PRIVATE litor_kernels CUDA::cudart CUDA::cublas CUDA::cuda_driver Threads::Threads)
 target_compile_definitions(litor-engine PRIVATE LITOR_INK_VMM=1 LITOR_VERSION="${PROJECT_VERSION}")
 set_target_properties(litor-engine PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

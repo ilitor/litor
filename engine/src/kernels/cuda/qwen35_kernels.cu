@@ -83,7 +83,9 @@ __device__ __forceinline__ fn bsum(float v) -> float
     if (lane == 0)
         part[warp] = v;
     __syncthreads();
-    return wsum(lane < (int) (blockDim.x >> 5) ? part[lane] : 0.0f);
+    const float r = wsum(lane < (int) (blockDim.x >> 5) ? part[lane] : 0.0f);
+    __syncthreads();
+    return r;
 }
 
 __device__ __forceinline__ fn bmax(float v) -> float
@@ -94,7 +96,9 @@ __device__ __forceinline__ fn bmax(float v) -> float
     if (lane == 0)
         part[warp] = v;
     __syncthreads();
-    return wmax(lane < (int) (blockDim.x >> 5) ? part[lane] : 0.0f);
+    const float r = wmax(lane < (int) (blockDim.x >> 5) ? part[lane] : 0.0f);
+    __syncthreads();
+    return r;
 }
 
 __device__ __forceinline__ fn dot_nib(uint4 q, int4 a0, int4 a1) -> int
@@ -563,7 +567,7 @@ k_attn_prep_append(const void* __restrict__ q_full,
                    u8* __restrict__ kc, u8* __restrict__ vc,
                    const i32* __restrict__ pos, int n_head, int n_head_kv,
                    int n_rot, float eps, float log2_theta_scale,
-                   size_t kv_row) -> void
+                   size_t kv_row, int kv_ring_mask = 0) -> void
 {
     const int h = (q_out ? 0 : n_head) + blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const int p = pos[t];
@@ -624,7 +628,8 @@ k_attn_prep_append(const void* __restrict__ q_full,
         x = in_f16 ? __half2float(static_cast<const __half*>(v_in)[off])
                    : static_cast<const float*>(v_in)[off];
     }
-    u8* dst = (is_k ? kc : vc) + (size_t) p * kv_row;
+    const int slot = kv_ring_mask > 0 ? (p & kv_ring_mask) : p;
+    u8* dst = (is_k ? kc : vc) + (size_t) slot * kv_row;
     if constexpr (kv_mode == 0)
     {
         reinterpret_cast<__half*>(dst)[ch] = __float2half_rn(x);
@@ -3442,7 +3447,8 @@ il fn launch_attn_prep_append(const void* q_full, const void* k_in,
                               void* v_cache, const int32_t* pos, int n_tokens,
                               int n_head, int n_head_kv, int head_dim,
                               int n_rot, float eps, float rope_base,
-                              int kv_mode, cudaStream_t s) -> void
+                              int kv_mode, cudaStream_t s,
+                              int kv_ring_mask = 0) -> void
 {
     const float log2_theta_scale = -2.0f * std::log2(rope_base) / (float) n_rot;
     const size_t kv_row = qwen35_kv_row_bytes(n_head_kv * head_dim, kv_mode);
@@ -3453,15 +3459,15 @@ il fn launch_attn_prep_append(const void* q_full, const void* k_in,
     if (kv_mode == 2)
         k_attn_prep_append<2, in_f16><<<grid, hd_dim, 0, s>>>(
             q_full, k_in, v_in, q_norm, k_norm, q_out, kc, vc, pos, n_head,
-            n_head_kv, n_rot, eps, log2_theta_scale, kv_row);
+            n_head_kv, n_rot, eps, log2_theta_scale, kv_row, kv_ring_mask);
     else if (kv_mode == 1)
         k_attn_prep_append<1, in_f16><<<grid, hd_dim, 0, s>>>(
             q_full, k_in, v_in, q_norm, k_norm, q_out, kc, vc, pos, n_head,
-            n_head_kv, n_rot, eps, log2_theta_scale, kv_row);
+            n_head_kv, n_rot, eps, log2_theta_scale, kv_row, kv_ring_mask);
     else
         k_attn_prep_append<0, in_f16><<<grid, hd_dim, 0, s>>>(
             q_full, k_in, v_in, q_norm, k_norm, q_out, kc, vc, pos, n_head,
-            n_head_kv, n_rot, eps, log2_theta_scale, kv_row);
+            n_head_kv, n_rot, eps, log2_theta_scale, kv_row, kv_ring_mask);
 }
 
 fn qwen35_attn_prep_append_kv(const float* q_full, const float* k_in,
@@ -3470,12 +3476,13 @@ fn qwen35_attn_prep_append_kv(const float* q_full, const float* k_in,
                               void* v_cache, const int32_t* pos, int n_tokens,
                               int n_head, int n_head_kv, int head_dim,
                               int n_rot, float eps, float rope_base,
-                              int kv_mode, void* stream) -> void
+                              int kv_mode, void* stream,
+                              int kv_ring_mask) -> void
 {
     launch_attn_prep_append<false>(
         q_full, k_in, v_in, q_norm, k_norm, q_out, k_cache, v_cache, pos,
         n_tokens, n_head, n_head_kv, head_dim, n_rot, eps, rope_base, kv_mode,
-        static_cast<cudaStream_t>(stream));
+        static_cast<cudaStream_t>(stream), kv_ring_mask);
     check_cu("qwen35_attn_prep_append");
 }
 
